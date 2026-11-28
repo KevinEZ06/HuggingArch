@@ -1393,6 +1393,13 @@ def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
         stored, view, _restamp(model_id, walk, view.gpu_sku, view), track)
 
 
+def walkRecord(layout: ParallelConfig, result: dict) -> dict:
+    """The shared pool's record of one layout's walk (`_layout_law`): the
+    shape every reader of a class bundle opens (`record["walk"]`). Every
+    producer of a bundle record builds it here."""
+    return {"parallel": layout.to_dict(), "walk": result}
+
+
 async def keepSharedWalk(model_id: str, gpu_sku: str) -> bool:
     """`_keptSharedWalk` as one recorded computation
     (`code_trace.provider.recording`)."""
@@ -1427,9 +1434,14 @@ async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
             for name in wanted:
                 # A record whose code changed reads as a miss
                 # (`SolPool.record`): only it is walked again.
+                # A refusal is an answer too: the manifest is the current
+                # record schema, so a stored refusal is this code's refusal.
+                # Walking it again every warm cannot change it, and the
+                # complete bundle would not take the result anyway.
                 record = sharedSolPool.record(bundle_key, name)
-                if (record is not None
-                    and record.get("walk", {}).get("schema") == walkRecordSchema):
+                walked = (record or {}).get("walk") or {}
+                if (walked.get("schema") == walkRecordSchema
+                        or "refused" in walked):
                     existing[name] = record
                     traces[name] = sharedSolPool.recordTrace(bundle_key, name)
         published = {
@@ -1451,7 +1463,7 @@ async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
     computed = {}
     for layout, (result, trace) in zip(layouts, results, strict=True):
         name = StepLawKey.of_layout(walk_key, layout).record_name
-        computed[name] = {"parallel": layout.to_dict(), "walk": result}
+        computed[name] = walkRecord(layout, result)
         traces[name] = trace
     return sharedSolPool.write(
         walk_key.identity,

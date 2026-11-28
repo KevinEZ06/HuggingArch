@@ -79,3 +79,24 @@ def test_a_dry_run_reports_missing_work_without_touching_the_pool(tmp_path):
     assert extend_bundle(pool, plan, lambda layouts: [], dry_run=True)
     assert pool.recordIds(who.key) == before
     assert pool.record(who.key, "new-0") is None
+
+
+def test_a_migrated_record_has_the_shape_the_bundle_readers_open(monkeypatch):
+    """A migrated layout is stored as the pool's walk record, not as the
+    bare walk: `keepSharedWalk` and the Scaling projection both open
+    `record["walk"]`, so a bare walk reads as missing to the one and fails
+    the other."""
+    import tools.migrate_scaling_walks as migration
+    from backend.api.gallery_frontier import walkRecord
+    from backend.inference.parallel_config import ParallelConfig
+
+    layout = ParallelConfig(tp_attention=2, tp_dense_ffn=2, tp_moe_expert=2)
+    walked = {"schema": "walk", "phases": {}}
+    monkeypatch.setattr(
+        migration.compute_pool, "run_parallel",
+        lambda fn, items: [(walked, "trace") for _item in items])
+    [(record, trace)] = migration._compute_layouts("model", ["CARD"], [layout])
+    assert record == walkRecord(layout, walked)
+    assert record["walk"] is walked
+    assert record["parallel"] == layout.to_dict()
+    assert trace == "trace"

@@ -38,6 +38,7 @@ from backend.api.gallery_frontier import (
     _GALLERY_PRECISION,
     _layout_law,
     _walk_plan,
+    walkRecord,
 )
 from backend.api.sweep_runtime import resolved_spec_for
 from backend.api.warm import _scaling_models, scaling_walk_cards
@@ -319,7 +320,12 @@ def _compute_layouts(
         (model, list(cards), 0.9, _GALLERY_PRECISION.canonical(), layout)
         for layout in layouts
     ]
-    return compute_pool.run_parallel(fn, items)
+    return [
+        (walkRecord(layout, value), trace)
+        for layout, (value, trace) in zip(
+            layouts, compute_pool.run_parallel(fn, items), strict=True
+        )
+    ]
 
 
 def migrate(
