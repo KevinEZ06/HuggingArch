@@ -89,6 +89,10 @@ def prepare(workers: int) -> None:
     gallery = _cache_dir("HA_GALLERY_CACHE_DIR", str(home / "gallery"))
     sweep = _cache_dir("HA_SWEEP_CACHE_DIR", str(home / "sweep"))
 
+    # Partial pre-scaling bundles are immutable; grow them before the warm
+    # asks for the layouts it projects from.
+    _run([sys.executable, "tools/migrate_scaling_walks.py",
+          "--workers", str(workers)], mode=mode)
     _run([sys.executable, "-m", "backend.warm_caches",
           "--workers", str(workers)], mode=mode)
     _run([sys.executable, "scripts/publish_sol_pool.py",
