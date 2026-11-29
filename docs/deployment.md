@@ -45,7 +45,8 @@ It is deliberately a program, not a checklist:
 
 1. reads `HA_CODE_TRACE` from `fly.toml`, the single source every producer
    shares, and sets it before warm, publish and verification import backend;
-2. runs `backend.warm_caches`;
+2. runs `backend.warm_caches` for one model-level Scaling answer per model
+   (see [`scaling_model_level.md`](scaling_model_level.md));
 3. publishes the SOL pool, Gallery cache and Scaling cache artifacts;
 4. verifies that all three engine-version indexes are readable for that same
    trace mode;

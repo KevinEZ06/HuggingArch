@@ -20,6 +20,23 @@ PARALLEL = ParallelConfig(
     tp_attention=2, tp_dense_ffn=2, tp_moe_expert=2).to_dict()
 
 
+def test_a_refused_class_merges_with_a_serving_class():
+    """One card class's refusal is that class's absence, not the whole cell's:
+    another class can still serve the same deployment."""
+    from backend.api.sweep_runtime import _absentCards, _mergeClassCards
+
+    refused = {"cards": _absentCards(
+        {"refused": "the roomiest card does not fit"}, ["B200"], 2)}
+    served = {"cards": {"H100-SXM": [
+        {"sol": {"max_batch_per_gpu": 8}},
+        {"sol": {"max_batch_per_gpu": 6}},
+    ]}}
+    merged = _mergeClassCards(refused, served)
+    assert set(merged["cards"]) == {"B200", "H100-SXM"}
+    assert all(entry["refused"] == "layout" for entry in merged["cards"]["B200"])
+    assert merged["cards"]["H100-SXM"] == served["cards"]["H100-SXM"]
+
+
 def _record_name(gallery, view, layout):
     """The producer's record name, derived through the same key owner."""
     stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])

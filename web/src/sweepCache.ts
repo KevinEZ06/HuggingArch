@@ -8,14 +8,32 @@ measurements, its measured answer — what Kernel Bench holds now, which the tab
 cannot know, so it is asked of the server live every time and never held.
 The page draws the SOL answer, then the measured one over it.
 
-Keyed by path + JSON body. Memory only — a reload or a new `code_version`
-from a redeploy starts empty. LRU-capped so a long click-around of GPU ×
-parallel × degree cannot grow without bound.
+Keyed by path + the theory body: the measurement-only fields the server's
+theory identity drops are dropped here too, so switching a selection mode or
+calibration flag cannot miss the SOL answer it already holds. Memory only — a
+reload or a new `code_version` from a redeploy starts empty. LRU-capped so a
+long click-around cannot grow without bound.
 */
 import { fetchJson, type StillComputing } from "./api";
 
 const MAX_ENTRIES = 64;
 const store = new Map<string, unknown>();
+
+/** The fields `InferenceEstimateRequest` marks measurement-only. The server's
+ * theory identity drops them; the tab's SOL key does the same. */
+const THEORY_DROP = new Set([
+  "prefer_measured", "selection_mode", "kernel_mix",
+  "calibrate_with_mine", "calibration_rows", "sol_only",
+]);
+
+function theoryBody(body: unknown): unknown {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (!THEORY_DROP.has(key)) out[key] = value;
+  }
+  return out;
+}
 
 /** Whether a sweep body reads no measurements: its SOL answer alone. */
 export function isTheory(body: unknown): boolean {
@@ -29,7 +47,7 @@ export function solOnly<B extends object>(body: B): B & { sol_only: true } {
 }
 
 export function sweepCacheKey(path: string, body: unknown): string {
-  return `${path}:${JSON.stringify(body)}`;
+  return `${path}:${JSON.stringify(theoryBody(body))}`;
 }
 
 export function sweepCacheGet<T>(key: string): T | undefined {

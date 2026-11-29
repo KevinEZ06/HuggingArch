@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -27,22 +26,27 @@ GPU = "H100-SXM"
 
 
 def _point_request(model: str):
-    """A Context × Batch sweep narrowed to one point: one context, one
-    batch, TP1 — the smallest request the sweep cache keeps."""
-    from backend.api import warm
+    """A direct estimate sweep narrowed to one point: one context, one batch,
+    TP1 — the smallest request the sweep cache keeps. The Scaling warm is
+    model-level now, so this direct API body is the endpoint's own contract."""
+    from backend.api._models import BatchPoint, InferenceEstimateSweepRequest
+    from backend.inference.sweep_grid import SCALING_BATCH_GRID
 
-    req = warm.default_scaling_batch_request(model, GPU, "tp_tp", 1)
-    return req.model_copy(update={"seq_lens": [1024],
-                                  "batch_grid": req.batch_grid[:1]})
+    return InferenceEstimateSweepRequest(
+        model_id=model, gpu_sku=GPU, seq_lens=[1024],
+        batch_grid=[BatchPoint(**SCALING_BATCH_GRID[0])],
+        avg_output_tokens=256, parallel_preset={"mode": "tp_tp", "degree": 1},
+        gpu_memory_fraction=.9, selection_mode="envelope", sol_only=True)
 
 
 def _stored_traces() -> list:
     """The trace id of every answer the sweep cache keeps on disk."""
     from backend.measure.cache import TRACE_FIELD
+    from backend.sweep_cache_artifact import SWEEP_CACHE
 
-    root = Path(os.environ["HA_SWEEP_CACHE_DIR"])
-    return sorted(json.loads(p.read_text())[TRACE_FIELD]
-                  for p in root.glob("*.json"))
+    disk = SWEEP_CACHE.disk()
+    return sorted((disk.decode(p.read_bytes()) or {}).get(TRACE_FIELD)
+                  for p in disk.files())
 
 
 def _plumbing() -> list:

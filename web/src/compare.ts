@@ -230,8 +230,9 @@ export function patchRow(
 /** Same shared 6 seq points as the Gallery plus 256K. Bodies still come from `row.cfg`. */
 export const SWEEP_SEQ_LENS = [1024, 4096, 16384, 131072, 262144, 1048576];
 
-/** The serving grid: prefill stays at one request while decode concurrency
- * sweeps. Paired-phase batch requests remain a measurement-campaign shape. */
+/** The direct row sweep's public grid: prefill stays at one request while
+ *  decode concurrency sweeps. Paired-phase batch requests remain a
+ *  measurement-campaign shape. */
 export type SweepBatchPoint = {
   key: string;
   prefill_batch_size: number;
@@ -250,11 +251,6 @@ export const SWEEP_BATCH_GRID: SweepBatchPoint[] = [
   { key: "b1024", prefill_batch_size: 1, decode_batch_size: 1024 },
   { key: "max", prefill_batch_size: 1, decode_batch_size: null },
 ];
-
-/** The panel's Context × Batch body asks the whole grid
- *  (`sweep_grid.SCALING_PANEL_BATCH_GRID`): one prefill request and every
- *  decode rung the cloud draws, with `max` as the ceiling's display alias. */
-export const SCALING_PANEL_BATCH_GRID: SweepBatchPoint[] = SWEEP_BATCH_GRID;
 
 /** The routine grid's decode length (`sweep_grid.ROUTINE_OUTPUT_TOKENS`); also the
  *  Inference page's seeded `outTok`. */

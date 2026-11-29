@@ -479,6 +479,10 @@ async def inference_estimate_sweep(req: InferenceEstimateSweepRequest, request: 
                                    authorization: Optional[str] = Header(None)):
     """Run `/inference/estimate` at multiple `seq_lens` in one call.
 
+    This is the Compare/direct row API, not a Scaling warm target: the caller
+    states an explicit row, and its SOL answer is local to the runtime cache
+    rather than part of `sweep-cache-v2`.
+
     The seq-invariant preparation (spec match, materialize quant defaults,
     KV per-token, weight breakdown, GPU peaks, calibration registry +
     framework binding) is computed ONCE; `_capacity_finish` then runs
@@ -606,7 +610,7 @@ def _plan_jobs(req: BenchPlanJobsRequest) -> Dict[str, Any]:
 async def inference_estimate_parallel_sweep(req: InferenceParallelSweepRequest,
                                             request: Request,
                                             authorization: Optional[str] = Header(None)):
-    """Deployment-scale sweep for the Scaling panel.
+    """The Scaling panel's one model-level answer.
 
     Holds model + batch fixed and sweeps the parallelism DEGREE (EP for
     dp_ep/cp_ep/tp_ep, TP for tp_tp, each from one GPU), one series per GPU
@@ -615,7 +619,9 @@ async def inference_estimate_parallel_sweep(req: InferenceParallelSweepRequest,
     resolved once). Each deployment is one cell (parallel is part of the
     seq-invariant preparation); inside it one walk per card class prices every
     card and context. Decode is the sweep's decode point cloud, kept on the
-    server and read through `/inference/parallel-sweep/frontier`.
+    server and read through `/inference/parallel-sweep/frontier`. Each
+    `by_mode` point also carries the cell's max `sol` row, so KV storage is a
+    local slice rather than a second POST.
 
     One mode: `{"mode", "moe_enabled", "series": [...], "by_mode": {...}}`.
     Several modes: `{"moe_enabled", "modes", "by_mode": {mode: {series…}}}`.

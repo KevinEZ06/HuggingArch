@@ -7,7 +7,7 @@ import { ComputeProgress } from "../ProgressBar";
 import { fetchSweepCached, isTheory, readSweepCache, solOnly } from "../sweepCache";
 import { binaryUnit, fmtCompact, fmtSeqLabel, formatGiB } from "../format";
 import { legendRows, useWidth } from "../charts/useWidth";
-import { DEFAULT_PREFILL_CHUNK_SIZE, SCALING_PANEL_BATCH_GRID, SPEC_PRESETS, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
+import { DEFAULT_PREFILL_CHUNK_SIZE, SPEC_PRESETS, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
 import { precisionBody } from "../precision";
 import {
   PAR_SWEEP_MODES,
@@ -37,9 +37,9 @@ const MODE_LABEL: Record<ParSweepMode, string> = {
   tp_tp: "TP",
 };
 
-/** Default of the Context × Batch GPU-count dropdown, independent of Plan;
- *  8 matches `AUDIT_PARALLEL` (EP8/DP8 on 8 GPUs). KV storage reads the same
- *  GPU / parallel / degree. */
+/** Default of KV storage's GPU-count dropdown, independent of Plan; 8 matches
+ *  `AUDIT_PARALLEL` (EP8/DP8 on 8 GPUs). The answer already holds every other
+ *  degree, so a change only changes the local slice. */
 const BATCH_PAR_DEGREE = 8;
 
 const DEFAULT_SWEEP_GPU = "B200";
@@ -82,8 +82,6 @@ type SweepEst = {
   /** The deployment these numbers are for, as the backend resolved it. */
   parallel?: Partial<Parallel>;
 };
-type SweepResp = { results_by_batch?: Record<string, SweepEst[]>; results?: SweepEst[] };
-
 type LineSeries = {
   key: string;
   /** Identity used when a click applies the point to Plan (GPU sku / ctx). */
@@ -120,6 +118,9 @@ type ParPoint = {
   /** The request at this context runs past the model's published context. */
   beyond_max_context?: boolean;
   max_context_tokens?: number | null;
+  /** The same cell's max serving row: the model-level answer's own datum,
+   * sliced here rather than re-POSTed for this selection. */
+  sol?: SweepEst;
 };
 /** One point of the sweep's throughput cloud: a layout of a mode on a card
  *  at one context and per-GPU decode batch, carrying BOTH phases — the
@@ -734,7 +735,6 @@ type SweepStatus = {
 /** What each sweep of the panel computes, said where the reader waits for
  *  it: this names the request the panel posted, it states no new fact. */
 const CLOUD_WORK = "the deployment sweep — every card × context × parallel mode";
-const KV_WORK = "the KV storage sweep — one request's cache at every context";
 
 /** Why the first visit for a model is the slow one; said beside whichever
  *  sweep is computing, never as a figure the server has not given. */
@@ -1952,6 +1952,28 @@ function kvMaxRequests(est: SweepEst | undefined): number {
   return typeof n === "number" && Number.isFinite(n) ? n : NaN;
 }
 
+/** The SOL model-level answer's max rows for the selection the reader holds,
+ * keyed by the context each row states. A missing context stays missing; it
+ * never shifts a later row onto an earlier X coordinate. Null while that cell
+ * has not landed (a partial answer), so KV storage waits rather than drawing
+ * a narrower deployment as if it were the one chosen. */
+function parallelMaxRows(
+  byMode: Record<string, ParModeBlob> | null,
+  mode: ParSweepMode,
+  gpu: string,
+  degree: number,
+): Record<number, SweepEst> | null {
+  const points = (byMode?.[mode]?.series || [])
+    .find((s) => s.gpu_sku === gpu)?.points || [];
+  const rows: Record<number, SweepEst> = {};
+  for (const point of points) {
+    if (point.x === degree && point.sol && typeof point.context === "number") {
+      rows[point.context] = point.sol;
+    }
+  }
+  return Object.keys(rows).length ? rows : null;
+}
+
 function kvRequestHover(est: SweepEst | undefined, perReq: number | undefined): string {
   const w = est?.memory?.weight_bytes_per_gpu;
   const budget = est?.memory?.kv_budget_bytes;
@@ -1967,13 +1989,6 @@ function kvRequestHover(est: SweepEst | undefined, perReq: number | undefined): 
   }
   if (typeof perReq === "number") parts.push(`request needs ${formatGiB(perReq)}`);
   return parts.join(" · ");
-}
-
-function sweepSeqResults(body: SweepResp): SweepEst[] | null {
-  if (body.results?.length) return body.results;
-  const by = body.results_by_batch;
-  if (!by) return null;
-  return by.max || by.b1 || Object.values(by)[0] || null;
 }
 
 type KvPoint = { x: number; v: number; extra?: string };
@@ -2097,13 +2112,13 @@ function KvSkeleton() {
   );
 }
 
-function KvStorageSection({ rows }: { rows: SweepEst[] | null }) {
+function KvStorageSection({ rows }: { rows: Record<number, SweepEst> | null }) {
   const kvPts: KvPoint[] = [];
   const reqPts: KvPoint[] = [];
   const past: number[] = [];
   if (rows) {
-    SWEEP_SEQ_LENS.forEach((seqLen, i) => {
-      const est = rows[i];
+    SWEEP_SEQ_LENS.forEach((seqLen) => {
+      const est = rows[seqLen];
       if (est?.beyond_max_context) past.push(seqLen);
       const perReq = est?.kv_cache?.per_request_kv_bytes;
       const maxB = kvMaxRequests(est);
@@ -2119,9 +2134,10 @@ function KvStorageSection({ rows }: { rows: SweepEst[] | null }) {
   // deployment above (the Plan's "Per-request KV / GPU"), not the whole
   // request's cache the Gallery ranks — so the chart says per GPU.
   const kvUnit = binaryUnit(Math.max(...kvPts.map((p) => p.v), 0));
+  const contexts = Object.keys(rows || {}).map(Number).sort((a, b) => a - b);
 
   return (
-    <div id="infer-scaling-kv">
+    <div id="infer-scaling-kv" data-kv-contexts={contexts.join(",")}>
       <div className="flex gap-4 flex-wrap">
         <KvChart
           title="KV per request, on one GPU"
@@ -2138,7 +2154,7 @@ function KvStorageSection({ rows }: { rows: SweepEst[] | null }) {
           yFormat={fmtNum}
         />
       </div>
-      <ContextLimitNote limit={maxContextOf(rows || [])} past={past} />
+      <ContextLimitNote limit={maxContextOf(Object.values(rows || {}))} past={past} />
     </div>
   );
 }
@@ -2190,8 +2206,8 @@ export function ScalingPanel(props: {
   // Measurements are keyed to the context they ran at, so the measured answer
   // is asked for ONE context: the held one, where exactly one is held.
   const measuredCtx = heldCtxs?.length === 1 ? heldCtxs[0] : null;
-  // Speculative decoding for every sweep of the panel (the deployment cloud
-  // and Context × Batch): a preset's K drafts verified per step
+  // Speculative decoding for the panel's one model-level sweep: a preset's K
+  // drafts verified per step
   // at acceptance α. "none" sends neither field, so the default bodies (and
   // their warm cache keys) are plain decode. `countDraft` adds the draft's
   // own forwards, priced off the model's MTP stack (`speculative_draft`);
@@ -2201,33 +2217,20 @@ export function ScalingPanel(props: {
   const [countDraft, setCountDraft] = useState(false);
   const [draftAvail, setDraftAvail] = useState<{ key: string; available: boolean; reason: string | null } | null>(null);
   const [showParMeas, setShowParMeas] = useState(false);
-  const [status, setStatus] = useState<SweepStatus | null>(verdictStatus("Pick a model and GPU."));
-  // The (batch × context) sweep as the backend returned it: KV storage's
-  // one source. Its throughputs are not read here — prefill and decode
-  // alike are views of the parallel sweep's one cloud.
-  const [batchResults, setBatchResults] = useState<Record<string, SweepEst[]> | null>(null);
-  const kvRows = useMemo(
-    () => (batchResults ? sweepSeqResults({ results_by_batch: batchResults }) : null),
-    [batchResults],
-  );
   const [parStatus, setParStatus] = useState<SweepStatus | null>(computingStatus(CLOUD_WORK));
   const [parMeasNote, setParMeasNote] = useState<MeasuredNote | null>(null);
   const [byMode, setByMode] = useState<Record<string, ParModeBlob> | null>(null);
-  // The parallel sweep's last answer for this model, for the GPU counts the
-  // Context × Batch sweep may take: kept while another context's parallel
-  // sweep is computed, so that sweep never falls back to a count nobody chose.
-  const [degreeAnswer, setDegreeAnswer] = useState<{ model: string; byMode: Record<string, ParModeBlob> } | null>(null);
+  // The full SOL model-level answer: the one datum KV storage and the degree
+  // selectors slice. A measured answer never replaces it.
+  const [solAnswer, setSolAnswer] = useState<{ model: string; byMode: Record<string, ParModeBlob> } | null>(null);
   // The parallel sweep body whose answer is on screen: the throughput
   // views read that same cache entry.
   const [parBody, setParBody] = useState<Record<string, unknown> | null>(null);
-  const seq = useRef(0);
   const parSeq = useRef(0);
-  // The body each chart now shows: a re-render with the same body (another
-  // prop of the page moved) keeps it, rather than asking again.
-  const shownBody = useRef("");
   const shownParBody = useRef("");
   // The estimate's answer: the model routes tokens to experts.
   const hideEp = props.moeEnabled === false;
+  const gpuReady = !!props.gpuSku;
   // ρ is sent only when it can move a number: this model's estimate says it
   // routes and ρ > 1. At 1 the body (and so the warm cache key) is the
   // balanced one. A ρ > 1 whose model has no answer yet waits for it rather
@@ -2275,9 +2278,9 @@ export function ScalingPanel(props: {
   // Asked to count the draft before this model's answer is known: the sweeps
   // wait, rather than post a verify-only sweep first and the drafted one after.
   const draftHold = spec.K > 0 && countDraft && !draft ? "Checking whether this model has a draft graph…" : "";
-  // What holds BOTH sweeps of the panel, and which kind of hold it is: an
-  // invalid ρ needs the reader (a verdict), the two lookups are on their
-  // way (a wait). Said once, on the panel's one status line.
+  // What holds the panel's one sweep, and which kind of hold it is: an invalid
+  // ρ needs the reader (a verdict), a lookup is on its way (a wait). Said
+  // once, on the panel's one status line.
   const sweepHold: SweepStatus | null = rhoHold ? verdictStatus(rhoHold)
     : draftHold ? waitingStatus(draftHold)
       : props.calibration?.state === "loading"
@@ -2288,25 +2291,32 @@ export function ScalingPanel(props: {
   };
   const [grid, setGrid] = useState<ScalingGrid | null>(null);
   const [gridError, setGridError] = useState("");
-  const degreeModes = degreeAnswer?.model === props.modelId.trim() ? degreeAnswer.byMode : null;
-  // The cards Context × Batch offers: the ones the parallel sweep priced,
+  const solModes = solAnswer?.model === props.modelId.trim() ? solAnswer.byMode : null;
+  // The cards KV storage offers: the ones the parallel sweep priced,
   // whose GPU counts it knows — none until it has answered.
-  const swept = new Set(Object.values(degreeModes || {})
+  const swept = new Set(Object.values(solModes || {})
     .flatMap((m) => (m.series || []).map((s) => s.gpu_sku || "")));
   const sweptGpus = props.gpus.filter((g) => swept.has(skuOf(g)));
   const skuOpts = sweptGpus.map(skuOf).filter(Boolean);
   const ctxKey = JSON.stringify(heldCtxs ?? []);
   const { options: batchDegrees, refused: noDegreeFits } = useMemo(
-    () => degreeOptions(degreeModes?.[ovPar], ovGpu, grid?.degrees || [],
+    () => degreeOptions(solModes?.[ovPar], ovGpu, grid?.degrees || [],
                         JSON.parse(ctxKey) as number[]),
-    [degreeModes, ovPar, ovGpu, grid, ctxKey],
+    [solModes, ovPar, ovGpu, grid, ctxKey],
   );
   // The GPU counts are not known yet: this model has no parallel answer, or
   // no context is on screen yet to read the counts at — and its parallel
   // sweep can run (a GPU to run it on) and has not failed.
-  const degreesPending = (degreeModes === null || heldCtxs === null)
+  const degreesPending = (solModes === null || heldCtxs === null)
     && !!props.modelId.trim() && !!props.gpuSku && !parStatus?.failed;
   const batchDegree = snapDegree(ovDegree, batchDegrees);
+  // KV storage is a slice of the model-level parallel answer, not a second
+  // request: the selected cell's max `sol` rows, read locally as the reader
+  // changes GPU / parallel / GPU count.
+  const kvRows = useMemo(
+    () => parallelMaxRows(solModes, ovPar, ovGpu, batchDegree),
+    [solModes, ovPar, ovGpu, batchDegree],
+  );
 
   useEffect(() => {
     fetchJson<{ scaling_degrees?: number[] }>("/inference/defaults")
@@ -2332,109 +2342,10 @@ export function ScalingPanel(props: {
   }, [skuOpts, ovGpu]);
 
   useEffect(() => {
-    const id = props.modelId.trim();
-    const gpu = ovGpu;
-    if (!id || !gpu) {
-      { shownBody.current = ""; setBatchResults(null); }
-      setStatus(verdictStatus("Pick a model and GPU."));
-      return;
-    }
-    if (sweepHold) {
-      ++seq.current;
-      setStatus(sweepHold);
-      return;
-    }
-    if (!grid) {
-      // A held request still supersedes the one whose cleanup just aborted it.
-      ++seq.current;
-      setStatus(gridError ? verdictStatus(gridError, true) : computingStatus(KV_WORK));
-      return;
-    }
-    if (degreesPending) {
-      // A sweep at a guessed GPU count is a sweep nobody chose: wait for the
-      // counts this card serves.
-      ++seq.current;
-      setStatus(waitingStatus("Waiting for the GPU counts this card serves…"));
-      return;
-    }
-    if (noDegreeFits !== null) {
-      // The parallel sweep found no GPU count on this card that serves the
-      // model in this layout: say so, with its reason, and draw nothing.
-      ++seq.current;
-      { shownBody.current = ""; setBatchResults(null); }
-      setStatus(verdictStatus(
-        `No GPU count fits ${MODE_LABEL[ovPar]} on ${gpu}${noDegreeFits ? `: ${noDegreeFits}` : "."}`));
-      return;
-    }
-    const body = {
-      model_id: id,
-      gpu_sku: gpu,
-      seq_lens: SWEEP_SEQ_LENS,
-      // The rungs this section still draws: one request (prefill) and the
-      // ceiling (KV storage); its decode is the Decode section's.
-      batch_grid: SCALING_PANEL_BATCH_GRID.map((p) => ({ ...p })),
-      // One output length per panel: Plan's, as the parallel sweep's.
-      avg_output_tokens: props.outTok ?? SWEEP_OUTPUT_TOKENS,
-      parallel_preset: { mode: ovPar, degree: batchDegree, ...(rho ? { ep_load_factor: rho } : {}) },
-      ...precisionBody(props.precision),
-      gpu_memory_fraction: props.frac,
-      ...(props.commLatencyUs == null ? {} : { comm_latency_us: props.commLatencyUs }),
-      ...(props.launchFloorUs == null ? {} : { launch_floor_us: props.launchFloorUs }),
-      selection_mode: props.selectionMode || "envelope",
-      ...(props.framework?.trim() ? { framework: props.framework.trim() } : {}),
-      ...(props.kvBlock ? { kv_block_size: Number(props.kvBlock) } : {}),
-      ...specBody,
-      ...(calibrateMine ? { calibrate_with_mine: true } : {}),
-    };
-    // KV storage is a capacity fact, not a timing: this sweep is read as
-    // its SOL answer alone and nothing is ever asked of Kernel Bench for
-    // it. The measured track lives where a step time is drawn — the
-    // throughput cloud above.
-    const bodyKey = JSON.stringify(body);
-    if (bodyKey === shownBody.current) return;
-    const path = "/inference/estimate-sweep";
-    const sol = solOnly(body);
-    const show = (resp: SweepResp): boolean => {
-      const by = resp.results_by_batch;
-      if (!by) return false;
-      setBatchResults(by);
-      setStatus(null);
-      return true;
-    };
-    const missing = new Error("Sweep response missing results_by_batch");
-    shownBody.current = "";
-    const my = ++seq.current;
-    const ctrl = new AbortController();
-    const hit = readSweepCache<SweepResp>(path, sol);
-    if (hit && show(hit)) {
-      shownBody.current = bodyKey;
-      return () => ctrl.abort();
-    }
-    setStatus(computingStatus(KV_WORK));
-    fetchSweepCached<SweepResp>(path, sol, { signal: ctrl.signal },
-      (info) => { if (my === seq.current) setStatus(computingStatus(KV_WORK, info.progress)); })
-      .then((resp) => {
-        if (my !== seq.current) return;
-        if (show(resp)) {
-          shownBody.current = bodyKey;
-          return;
-        }
-        { shownBody.current = ""; setBatchResults(null); }
-        setStatus(verdictStatus(missing.message, true));
-      })
-      .catch((e) => {
-        if (my !== seq.current || isAbort(e)) return;
-        { shownBody.current = ""; setBatchResults(null); }
-        setStatus(verdictStatus(e instanceof Error ? e.message : String(e), true));
-      });
-    return () => ctrl.abort();
-  }, [props.modelId, ovGpu, ovPar, batchDegree, noDegreeFits, degreesPending, grid, gridError, props.precision, props.frac, props.commLatencyUs, props.launchFloorUs, props.outTok, props.selectionMode, props.framework, props.kvBlock, rho, holdKey, specBody, calibrateMine]);
-
-  useEffect(() => {
     setParMeasNote(null);
     const id = props.modelId.trim();
-    if (!id || !props.gpuSku) {
-      { shownParBody.current = ""; setByMode(null); }
+    if (!id || !gpuReady) {
+      { shownParBody.current = ""; setByMode(null); setSolAnswer(null); }
       setParStatus(null);
       return;
     }
@@ -2449,7 +2360,6 @@ export function ScalingPanel(props: {
     // context the Throughput section holds (`measuredCtx`).
     const base = {
       model_id: id,
-      gpu_sku: props.gpuSku,
       modes: [...PAR_SWEEP_MODES],
       ...precisionBody(props.precision),
       gpu_memory_fraction: props.frac,
@@ -2475,17 +2385,20 @@ export function ScalingPanel(props: {
     // `read` is the sweep body whose answer this response IS: the views
     // read that one, so the measured answer's prefill track — folded into
     // the very points of its cloud — is what the charts draw once it lands.
-    const show = (resp: ParResp, read: Record<string, unknown>) => {
+    // A measured response is narrower than the model-level answer, so it may
+    // replace the Throughput view but never the SOL answer KV storage slices.
+    const show = (resp: ParResp, read: Record<string, unknown>,
+                  measured = false) => {
       const mapped = resp.by_mode || (resp.mode ? { [resp.mode]: resp } : {});
       setByMode(mapped);
-      setDegreeAnswer({ model: id, byMode: mapped });
+      if (!measured) setSolAnswer({ model: id, byMode: mapped });
       setParBody(read);
       setParStatus(null);
     };
     shownParBody.current = "";
     const my = ++parSeq.current;
     const ctrl = new AbortController();
-    // As the batch sweep: the SOL answer, then the measured one over it.
+    // The SOL answer, then the measured one over it.
     const measure = () => {
       if (!wantMeasured) {
         shownParBody.current = bodyKey;
@@ -2497,7 +2410,7 @@ export function ScalingPanel(props: {
         (info) => { if (my === parSeq.current) setParMeasNote({ text: stillComputingNote(info) }); })
         .then((resp) => {
           if (my !== parSeq.current) return;
-          show(resp, body);
+          show(resp, body, true);
           shownParBody.current = bodyKey;
           setParMeasNote(null);
         })
@@ -2515,7 +2428,7 @@ export function ScalingPanel(props: {
     }
     // The curves on screen are the previous inputs'; drop them so a slow
     // sweep never shows them under the new model or GPU.
-    { shownParBody.current = ""; setByMode(null); }
+    { shownParBody.current = ""; setByMode(null); setSolAnswer(null); }
     setParStatus(computingStatus(CLOUD_WORK));
     setParMeasNote(null);
     fetchSweepCached<ParResp>(path, sol, { signal: ctrl.signal },
@@ -2536,23 +2449,26 @@ export function ScalingPanel(props: {
       })
       .catch((e) => {
         if (my !== parSeq.current || isAbort(e)) return;
-        { shownParBody.current = ""; setByMode(null); }
+        { shownParBody.current = ""; setByMode(null); setSolAnswer(null); }
         setParStatus(verdictStatus(
           `sweep load failed: ${e instanceof Error ? e.message : String(e)}`, true));
       });
     return () => ctrl.abort();
-  }, [props.modelId, props.gpuSku, measuredCtx, props.precision, props.frac, props.commLatencyUs, props.launchFloorUs, props.outTok, props.selectionMode, props.framework, props.kvBlock, rho, holdKey, specBody, calibrateMine, showParMeas]);
+  }, [props.modelId, gpuReady, measuredCtx, props.precision, props.frac, props.commLatencyUs, props.launchFloorUs, props.outTok, props.selectionMode, props.framework, props.kvBlock, rho, holdKey, specBody, calibrateMine, showParMeas]);
 
-  // The panel's status line, under its header: the deployment sweep's — the
-  // one every chart of the Throughput block waits on, and the one that
-  // carries what holds BOTH sweeps (an invalid ρ, calibration rows still
-  // being read).
+  // The panel's status line, under its header: the one model-level sweep's —
+  // every chart below, Throughput and KV alike, waits on it, and it carries
+  // what holds the whole panel (an invalid ρ, calibration rows still read).
   const line = parStatus;
-  // KV storage's own status sits with KV storage, where its charts are —
-  // but never when it would repeat the sentence already on the line above.
-  // The same hold, printed by each block in its own empty space, is what
-  // made this panel read as two broken sections.
-  const kvNote = status && status.text !== line?.text ? status : null;
+  const kvStatus: SweepStatus | null = line ?? (noDegreeFits !== null
+    ? verdictStatus(
+      `No GPU count fits ${MODE_LABEL[ovPar]} on ${ovGpu}${noDegreeFits ? `: ${noDegreeFits}` : "."}`)
+    : degreesPending || !kvRows
+      ? waitingStatus("Waiting for the GPU counts this card serves…")
+      : gridError ? verdictStatus(gridError, true) : null);
+  // KV storage's own verdict sits with KV storage, where its charts are —
+  // never a second computation status: there is no second sweep.
+  const kvNote = kvStatus && kvStatus.text !== line?.text ? kvStatus : null;
   return (
     <section id="infer-scaling" className="card p-4 sm:p-6 mb-6">
       <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
@@ -2658,13 +2574,11 @@ export function ScalingPanel(props: {
               : kvNote.text}
           </div>
         ) : null}
-        {!status ? <KvStorageSection rows={kvRows} />
-          // Its answer is still coming — being computed, or waiting on the
-          // sweep that says which GPU counts serve: the boxes the two
-          // charts will fill, at their height, so the sections above keep
-          // their position while this (independent) sweep lands. A verdict
-          // draws no box: its line above is the whole answer.
-          : stillComing(status) ? <KvSkeleton /> : null}
+        {!kvStatus ? <KvStorageSection rows={kvRows} />
+          // The model-level sweep is still coming, or the selected cell has
+          // not landed in its partial answer. A verdict draws no box: its
+          // line above is the whole answer.
+          : stillComing(kvStatus) ? <KvSkeleton /> : null}
       </div>
     </section>
   );

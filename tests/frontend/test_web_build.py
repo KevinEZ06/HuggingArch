@@ -776,14 +776,18 @@ def test_scaling_chart_click_applies_nearest_point():
 
 
 def test_scaling_panel_uses_frontend_sweep_cache():
-    """Dropdown switches read an in-tab cache keyed by POST body, so going
-    back to a combination already drawn does not wait on HTTP."""
+    """Dropdown switches read an in-tab cache keyed by the server's theory
+    body, so going back to a combination already drawn does not wait on HTTP
+    and measurement-only fields cannot manufacture a miss."""
     panel = (WEB / "src" / "pages" / "ScalingPanel.tsx").read_text()
     cache = (WEB / "src" / "sweepCache.ts").read_text()
     assert "readSweepCache" in panel
     assert "fetchSweepCached" in panel
     assert 'from "../sweepCache"' in panel
     assert "sweepCacheKey" in cache
+    assert "const THEORY_DROP" in cache
+    assert '"selection_mode"' in cache and '"calibrate_with_mine"' in cache
+    assert "JSON.stringify(theoryBody(body))" in cache
     assert "MAX_ENTRIES" in cache
     assert "fetchJson" in cache
     # Theory only: a measured sweep is always asked of the server (docs/measured_calibration.md §7.5).
@@ -829,10 +833,10 @@ def test_chart_numbers_read_one_way(tmp_path):
 
 
 def test_scaling_kv_storage_section():
-    """KV storage shares Context × Batch GPU / nGPU / parallel and Plan's
-    gpu_memory_fraction. Max-requests is the estimate's max_batch_per_gpu
-    (the Summary's figure); hover names weights, the KV budget and what one
-    request needs."""
+    """KV storage shares the model-level answer's GPU / nGPU / parallel and
+    Plan's gpu_memory_fraction. Max-requests is the estimate's
+    max_batch_per_gpu (the Summary's figure); hover names weights, the KV
+    budget and what one request needs."""
     panel = (WEB / "src" / "pages" / "ScalingPanel.tsx").read_text()
     assert 'id="infer-scaling-kv"' in panel
     assert 'id="infer-scaling-kv-gpu"' not in panel
@@ -853,7 +857,21 @@ def test_scaling_kv_storage_section():
     assert "fmtGB" not in panel
     assert "tipFormat={formatGiB}" in panel
     assert "function KvStorageSection" in panel
-    assert "sweepSeqResults({ results_by_batch: batchResults })" in panel
+    assert "parallelMaxRows(solModes, ovPar, ovGpu, batchDegree)" in panel
+    assert "batch_grid" not in panel
+    # The measured answer is one context and live; it may replace the
+    # Throughput view, never the full SOL answer KV storage slices.
+    assert "const [solAnswer, setSolAnswer]" in panel
+    assert "if (!measured) setSolAnswer" in panel
+    assert "show(resp, body, true)" in panel
+    assert "gpu_sku: props.gpuSku" not in panel
+    assert "const gpuReady = !!props.gpuSku" in panel
+    # Rows align by the context they state; a missing context cannot shift a
+    # later row onto an earlier X coordinate.
+    assert "): Record<number, SweepEst> | null" in panel
+    assert "rows[point.context] = point.sol" in panel
+    assert "const est = rows[seqLen]" in panel
+    assert 'data-kv-contexts={contexts.join(",")}' in panel
     kv_fn = panel.index("function KvStorageSection")
     assert '"/inference/estimate-sweep"' not in panel[kv_fn:panel.index("export function ScalingPanel")]
     plan = (WEB / "src" / "pages" / "PlanCard.tsx").read_text()

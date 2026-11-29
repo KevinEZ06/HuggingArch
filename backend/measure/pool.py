@@ -65,6 +65,10 @@ _create_ok = True
 # (`configure_workers`).
 _worker_imports: Tuple[str, ...] = ()
 _worker_prepare: Tuple[Callable[[], Any], ...] = ()
+# Called in a worker after every job it finishes. The offline warm clears
+# model-sized derivation registries here; the request path leaves it empty so
+# its memoisation stays.
+_worker_cleanup: Tuple[Callable[[], Any], ...] = ()
 # True inside a pool worker: a worker runs sweep cells serially, never in a
 # pool of its own.
 _in_worker = False
@@ -82,7 +86,8 @@ _progress_tag: Any = None
 
 
 def configure_workers(*, imports: Tuple[str, ...] = (),
-                      prepare: Tuple[Callable[[], Any], ...] = ()) -> None:
+                      prepare: Tuple[Callable[[], Any], ...] = (),
+                      cleanup: Tuple[Callable[[], Any], ...] = ()) -> None:
     """What each worker does when it starts, before its first job: import
     `imports`, then call each of `prepare` (top-level callables).
 
@@ -90,10 +95,12 @@ def configure_workers(*, imports: Tuple[str, ...] = (),
     server's own import registers (the spec-miss hook, the shared remote
     cache tiers), so a job run in a worker reads specs and caches the way
     it would have in the server — and builds the spec loader, which every
-    job reads. Takes effect for the next pool built."""
-    global _worker_imports, _worker_prepare
+    job reads. `cleanup` runs in a worker after every job it finishes. Takes
+    effect for the next pool built."""
+    global _worker_imports, _worker_prepare, _worker_cleanup
     _worker_imports = tuple(imports)
     _worker_prepare = tuple(prepare)
+    _worker_cleanup = tuple(cleanup)
 
 
 def _die_with_parent() -> None:
@@ -111,6 +118,7 @@ def _die_with_parent() -> None:
 
 def _init_worker(imports: Tuple[str, ...] = (),
                  prepare: Tuple[Callable[[], Any], ...] = (),
+                 cleanup: Tuple[Callable[[], Any], ...] = (),
                  loader_generation: Optional[int] = None,
                  progress_q: Optional[Any] = None) -> None:
     """Start a worker: mark it one, make it die with its parent, then the
@@ -128,9 +136,10 @@ def _init_worker(imports: Tuple[str, ...] = (),
 
     `progress_q` is the parent's progress channel, inherited here (it can
     be handed over only at spawn): what `send_progress` writes to."""
-    global _in_worker, _seen_loader_generation, _progress_q
+    global _in_worker, _seen_loader_generation, _progress_q, _worker_cleanup
     _in_worker = True
     _progress_q = progress_q
+    _worker_cleanup = tuple(cleanup)
     _die_with_parent()
     for name in imports:
         importlib.import_module(name)
@@ -189,21 +198,6 @@ def _max_workers() -> int:
     if raw:
         return max(0, min(int(raw), cpu))
     return max(0, min(16, cpu - 2))
-
-
-def _max_tasks_per_child() -> Optional[int]:
-    """How many jobs a worker runs before it is replaced.
-
-    A long warm keeps process-local derivation registries; without a bound
-    each worker's RSS grows with every model it has touched. Replacing a
-    worker releases all of that at once, while the pool keeps the other
-    workers and their warm loader state.
-    """
-    raw = os.environ.get("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "").strip()
-    if not raw:
-        return None
-    value = int(raw)
-    return value if value > 0 else None
 
 
 def worker_count() -> int:
@@ -270,8 +264,8 @@ def _get_pool(min_workers: int = 2,
             _pool = ProcessPoolExecutor(
                 max_workers=workers, mp_context=ctx, initializer=_init_worker,
                 initargs=(_worker_imports, _worker_prepare,
+                          _worker_cleanup,
                           default_loader_generation(), queue),
-                max_tasks_per_child=_max_tasks_per_child(),
             )
             _progress_q = queue
         except Exception:
@@ -329,7 +323,7 @@ def run_parallel(fn: Callable[[_T], _R], items: List[_T]) -> List[_R]:
     # worker exception here so the caller's try/except can fall back.
     inherited, requester = provider().snapshot(), current()
     try:
-        futures = [pool.submit(run_recorded, inherited, fn, item)
+        futures = [pool.submit(_run_recorded_with_cleanup, inherited, fn, item)
                    for item in items]
         out = []
         for f in futures:
@@ -443,6 +437,28 @@ def _run_job(loader_generation: int, fn: Callable[..., _R],
         raise
     finally:
         _progress_tag = None
+        _cleanup_worker()
+
+
+def _cleanup_worker() -> None:
+    """Run the worker-local cleanup hooks, best-effort.
+
+    The job's result is computed (or its exception captured), so caches it no
+    longer needs can be dropped. A cleanup failure is logged and never becomes
+    the job's failure."""
+    for fn in _worker_cleanup:
+        try:
+            fn()
+        except Exception:
+            logger.exception("worker cleanup failed: %s", fn)
+
+
+def _run_recorded_with_cleanup(inherited: Any,
+                               fn: Callable[[_T], _R], item: _T) -> Tuple[_R, Any]:
+    """`run_recorded` for `run_parallel`, with the cleanup hook after the job."""
+    value, trace = run_recorded(inherited, fn, item)
+    _cleanup_worker()
+    return value, trace
 
 
 def _rebuild_exception(cls: type, args: tuple, state: dict) -> BaseException:

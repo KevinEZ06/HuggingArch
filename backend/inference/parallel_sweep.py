@@ -114,10 +114,10 @@ DEFAULT_SWEEP_GPUS = [spec.sku for spec in load_gpu_specs()]
 _series(*GALLERY_GPUS)
 
 #: The request / environment fields every sweep point sets for itself: its
-#: own layout and GPU count, the series' cards (`gpu_skus`), and the input
-#: length (each of the sweep's `contexts` in turn). Whatever the caller passed for these is
-#: dropped, so they are the only fields a cached sweep may leave out of its
-#: key (`backend.api.sweep_runtime.sweep_cache_key`).
+#: own layout, its GPU count, and the input length. Whatever the caller passed
+#: for these is dropped, so they are the only fields a cached sweep may leave
+#: out of its key. The series' cards (`gpu_skus`) name the answer's card set
+#: and stay keyed.
 PER_POINT_FIELDS = frozenset({"parallel", "gpu_sku", "num_gpus", "avg_input_tokens"})
 
 def _mode_configs(degree: int):
@@ -450,7 +450,7 @@ def _estimate_layout(payload: Dict[str, Any]) -> Dict[str, List[dict]]:
     first context that needs it; every other context and every card is read
     off that walk by substitution — the rule `capacity.ContextAnchors`
     states for every sweep that prices several contexts off one walk (the
-    Context × Batch cell reads the same). Each card is a point: the bound
+    direct row cell reads the same). Each card is a point: the bound
     stage's rows restamped on its HBM / peaks and re-read at its batch. The
     graph does not mention the SKU, but it does mention the card's class
     (`framework_bindings.CardClass`), so the walk a card is priced off is
@@ -571,6 +571,7 @@ def _priced_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
         return {"sol": at.anchor, "measures": {}, "ladder": []}
     ceilings, pending, base, point = (at.ceilings, at.pending, at.base(),
                                       at.point)
+    shared = {k: v for k, v in base.items() if k != "vs_naive_delta"}
     batches = _point_batches(
         ceilings,
         # None when the request said batch="max" (payload omits the key) →
@@ -580,9 +581,10 @@ def _priced_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
         decode_batch_override=payload.get("decode_batch_size"))
     rows = _point_rows(base, p, batches, pending, point, breakdown=False)
     rows, keys = pending.keyed_at(rows, gpu_sku=p.gpu_sku)
-    sol = without_step(_stamp_gpu_on_result(
-        base, p, ceilings, pending.walked_on, batches=batches, rows=rows,
-        walks=pending.walk_of_rows, point=point, breakdown=False),
+    sol = without_step(
+        {**shared, **_stamp_gpu_on_result(
+            base, p, ceilings, pending.walked_on, batches=batches, rows=rows,
+            walks=pending.walk_of_rows, point=point, breakdown=False)},
         pending.walk_of_rows)
     endpoint_schedule = schedule.with_endpoint_batch(batches["per_op_timing"])
     if not sol.get("infeasibility_reason"):

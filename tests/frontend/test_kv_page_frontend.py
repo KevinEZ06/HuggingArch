@@ -138,14 +138,14 @@ def test_the_offered_pages_are_the_backends_served_union(browser_base):  # noqa:
     odd.assert_clean()
 
 
-_SWEEPS = ("/inference/estimate-sweep", "/inference/estimate-parallel-sweep")
+_SWEEPS = ("/inference/estimate-parallel-sweep",)
 
 
 def test_the_sweep_reads_rows_at_the_page_the_plan_deploys(browser_base):  # noqa: F811
     """The Scaling panel inherits the choice instead of carrying a second
     control: the page is in the measurement key, so a sweep at another page
-    would look rows up under a key this deployment never runs. Both of its
-    sweeps (Context x Batch and the parallel one) carry it."""
+    would look rows up under a key this deployment never runs. The panel's one
+    model-level sweep carries it."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto(_LINK)

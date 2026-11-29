@@ -130,8 +130,22 @@ def test_all_gpus_sweeps_use_the_spec_table(monkeypatch, _frontier_calls):
     )
     monkeypatch.setattr(warm, "warm_sweeps", fake_sweeps)
     assert warm.main(["--sweeps", "--all-gpus"]) == 0
-    assert seen == [["B200", "H100-SXM"]]
+    assert seen == [None]  # the panel's default body
+    assert warm._gpu_list(gpus=None, all_gpus=True, default=[]) == [
+        "B200", "H100-SXM"]
     assert _frontier_calls == []
+
+
+def test_gpu_flag_narrows_the_model_level_answer(monkeypatch):
+    seen = []
+
+    async def fake_sweeps(*, models, gpus, walks=None):
+        seen.append(gpus)
+        return 1
+
+    monkeypatch.setattr(warm, "warm_sweeps", fake_sweeps)
+    assert warm.main(["--sweeps", "--gpu", "H200"]) == 0
+    assert seen == [["H200"]]
 
 
 def test_warm_all_failed_is_nonzero(monkeypatch):
@@ -296,10 +310,9 @@ def test_the_warm_runs_its_jobs_in_its_pool(monkeypatch):
     monkeypatch.setattr(offload, "run_off_process",
                         lambda: seen.setdefault("offline", True))
     monkeypatch.setattr(offload, "stop_serving", lambda: seen.setdefault("stopped", True))
-    monkeypatch.delenv("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", raising=False)
     with warm.WarmProcess(nice=0, workers=2, pidfile=None):
         import os
-        assert os.environ["HA_SWEEP_POOL_MAX_TASKS_PER_CHILD"] == "16"
+        assert "HA_SWEEP_POOL_MAX_TASKS_PER_CHILD" not in os.environ
     # It answers no request: offline, not a server's footing.
     assert seen["offline"] and seen["stopped"]
 

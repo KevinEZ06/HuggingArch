@@ -60,6 +60,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import gc
 import hashlib
 import itertools
 import logging
@@ -84,6 +85,21 @@ from backend.measure import pool
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
+
+
+def clear_offline_worker_caches() -> None:
+    """Drop a warm worker's model-sized derivation registries.
+
+    One job has finished; the next job is another model. The shared SOL pool
+    and the answer caches are the durable facts, so the in-process walk
+    registry is not reuse the next job needs — kept, it is the several-GB RSS
+    growth that eventually OOMs a 12-worker warm. The server never installs
+    this hook: its workers keep the memoisation requests reuse.
+    """
+    from backend.inference.walk_registry import WALK_CELLS
+
+    WALK_CELLS.clear()
+    gc.collect()
 
 # How long one request waits on its work before it answers "still
 # computing" with the progress so far. Cloudflare drops a response that takes
@@ -194,16 +210,19 @@ def run_off_process() -> None:
     """The offline warm's footing: heavy work runs in the compute pool as in
     the server, with no deadline and no request to answer — so no worker is
     kept from the sweep cells for single jobs (`_cell_slots`)."""
-    _go_off_process(None, answers_requests=False)
+    _go_off_process(None, answers_requests=False,
+                    cleanup=(clear_offline_worker_caches,))
 
 
 def _go_off_process(deadline_s: Optional[float], *,
-                    answers_requests: bool) -> None:
+                    answers_requests: bool,
+                    cleanup: Tuple[Callable[[], Any], ...] = ()) -> None:
     global _off_process, _deadline_s, _answers_requests
     pool.configure_workers(
         imports=("backend.api",),
         prepare=(code_trace_seal, get_default_loader, engine_code_version,
-                 shared_data_version, engine_version))
+                 shared_data_version, engine_version),
+        cleanup=cleanup)
     _off_process = True
     _deadline_s = deadline_s
     _answers_requests = answers_requests
@@ -213,7 +232,7 @@ def stop_serving() -> None:
     """The server's lifespan is over: back to in-process work, no deadline."""
     global _off_process, _deadline_s, _answers_requests
     _answers_requests = True
-    pool.configure_workers()
+    pool.configure_workers(cleanup=())
     _off_process = False
     _deadline_s = None
 
