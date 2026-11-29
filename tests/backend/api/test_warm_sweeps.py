@@ -181,11 +181,12 @@ def test_warm_then_serve_is_a_hit_not_a_recompute(isolated):
     # starts, `offload.set_start_hook`) is not charged for serving it.
     import backend.api.offload as offload
     starts = []
+    previous_hook = offload._start_hook
     offload.set_start_hook(lambda: starts.append(1))
     try:
         served = asyncio.run(sweep_rt.compute_parallel_sweep_cached(frontend_req))
     finally:
-        offload.set_start_hook(None)
+        offload.set_start_hook(previous_hook)
     assert starts == []
     assert served["results"] == ["marker"]
     assert served["code_version"]
