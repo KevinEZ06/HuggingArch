@@ -856,21 +856,83 @@ def _check_card_fact_classification() -> None:
 _check_card_fact_classification()
 
 
+def _card_tests(binding: Any) -> FrozenSet[DispatchCondition]:
+    """The card part of every `when:` a binding declares — its `CARD_KEYS`
+    fields and nothing else — each as a condition over card facts alone."""
+    found: set = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, DispatchCondition):
+            found.add(DispatchCondition(**{
+                key: getattr(value, key)
+                for key in DispatchCondition.CARD_KEYS}))
+        elif is_dataclass(value) and not isinstance(value, type):
+            for item in fields(value):
+                visit(getattr(value, item.name))
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                visit(item)
+
+    visit(binding)
+    return frozenset(found)
+
+
+_CARD_TESTS: Dict[Any, Tuple[DispatchCondition, ...]] = {}
+
+
+def card_tests() -> Tuple[DispatchCondition, ...]:
+    """Every card test the loaded bindings declare, in a stable order: the
+    questions a dispatch can ask of a card. Keyed by the registry and the
+    card vocabulary, so a reloaded registry (`reload_framework_bindings`)
+    or a reclassified key asks its own."""
+    memo = (id(FRAMEWORK_BINDINGS), tuple(DispatchCondition.CARD_KEYS))
+    if memo not in _CARD_TESTS:
+        tests: set = set()
+        for binding in FRAMEWORK_BINDINGS.values():
+            tests |= _card_tests(binding)
+        _CARD_TESTS.clear()
+        _CARD_TESTS[memo] = tuple(sorted(tests, key=card_test_label))
+    return _CARD_TESTS[memo]
+
+
+def card_test_label(test: DispatchCondition) -> str:
+    """A card test as a reader reads it: its card keys and their values."""
+    parts = []
+    for key in sorted(DispatchCondition.CARD_KEYS):
+        value = getattr(test, key)
+        if value is None or value == ():
+            continue
+        if isinstance(value, tuple) and all(isinstance(v, int) for v in value):
+            value = ".".join(str(v) for v in value)
+        elif isinstance(value, tuple):
+            value = "|".join(str(v) for v in value)
+        parts.append(f"{key}={value}")
+    return ",".join(parts) or "any card"
+
+
 def card_dispatch_facts(gpu: Any) -> Tuple[Tuple[str, Any], ...]:
-    """Every fact of a card a framework's `when:` can read, as the dispatch
-    reads it: the `ServingDeployment` fields `DispatchCondition.CARD_KEYS`
-    names, filled off the sheet row (`ServingDeployment.at`).
+    """What a framework's `when:` can tell about a card: the card tests the
+    loaded bindings declare (`card_tests`) that it passes, each answered by
+    `holds_for_card` over `ServingDeployment.at`.
 
     The one statement of which card facts can change a dispatch. A kernel a
     framework runs only on some cards is bound over these and nothing else
     (`holds_for_card`), so two cards that answer them alike are dispatched
     alike by every binding — which is what makes one walk serve both
-    (`card_class`). A `when:` key over a further card fact is classified
-    into `CARD_KEYS` or refused at load (`_check_dispatch_vocabulary`), and
-    classifying it moves the class with it."""
+    (`card_class`). That is the answers, not the raw facts: SM100 and SM103
+    answer `min 10.0` / `below 11.0` alike, so one walk serves both
+    (measured 2026-11-29: across 63 models those two class bundles differ
+    only in HBM — batch ceilings, the measured-point grid on them, fit
+    refusals — which a walk already prices per card of its class). A
+    `when:` key over a further card fact is classified into `CARD_KEYS` or
+    refused at load (`_check_dispatch_vocabulary`), and classifying it
+    moves the class with it."""
     at = ServingDeployment.at(gpu_sku=gpu.sku, activation_dtype=None)
-    return tuple((name, getattr(at, name)) for name in
-                 sorted(set(DispatchCondition.CARD_KEYS.values())))
+    return (("passes", tuple(card_test_label(test) for test in card_tests()
+                             if test.holds_for_card(at))),)
 
 
 class CardClass(NamedTuple):
@@ -902,8 +964,9 @@ class CardClass(NamedTuple):
 
     def key(self) -> str:
         """The class as one key part: stable, printable, collision-free."""
-        facts = "-".join(f"{name}={value or 'none'}"
-                         for name, value in self.dispatch)
+        facts = "-".join(
+            f"{name}={'+'.join(value) if isinstance(value, tuple) else value or 'none'}"
+            for name, value in self.dispatch)
         return f"{facts}-peaks={'+'.join(self.dtype_peaks) or 'none'}"
 
 

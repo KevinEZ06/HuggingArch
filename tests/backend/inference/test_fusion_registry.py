@@ -35,7 +35,7 @@ from backend.inference.framework_bindings import (
     SourceLocation,
     _check_dispatch_vocabulary,
     card_class,
-    card_dispatch_facts,
+    card_dispatch_facts, card_tests,
     get_binding,
     reload_framework_bindings,
 )
@@ -898,9 +898,15 @@ class TestTheCardsWalkClassIsTheDispatchsCardKeys(unittest.TestCase):
                 for key, field in DispatchCondition.CARD_KEYS.items()
                 if getattr(when, key)}
         self.assertEqual(read, set(DispatchCondition.CARD_KEYS))
+        # A card is classed by the card tests it passes, and a card test is
+        # the card keys of a shipped `when:` and nothing else.
         self.assertEqual(
             [name for name, _value in card_dispatch_facts(get_gpu("H100-SXM"))],
-            sorted(set(DispatchCondition.CARD_KEYS.values())))
+            ["passes"])
+        for test in card_tests():
+            self.assertEqual(test, DispatchCondition(**{
+                key: getattr(test, key)
+                for key in DispatchCondition.CARD_KEYS}))
 
     def test_a_when_key_classified_nowhere_is_refused_at_load(self):
         """A new card condition — `when: {nvlink_domain: ...}` — is a load
