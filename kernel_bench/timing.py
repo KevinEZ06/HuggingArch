@@ -11,10 +11,28 @@ answered "no GPU" and every row it produced was a CPU wall-clock number
 wearing an accelerator's SKU."""
 from __future__ import annotations
 
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Protocol, Tuple
 
 from .device import DeviceBackend, detect_backend
 from .providers import LatencyStats
+
+
+class RankGroup(Protocol):
+    """What the clock needs from a group of processes timing one collective
+    together (`kernel_bench.comm`): every rank runs this clock at the same
+    moment, and these three calls are where they meet."""
+
+    def agree(self, value: float) -> float:
+        """The max of `value` over the ranks — the sizing decisions are made
+        from it, so every rank makes the same number of calls."""
+
+    def align(self) -> None:
+        """Queue a meeting point on the GPU (a 1-element all-reduce): what
+        follows starts on every rank at once."""
+
+    def slowest(self, samples: List[float]) -> List[float]:
+        """Each sample's max over the ranks: a collective has finished when
+        its last rank has."""
 
 
 # Wall-clock a single (provider, shape) measurement may take. `iters` samples
@@ -40,6 +58,7 @@ def time_callable(
     device: Optional[DeviceBackend] = None,
     align: Optional[Callable[[], None]] = None,
     agree: Optional[Callable[[int, int], Tuple[int, int]]] = None,
+    group: Optional[RankGroup] = None,
 ) -> LatencyStats:
     """Time `call`, reducing per-launch samples to p50/p95/mean microseconds.
     One sample per iteration so p95 surfaces tail / clock-throttle, not just a
@@ -81,7 +100,14 @@ def time_callable(
     the three windows, not inside them. A collective group uses it for
     `dist.barrier(); device.synchronize()` so ranks do not drift from one
     sample into the next; a single process leaves it None and the clock
-    is unchanged."""
+    is unchanged.
+
+    `group` (an accelerator): this call is one rank of a collective, and
+    every rank of it is in this same function now. The sizing reads the
+    slowest rank's probe, each window opens after an on-device meeting
+    point, and each sample is the slowest rank's (`RankGroup`). Without it,
+    nothing changes. `agree` is the other meeting, for a harness that
+    broadcasts the sample counts rather than handing the clock a group."""
     import torch
     dev = device if device is not None else detect_backend()
     if dev is None:
@@ -113,6 +139,8 @@ def time_callable(
     call()
     dev.synchronize()
     per_call = max(_time.perf_counter() - _t0, 1e-9)
+    if group is not None:
+        per_call = group.agree(per_call)
 
     remaining = max(1, warmup - 2)
     if per_call * (remaining + iters) > budget_s:
@@ -139,7 +167,9 @@ def time_callable(
     #
     # So rank 0's numbers win. Not a fixed constant: a cell whose launch
     # is genuinely slow still gets its budget cut, and the cut is simply
-    # agreed rather than computed twice.
+    # agreed rather than computed twice. A `group` already agreed
+    # `per_call`, so the counts came out the same; this broadcast is the
+    # harness that does not hand the clock a group.
     if agree is not None:
         remaining, iters = agree(remaining, iters)
 
@@ -155,7 +185,8 @@ def time_callable(
     # claimed the host needed ~9.6 ms to issue a call, so nothing could be
     # judged long enough to cover it and every row was marked unheld.
     # The median is what "how long does issuing one call take" asks for, and
-    # the hold is still sized at twice it.
+    # the hold is still sized at twice it. Across a group the slowest rank's
+    # median is the one every rank holds to.
     host_samples = []
     for _ in range(remaining):
         _h0 = _time.perf_counter()
@@ -164,18 +195,30 @@ def time_callable(
     dev.synchronize()
     host_samples.sort()
     host_s = host_samples[len(host_samples) // 2] if host_samples else 0.0
+    if group is not None:
+        host_s = group.agree(host_s)
 
     sweep = None
     if flush_l2:
         # 2× L2 so one sweep evicts prior residents (fallback 128 MiB when the
-        # property is unavailable). torch spells it `L2_cache_size`; keep the
-        # lowercase fallback for older builds.
-        # Read off the device, never a table (`DeviceBackend.l2_bytes`);
-        # the 128 MiB fallback is for a device that will not say.
-        l2_bytes = dev.l2_bytes() or (128 << 20)
-        scratch = torch.zeros(2 * int(l2_bytes) // 4, dtype=torch.float32,
-                              device=dev.tensor_device)
-        sink = torch.empty((), dtype=torch.float32, device=dev.tensor_device)
+        # property is unavailable). Read off the device, never a table
+        # (`DeviceBackend.l2_bytes`); the 128 MiB fallback is for a device
+        # that will not say.
+        failed = None
+        try:
+            l2_bytes = dev.l2_bytes() or (128 << 20)
+            scratch = torch.zeros(2 * int(l2_bytes) // 4, dtype=torch.float32,
+                                  device=dev.tensor_device)
+            sink = torch.empty((), dtype=torch.float32, device=dev.tensor_device)
+        except Exception as e:
+            failed = e
+        # In a group, one rank that cannot allocate must not leave the others
+        # waiting in a collective it will never join: they all stop here.
+        if group is not None and group.agree(1.0 if failed else 0.0) > 0:
+            raise failed or RuntimeError(
+                "another rank of the group could not allocate its L2 sweep")
+        if failed is not None:
+            raise failed
 
         def sweep():
             # A read of every line, at ~0.9 of DRAM peak (a reduction over
@@ -231,6 +274,8 @@ def time_callable(
             sweep()
         if hold_cycles:
             dev.spin(hold_cycles)
+        if group is not None:
+            group.align()
         start.record()
         body()
         end.record()
@@ -266,7 +311,10 @@ def time_callable(
         launch, alone, empty = (elapsed_us(w) for w in windows)
         return launch - alone + empty
 
-    us = sorted(latency_us(w) for w in samples)
+    us = [latency_us(w) for w in samples]
+    if group is not None:
+        us = group.slowest(us)
+    us = sorted(us)
     n = len(us)
     p50 = us[n // 2]
     p95 = us[min(n - 1, round(0.95 * (n - 1)))]

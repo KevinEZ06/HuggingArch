@@ -78,6 +78,13 @@ class Env:
     #: asks "which die am I", not a second copy of those variables.
     local_rank: int = 0
     world_size: int = 1
+    #: How many cards this process can drive together: its visible device
+    #: count at run time; the same count, read off the box and the
+    #: environment a run will get, when a plan judges ahead of time
+    #: (`BoxEnvs.devices`). A collective cell needs one card per rank of its
+    #: group (`n_comm_ranks`), and this is the other half of that question
+    #: (`Provider.refusals`). None when nobody said, which judges nothing.
+    devices: Optional[int] = None
 
     def __post_init__(self) -> None:
         """A device outside the sheet's vocabulary is refused here.
@@ -277,12 +284,14 @@ def detect_env() -> Env:
     peak_bw_gbps = None
     sm = None
     gpu_sku = None
+    devices = 0
     try:
         import torch
         torch_version = torch.__version__
         backend = detect_backend()
         if backend is not None:
             device = backend.name
+            devices = backend.device_count()
             here = backend.current_device()
             device_name = backend.device_name(here)
             if device_name:
@@ -325,6 +334,7 @@ def detect_env() -> Env:
         libs=libs,
         local_rank=_env_int("LOCAL_RANK", 0),
         world_size=_env_int("WORLD_SIZE", 1),
+        devices=devices,
     )
 
 

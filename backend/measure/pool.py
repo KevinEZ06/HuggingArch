@@ -165,10 +165,11 @@ def _cgroup_cpu_quota(path: str = _CGROUP_CPU_MAX) -> Optional[int]:
     return max(1, -(-q // p))
 
 
-def _usable_cpus() -> int:
+def usable_cpus() -> int:
     """The CPUs this process may run on: its affinity mask (which a
     container's cpuset narrows), capped by its cgroup CPU quota — not the
-    machine's count."""
+    machine's count. The one answer to "how many CPUs may this use":
+    every pool and slot count here and above reads it."""
     try:
         cpus = len(os.sched_getaffinity(0)) or 1
     except AttributeError:  # no affinity call on this platform
@@ -180,14 +181,29 @@ def _usable_cpus() -> int:
 def _max_workers() -> int:
     """Pool size: `HA_SWEEP_POOL_WORKERS` when set (the out-of-process warm
     job sets a small one so it leaves cores to the server), else
-    min(16, usable cpus - 2) (`_usable_cpus`). In the server every heavy request and every
+    min(16, usable cpus - 2) (`usable_cpus`). In the server every heavy request and every
     sweep cell is a job of this pool, so its size is the server's compute
     parallelism."""
-    cpu = _usable_cpus()
+    cpu = usable_cpus()
     raw = os.environ.get("HA_SWEEP_POOL_WORKERS", "").strip()
     if raw:
         return max(0, min(int(raw), cpu))
     return max(0, min(16, cpu - 2))
+
+
+def _max_tasks_per_child() -> Optional[int]:
+    """How many jobs a worker runs before it is replaced.
+
+    A long warm keeps process-local derivation registries; without a bound
+    each worker's RSS grows with every model it has touched. Replacing a
+    worker releases all of that at once, while the pool keeps the other
+    workers and their warm loader state.
+    """
+    raw = os.environ.get("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "").strip()
+    if not raw:
+        return None
+    value = int(raw)
+    return value if value > 0 else None
 
 
 def worker_count() -> int:
@@ -255,6 +271,7 @@ def _get_pool(min_workers: int = 2,
                 max_workers=workers, mp_context=ctx, initializer=_init_worker,
                 initargs=(_worker_imports, _worker_prepare,
                           default_loader_generation(), queue),
+                max_tasks_per_child=_max_tasks_per_child(),
             )
             _progress_q = queue
         except Exception:

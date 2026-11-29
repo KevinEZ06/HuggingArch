@@ -179,6 +179,10 @@ def _reference_footprint_bytes(inv, inputs) -> int:
     # knows, and a new attention oracle states it where it is written.
     if ref is not None and ref.materializes_scores:
         return _score_elements(inv) * 4 + 2 * live
+    if ref is not None and ref.per_rank:
+        # A group's oracle rebuilds every rank's copy of its inputs on this
+        # rank (`RefSpec.per_rank`) and holds each in fp32 too.
+        return 3 * live * max(1, int(inv.dims.get("n_comm_ranks", 1)))
     return 3 * live                      # fp32 copies of the inputs and output
 
 
@@ -266,6 +270,25 @@ COVERAGE_BATCH = 2000
 #: failing used to turn the skip off for the whole run.
 COVERAGE_ATTEMPTS = 3
 COVERAGE_BACKOFF_S = 5.0
+
+
+def _build_case(p, inv, env, inputs, *, in_group: bool = False):
+    """`p`'s case for `inv`. A CUDA cell over a group (`n_comm_ranks` > 1)
+    that this process is not already inside is built on every rank, rank 0
+    being this process (`comm.Group.case`). A rank already inside a group —
+    the NPU or multi-host harness's children — and any other cell, is built
+    here."""
+    if _is_group_cell(inv) and not in_group and env.device == "cuda":
+        from .comm import Group
+        return Group.of(inv.dims["n_comm_ranks"]).case(p, inv, env, inputs)
+    return p.build(inv, env, inputs)
+
+
+def _is_group_cell(inv) -> bool:
+    """A launch over a group of cards: the cell states a group of more than
+    one (`n_comm_ranks`, a declared axis)."""
+    ranks = inv.dims.get("n_comm_ranks")
+    return isinstance(ranks, int) and ranks > 1
 
 
 def _kernel_bench_coverage(jobs: List[Dict], env: Env, result: "RunResult",
@@ -553,7 +576,13 @@ def run_jobs(
         """Attempt one cell with the given providers (`pending`'s entries):
         its inputs and oracle built once, then each provider built, checked
         and timed, every attempt ending in a row or a note."""
-        if (not in_group) and any(p.world for p, *_rest in todo):
+        # `world` names every collective's group axis. On one CUDA machine
+        # the group is `comm.Group` (`_build_case`). An NPU, or a group that
+        # leaves the box, is the external harness: HCCL is not that NCCL
+        # group, and `comm.Group` cannot cross a machine.
+        external = env.device == "npu" or int(nnodes or 1) > 1
+        if ((not in_group) and external
+                and any(p.world for p, *_rest in todo)):
             from .group import GroupFailed, measure_job
             try:
                 # The job the CHILDREN get, stamped here: a collective is
@@ -606,6 +635,12 @@ def run_jobs(
         # run still produced rows — the exact shape of defect this harness
         # exists to refuse (ARCHITECTURE.md, "the failure this prevents").
         device = env.device or "cpu"
+        if not _is_group_cell(inv):
+            # A group left open by a collective cell keeps its NCCL buffers
+            # on card 0, and this cell's inputs and oracle are where an
+            # out-of-memory is recorded: let it go before anything is built.
+            from .comm import Group
+            Group.release()
         def refuse_inputs(detail: str) -> None:
             # The card cannot hold this cell's INPUTS, so no provider of it
             # can run — one recorded refusal per implementation that was
@@ -814,7 +849,7 @@ def run_jobs(
                             f"({type(e).__name__}: {e}); job skipped")
                         log(f"FAIL provider-oracle {label}: {e}")
                         continue
-                case = p.build(inv, env, p_inputs)
+                case = _build_case(p, inv, env, p_inputs, in_group=in_group)
                 case.to_canonical = p.wrap_output(inv, case.to_canonical)
                 # One label per reason, resolved where the reason is known.
                 xrel = xcos = xtyp = xwor = None
@@ -848,7 +883,7 @@ def run_jobs(
                             # call may have written its buffers).
                             log(f"untraced {label}: {e}")
                             trace = recorded.trace
-                            case = p.build(inv, env, p_inputs)
+                            case = _build_case(p, inv, env, p_inputs, in_group=in_group)
                             case.to_canonical = p.wrap_output(
                                 inv, case.to_canonical)
                             err, xrel, xcos, xtyp, xwor = _cross_check(
@@ -914,7 +949,12 @@ def run_jobs(
                             f"rel_err={xrel:.3g} cos={xcos:.5f}")
                         continue
                 try:
-                    stats = time_callable(case.run, align=align, agree=agree)
+                    if case.group is not None:
+                        with case.group.timed() as launch:
+                            stats = time_callable(launch, group=case.group)
+                    else:
+                        stats = time_callable(
+                            case.run, align=align, agree=agree)
                 except TooSlowToMeasure as e:
                     # A `timeout`: one launch costs more than the whole timing
                     # budget, so this implementation cannot be sampled here.

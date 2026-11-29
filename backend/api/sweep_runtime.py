@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import dataclasses
+from functools import lru_cache
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, FrozenSet, Iterator, List, Mapping,
                     Optional, Tuple, get_args)
@@ -23,9 +24,9 @@ from backend.arch.loader import get_default_loader
 from backend.code_trace.provider import recording
 from backend.fingerprint import engine_version, result_version
 from backend.hf.metadata import fetch_config
-from backend.sweep_cache_artifact import SWEEP_CACHE
+from backend.sweep_cache_artifact import SWEEP_CACHE, sweep_disk_bytes
 from backend.measure.cache import (DiskBackend, KeyedCache, MemoryBackend,
-                                   TieredBackend, env_bytes, private_copy)
+                                   TieredBackend, private_copy)
 from backend.api._models import (
     CompareFrontierRequest,
     InferenceEstimateSweepRequest,
@@ -34,7 +35,7 @@ from backend.api._models import (
 )
 from backend.api.estimate_env import resolve_estimate_environment
 from backend.measure.scope import (NONE as NO_MEASUREMENTS, ResultIdentity,
-                                   of_request, of_sweep_step,
+                                   make_key, of_request, of_sweep_step,
                                    theory_of_request)
 from backend.api.offload import (
     call_key,
@@ -96,10 +97,10 @@ def resolved_spec_for(model_id: str) -> Any:
 
 # Declared once with the artifact that bootstraps it at container start.
 _SWEEP_CACHE_DIR = SWEEP_CACHE.directory()
-# Both sweep tiers share the directory's one budget (the directory is the
-# disk the operator sizes); finished answers keep the larger share, the
-# unfinished steps of one running sweep the smaller.
-_SWEEP_DISK_BYTES = env_bytes("HA_SWEEP_CACHE_BYTES", 512 << 20)
+# All disk tiers under the sweep cache directory share its one budget: finished
+# answers and shared projections keep the larger shares, unfinished steps the
+# smaller. The directory is the disk the operator sizes.
+_SWEEP_DISK_BYTES = sweep_disk_bytes()
 _SWEEP = KeyedCache(
     "sweep",
     TieredBackend(
@@ -107,7 +108,7 @@ _SWEEP = KeyedCache(
         # Featured models × DEFAULT_SWEEP_GPUS × 4 modes × 8 degrees is ~800
         # files; --all-gpus × the same grid is a few thousand.
         SWEEP_CACHE.disk(max_files=8000,
-                         max_bytes=_SWEEP_DISK_BYTES * 3 // 4),
+                         max_bytes=_SWEEP_DISK_BYTES * 3 // 8),
     ),
     single_flight=True,
 )
@@ -150,6 +151,35 @@ def set_sweep_remote(remote: Any) -> None:
 # per request, so it moves every decode batch ceiling.
 
 
+def _resolved_config_key(resolved: Any) -> str:
+    """The resolved config's stable key, beside the loader generation.
+
+    A config edit does not always move the loader's generation, but it does
+    move this key. A test double with no config gets one stable marker; the
+    model id beside it keeps even that from colliding.
+    """
+    config = getattr(resolved, "config", None)
+    if config is None:
+        return "no-config"
+    return make_key("resolved-config", config)
+
+
+@lru_cache(maxsize=4096)
+def _model_result_version(model_id: str, generation: int,
+                          config_key: str) -> Optional[str]:
+    """The model's `result_version`, memoised for one spec generation.
+
+    A Scaling warm asks for the same model once per GPU × mode × degree.
+    Resolving the spec is cheap, but deriving `result_version` walks the
+    model's whole program; doing that 540 times per model made the response
+    layer the warm's dominant cost. The cache is keyed by the loader's
+    generation, the one existing owner of a spec edit, so a refine still
+    moves every key.
+    """
+    resolved = resolved_spec_for(model_id)
+    return None if resolved is None else result_version(resolved)
+
+
 def _sweep_version(kind: str, req: Any) -> Optional[str]:
     """The engine part of a sweep's identity: the model's own
     `result_version` (an edit to data this model cannot read leaves its
@@ -162,7 +192,10 @@ def _sweep_version(kind: str, req: Any) -> Optional[str]:
     resolved = resolved_spec_for(req.model_id)
     if resolved is None:
         return None
-    version = result_version(resolved)
+    config_key = _resolved_config_key(resolved)
+    version = _model_result_version(req.model_id, spec_generation(), config_key)
+    if version is None:
+        return None
     schema = (_ESTIMATE_SWEEP_PAYLOAD if kind == _ESTIMATE.kind
               else _PARALLEL_SWEEP_PAYLOAD)
     return f"{version}|{schema}"
@@ -322,18 +355,24 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
             walk_key, metadata = modelWalk
             if plan.gpu_sku not in metadata.get("layoutsByCard", {}):
                 break
-            projectionRequest = gridRequest(
-                walk_key, plan.gpu_sku, plan.knobs.parallel)
-            stepKey = projectionRequest.law_key
-            item = sharedSolPool.record(stepKey.bundle_key, stepKey.record_name)
-            if item is None:
+            lookupRequest = gridRequest(walk_key, plan.gpu_sku, plan.knobs.parallel)
+            stepKey = lookupRequest.law_key
+            record = sharedSolPool.record_with_digest(
+                stepKey.bundle_key, stepKey.record_name)
+            if record is None:
                 break
+            item, recordDigest = record
             law = item["walk"]
             if "refused" in law or "error" in law:
                 break
+            projectionRequest = gridRequest(
+                walk_key, plan.gpu_sku,
+                law.get("parallel", plan.knobs.parallel))
             points = [decode for _key, _prefill, decode in plan.points]
             try:
-                projectedRows = projectServingLawPoints(law, projectionRequest)
+                projectedRows = projectServingLawPoints(
+                    law, projectionRequest, publicEnvelope=True,
+                    recordDigest=recordDigest)
             except Exception:
                 break
             contexts = []
@@ -363,10 +402,12 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                 break
             firstRequest = gridRequest(walk_key, skus[0], cell.parallel)
             stepKey = firstRequest.law_key
-            item = sharedSolPool.record(stepKey.bundle_key, stepKey.record_name)
-            if item is None:
+            record = sharedSolPool.record_with_digest(
+                stepKey.bundle_key, stepKey.record_name)
+            if record is None:
                 projected = None
                 break
+            item, recordDigest = record
             law = item["walk"]
             if "refused" in law:
                 projected = {"refused": law["refused"]}
@@ -378,7 +419,8 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
             failed = False
             for sku in skus:
                 try:
-                    request = gridRequest(walk_key, sku, cell.parallel)
+                    request = gridRequest(
+                        walk_key, sku, law.get("parallel", cell.parallel))
                     ladderRequest = dataclasses.replace(
                         request,
                         decode_batches=(None, *SCALING_DECODE_LADDER),
@@ -387,7 +429,9 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                     entries = []
                     for context, projectedRow in zip(
                             request.contexts,
-                            projectServingLawPoints(law, ladderRequest),
+                            projectServingLawPoints(
+                                law, ladderRequest, publicEnvelope=True,
+                                recordDigest=recordDigest),
                             strict=True):
                         served = projectedRow[0]
                         byBatch = dict(zip(ladderRequest.decode_batches,

@@ -20,11 +20,12 @@ local-repo header readers, the record a snapshot stores (`metadata_record`), tot
 """
 import json
 import logging
-from typing import Any, Dict, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Dict, Optional
 
 from huggingface_hub import errors as hf_errors
 
-from backend.custom_id import is_custom_id, model_path, strip_prefix
+from backend.custom_id import is_custom_id, model_path, registered_on_host, strip_prefix
 
 from ._cache import cache_load_raw, cache_store
 from .header import ReadTensors, SafetensorsHeader
@@ -224,6 +225,15 @@ def fetch_config(model_id: str, overlay_dir: Optional[str] = None
     to classify."""
     if is_custom_id(model_id):
         path = model_path(strip_prefix(model_id)) / "config.json"
+        if not registered_on_host(model_id):
+            # Not registered on this host: a custom model stored with a user
+            # (`spec_generations`), staged into its overlay as a snapshot.
+            # A registered dir wins, as a shared snapshot wins over an
+            # overlay's: the overlay is agent-writable.
+            from backend.arch.snapshots import load_snapshot
+            snap = load_snapshot(model_id, overlay_dir)
+            if snap is not None:
+                return snap.get("config")
         try:
             return json.loads(path.read_text())
         except FileNotFoundError:
@@ -249,6 +259,31 @@ def fetch_config(model_id: str, overlay_dir: Optional[str] = None
         return None
 
 
+def stored_without_checkpoint(model_id: str) -> bool:
+    """Whether `model_id` was stored with no checkpoint — a declared fact,
+    never inferred from a read that came back empty (that is a failed fetch,
+    `fetch_metadata`'s `{}`). Only a custom model can be: one registered on
+    this host without weights (its `meta.json` names no `source_hf_repo`
+    and it keeps no header), or one a user keeps — a model written from a
+    description, stored as a config and a spec, since a user stores no
+    weights. A `custom:<name>` registered on this host is the host's model
+    (its dir wins in `fetch_config` / `fetch_metadata`), so a user's model
+    never shares its name."""
+    if not is_custom_id(model_id):
+        return False
+    if not registered_on_host(model_id):
+        return True
+    root = model_path(strip_prefix(model_id))
+    if any((root / name).is_file()
+           for name in ("checkpoint_header.json", "tensor_patterns.json")):
+        return False
+    try:
+        meta = json.loads((root / "meta.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    return not meta.get("source_hf_repo")
+
+
 def fetch_metadata(model_id: str, overlay_dir: Optional[str] = None
                    ) -> Dict[str, Any]:
     """`model_id`'s checkpoint header and the totals it implies: a custom
@@ -261,6 +296,11 @@ def fetch_metadata(model_id: str, overlay_dir: Optional[str] = None
     # `header` + totals.
     if is_custom_id(model_id):
         root = model_path(strip_prefix(model_id))
+        if not registered_on_host(model_id):
+            # Not registered here: a model a user keeps, which has no
+            # checkpoint (`stored_without_checkpoint`). Its overlay is
+            # agent-writable, so nothing in it is read as one.
+            return {}
         record_path = root / "checkpoint_header.json"
         if record_path.is_file():
             try:
@@ -290,6 +330,23 @@ def fetch_metadata(model_id: str, overlay_dir: Optional[str] = None
     # No snapshot: serving holds no checkpoint scheme, so no tensor is a
     # sidecar (`SCHEME_NONE`); spec generation snapshots a model first.
     return _fetch_metadata_hf(model_id, scheme=SCHEME_NONE, num_bits=0)
+
+
+#: How many shard headers are read at once: a checkpoint of hundreds of
+#: shards is two small hub requests per shard, and read one after another
+#: they are minutes (245 shards, ~7 min) before a model is even matched.
+_SHARD_READERS = 16
+
+#: Told `(done, total)` as shard headers are read, so the work waiting on a
+#: header read reports movement. Set by the API layer (`set_progress_hook`);
+#: None tells no one.
+_progress_hook: Optional[Callable[[int, int], None]] = None
+
+
+def set_progress_hook(hook: Optional[Callable[[int, int], None]]) -> None:
+    """Who is told how many shard headers of a hub read are done."""
+    global _progress_hook
+    _progress_hook = hook
 
 
 def read_header_hf(model_id: str, revision: Optional[str] = None, *,
@@ -331,19 +388,36 @@ def read_header_hf(model_id: str, revision: Optional[str] = None, *,
             if files[shard].lfs.sha256 != mirror_files[shard].lfs.sha256:
                 raise ValueError(f"{read_from}'s {shard} is not {model_id}'s")
 
-    read = ReadTensors()
-    for shard in shards:
+    def read_one(shard: str):
         last_err: Optional[Exception] = None
         for attempt in range(3):
             try:
-                file_meta = api.parse_safetensors_file_metadata(
+                return api.parse_safetensors_file_metadata(
                     source, shard, revision=source_rev)
-                break
             except (OSError, ValueError, *HUB_UNREACHABLE) as e:
                 last_err = e
                 _time.sleep(0.4 * (attempt + 1))
-        else:
-            raise OSError(f"{model_id}: shard {shard} header unreadable: {last_err}")
+        raise OSError(f"{model_id}: shard {shard} header unreadable: {last_err}")
+
+    # Read side by side; tensors are added in shard order, so the header
+    # does not depend on which read came back first.
+    total = len(shards)
+    if _progress_hook is not None:
+        _progress_hook(0, total)
+    ex = ThreadPoolExecutor(max_workers=min(_SHARD_READERS, total))
+    try:
+        futures = {ex.submit(read_one, shard): shard for shard in shards}
+        metas = {}
+        for done, fut in enumerate(as_completed(futures), 1):
+            metas[futures[fut]] = fut.result()
+            if _progress_hook is not None:
+                _progress_hook(done, total)
+    finally:
+        # One unreadable shard fails the read: the rest are not fetched.
+        ex.shutdown(cancel_futures=True)
+    read = ReadTensors()
+    for shard in shards:
+        file_meta = metas[shard]
         for name, t in file_meta.tensors.items():
             read.add(name, str(t.dtype), t.shape,
                      int(t.data_offsets[1] - t.data_offsets[0]), shard=shard)

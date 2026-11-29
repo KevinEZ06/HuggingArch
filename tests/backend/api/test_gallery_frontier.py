@@ -189,19 +189,25 @@ def test_a_layout_draws_the_batches_that_fit_and_max_once():
     res = f._restamp_layout(
         _serving_law_record(max_batch=100), "B200", ParallelConfig(tp_attention=2))
     pts = _theory_at(res, GALLERY_SEQ_LENS[0])
-    assert sorted(_batch(p) for p in pts) == [1, 2, 4, 8, 16, 32, 64, 100]
+    # The max resolves to the rung: 100 -> 64 (`docs/sweep_card_class.md`
+    # §2.C). It coincides with b64, so the one point is named by the `max`
+    # display alias.
+    assert sorted(_batch(p) for p in pts) == [1, 8, 16, 32, 64]
+    assert [p["batch_key"] for p in pts if _batch(p) == 64] == ["max"]
     assert all(p["parallel"] == ParallelConfig(tp_attention=2).to_dict()
                for p in pts)
     assert _theory_at(res, GALLERY_SEQ_LENS[-1]) == []
-    assert len(FRONTIER_BATCH_GRID) == 12
+    assert len(FRONTIER_BATCH_GRID) == 10
 
 
 def test_a_batch_that_does_not_fit_is_not_drawn():
-    """62 requests fit per GPU: 64 and above are absent, max is 62 once."""
+    """62 requests fit per GPU: 64 and above are absent; max is the rung
+    (62 -> 32), coinciding with b32, so the one point is named `max`."""
     res = f._restamp_layout(
         _serving_law_record(max_batch=62), "B200", ParallelConfig(tp_attention=2))
     pts = _theory_at(res, GALLERY_SEQ_LENS[0])
-    assert sorted(_batch(p) for p in pts) == [1, 2, 4, 8, 16, 32, 62]
+    assert sorted(_batch(p) for p in pts) == [1, 8, 16, 32]
+    assert [p["batch_key"] for p in pts if _batch(p) == 32] == ["max"]
 
 
 def test_a_layout_with_no_room_for_a_request_draws_nothing():
@@ -317,17 +323,20 @@ def test_a_plain_view_omits_a_batch_served_only_by_the_draft(monkeypatch):
     entry = {"model_id": "m", "layouts": [], "error": None,
              "draft_unavailable": None}
     entry["_theory"] = f._restamp_layout(
-        _serving_law_record(max_batch=2, draft_max_batch=3,
+        _serving_law_record(max_batch=8, draft_max_batch=17,  # rung 16, above plain rung 8
                             speculative=True),
         "B200", ParallelConfig(tp_attention=2))["theory"]
     by_batch = {point["sol"]["phases"]["decode"]["batch"]: point
                 for point in entry["_theory"] if point["seq"] == sk}
-    assert 3 in by_batch and by_batch[3]["sol"]["phases"]["decode"][
+    assert 16 in by_batch and by_batch[16]["sol"]["phases"]["decode"][
         "binding"]["speculative_draft_tokens"] == 1
+    # The draft-only max rung coincides with b16, so the one point is named
+    # by the display alias every surface uses.
+    assert by_batch[16]["batch_key"] == "max"
     plain = f._read_entry(entry, f.FrontierView("B200"))
-    assert sorted(point["batch"] for point in plain["frontier"][sk]) == [2]
+    assert sorted(point["batch"] for point in plain["frontier"][sk]) == [8]
     k1 = f._read_entry(entry, f.FrontierView("B200", draft_tokens=1))
-    assert sorted(point["batch"] for point in k1["frontier"][sk]) == [3]
+    assert sorted(point["batch"] for point in k1["frontier"][sk]) == [16]
     for point in entry["_theory"]:
         at_k1 = f._at_view(point, f.FrontierView("B200", draft_tokens=1))
         if at_k1 is not None:
@@ -344,8 +353,8 @@ def test_a_plain_view_omits_a_batch_served_only_by_the_draft(monkeypatch):
             _fold_into(item["sol"]["phases"]["decode"], t_measured=0.02)
 
     monkeypatch.setattr(f, "measure_points", fold)
-    for view, want in ((f.FrontierView("B200"), {1, 2}),
-                       (f.FrontierView("B200", draft_tokens=1), {1, 2, 3})):
+    for view, want in ((f.FrontierView("B200"), {1, 8}),
+                       (f.FrontierView("B200", draft_tokens=1), {1, 8, 16})):
         folded.clear()
         rates = f._measured_rates(
             entry, lambda _i, _point: {"any": 1}, view, None)
@@ -786,7 +795,8 @@ def _built_entry(monkeypatch, cards=("B200",), calls=None):
     to constant points; these tests own Gallery's cache and fold behavior."""
     monkeypatch.setattr(f, "draft_refusal", lambda mid: None)
 
-    def restamp(_walked, _gpu_sku, cfg, _walk_key=None, _view=None):
+    def restamp(_walked, _gpu_sku, cfg, _walk_key=None, _view=None,
+                recordDigest=None):
         return {
             "theory": [
                 _timed_item(str(seq), measure_record="test-record",
@@ -1241,11 +1251,16 @@ def test_one_request_reads_the_lake_once(monkeypatch):
 
     seen: list = []
 
-    def read(model_id, view, track=None, *, cache_only=False):
+    def kept(model_ids, view, track):
+        seen.append(track)
+        return {"b/2": {"model_id": "b/2"}}
+
+    def read(model_id, view, track=None):
         seen.append(track)
         return {"drawn": {"model_id": model_id}}
 
     monkeypatch.setattr(f, "_frontier_scope", scope)
+    monkeypatch.setattr(f, "_kept_drawings", kept)
     monkeypatch.setattr(f, "_frontier_read", read)
     monkeypatch.setattr(f, "iter_snapshot_ids", lambda: ["a/1", "b/2", "c/3"])
     out = asyncio.run(f.build_frontier(f.FrontierView("B200")))
@@ -1305,9 +1320,11 @@ def test_a_cold_frontier_publishes_kept_models_at_once_and_computes_in_the_clien
     monkeypatch.setattr(f, "_model_concurrency", lambda: 1)
     monkeypatch.setattr(f, "iter_snapshot_ids", lambda: ["a/1", "b/2", "c/3"])
 
-    def read(model_id, view, track=None, *, cache_only=False):
-        if model_id == "c/3":
-            return {"drawn": {"model_id": model_id}}
+    def kept(model_ids, view, track):
+        return {"c/3": {"model_id": "c/3"}}
+
+    def read(model_id, view, track=None):
+        assert model_id != "c/3", "a kept model is read once, with the rest"
         return {"walk": {"cards": [], "layouts": []}}
 
     computed: list = []
@@ -1317,6 +1334,7 @@ def test_a_cold_frontier_publishes_kept_models_at_once_and_computes_in_the_clien
         await asyncio.sleep(0.3)
         return {"model_id": model_id}
 
+    monkeypatch.setattr(f, "_kept_drawings", kept)
     monkeypatch.setattr(f, "_frontier_read", read)
     monkeypatch.setattr(f, "_compute_frontier", compute)
     view = f.FrontierView("B200")
@@ -1364,9 +1382,7 @@ def _route_scenario(monkeypatch, scopes, states_by_call):
         calls["scope"] += 1
         return got
 
-    def read(model_id, view, track=None, *, cache_only=False):
-        if cache_only:
-            return {}
+    def read(model_id, view, track=None):
         time.sleep(0.3)
         if track[1] == "none":               # the SOL partial a "reads" build publishes first
             return {"drawn": {"model_id": model_id, "measured_track": {"state": "none"}}}
@@ -1378,6 +1394,7 @@ def _route_scenario(monkeypatch, scopes, states_by_call):
     monkeypatch.setattr(f, "_frontier_scope", scope)
     monkeypatch.setattr(f, "_model_concurrency", lambda: 1)
     monkeypatch.setattr(f, "iter_snapshot_ids", lambda: ["a/1"])
+    monkeypatch.setattr(f, "_kept_drawings", lambda *_args: {})
     monkeypatch.setattr(f, "_frontier_read", read)
     ask = dict(gpu_sku="B200", gpu_memory_fraction=0.9, comm_latency_us=2.0,
                launch_floor_us=1.0, draft_tokens=0, acceptance_rate=0.7,
@@ -1454,6 +1471,63 @@ def test_a_bare_frontier_request_and_its_explicit_defaults_are_one_identity(monk
     assert len(keys) == 3 and len(set(keys)) == 1
 
 
+def test_the_kept_read_prices_nothing(monkeypatch, tmp_path):
+    """`_kept_drawings` answers a view already drawn and misses one that is
+    not — another floor — without folding or reading the entry: it is the
+    one read a request runs outside the ranked slots, so it must stay cache
+    reads alone."""
+    _entries, reads, folds = _kept(monkeypatch, tmp_path)
+    plan, results = _built_entry(monkeypatch)
+    view = f.FrontierView("B200")
+    first = f._finish_frontier("test/Model", view, plan, results)
+    track = f._view_scope(view)
+    n_folds, n_reads = len(folds), len(reads)
+    assert f._kept_drawings(["test/Model"], view, track) == {
+        "test/Model": first}
+    assert f._kept_drawings(
+        ["test/Model"], view._replace(comm_latency_us=7.0), track) == {}
+    assert (len(folds), len(reads)) == (n_folds, n_reads)
+
+
+def test_a_view_switched_back_to_prices_nothing(monkeypatch):
+    """A view whose every model is drawn — the GPU a client switches back
+    to — is one job of cache reads (`_kept_drawings`) and no per-model read:
+    nothing of it queues behind the view the client left. A model it misses
+    is read in a ranked slot (`run_ranked`), at the client's urgency."""
+    import asyncio
+
+    track = (f.NO_MEASUREMENTS, "none")
+    monkeypatch.setattr(f, "_frontier_scope", lambda: track)
+    monkeypatch.setattr(f, "iter_snapshot_ids", lambda: ["a/1", "b/2"])
+    jobs: list = []
+
+    async def off_loop(fn, *args, **_kw):
+        jobs.append(fn.__name__)
+        return fn(*args)
+
+    async def ranked(fn, *args, name=None):
+        jobs.append(("ranked", fn.__name__, name))
+        return fn(*args)
+
+    monkeypatch.setattr(f, "run_off_loop", off_loop)
+    monkeypatch.setattr(f, "run_ranked", ranked)
+    monkeypatch.setattr(f, "_frontier_read", lambda mid, view, track=None: {
+        "drawn": {"model_id": mid}})
+    monkeypatch.setattr(f, "_kept_drawings", lambda ids, view, track: {
+        mid: {"model_id": mid} for mid in ids})
+    view = f.FrontierView("B200")
+    out = asyncio.run(f.build_frontier(view))
+    assert [m["model_id"] for m in out["models"]] == ["a/1", "b/2"]
+    assert jobs == ["<lambda>"]
+
+    jobs.clear()
+    monkeypatch.setattr(f, "_kept_drawings", lambda ids, view, track: {
+        "a/1": {"model_id": "a/1"}})
+    out = asyncio.run(f.build_frontier(view))
+    assert [m["model_id"] for m in out["models"]] == ["a/1", "b/2"]
+    assert jobs == ["<lambda>", ("ranked", "<lambda>", "b/2")]
+
+
 def test_a_measured_cache_hit_returns_without_computing(monkeypatch):
     """The lake being readable never invalidates a drawing already kept for
     its own track (`frontier_model` must not fall back to a second walk)."""
@@ -1481,10 +1555,11 @@ def test_a_measured_request_publishes_sol_before_the_fold(monkeypatch):
     monkeypatch.setattr(f, "_frontier_scope", lambda: track)
     monkeypatch.setattr(f, "iter_snapshot_ids", lambda: ["a/1"])
     monkeypatch.setattr(f, "_model_concurrency", lambda: 1)
+    monkeypatch.setattr(f, "_kept_drawings", lambda *_args: {})
     monkeypatch.setattr(
         f, "_frontier_read",
-        lambda model, view_arg, track_arg=None, *, cache_only=False:
-        {} if cache_only or track_arg[1] == "reads" else {"walk": {}})
+        lambda model, view_arg, track_arg=None:
+        {} if track_arg[1] == "reads" else {"walk": {}})
     monkeypatch.setattr(f, "_layout_law", lambda item: {"schema": "law"})
     monkeypatch.setattr(f, "_finish_frontier", lambda *args, **kwargs: {
         "model_id": args[0], "track": kwargs.get("track")})

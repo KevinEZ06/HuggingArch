@@ -42,6 +42,13 @@ class RefSpec:
     #: (`driver._reference_footprint_bytes`) asks the oracle here, rather
     #: than keeping its own list of the signatures whose reference does it.
     materializes_scores: bool = False
+    #: For a launch over a group (`n_comm_ranks`): the inputs every rank
+    #: holds its OWN copy of — the contributions an exchange moves — as
+    #: opposed to the ones every rank holds alike (a replicated residual, a
+    #: weight). Rank r's copy is rank 0's turned by `comm.rank_tensor`, so a
+    #: reference that reads only rank 0's inputs can rebuild every rank's and
+    #: compute what the exchange must produce. Empty for a one-process cell.
+    per_rank: Tuple[str, ...] = ()
 
 
 def input_generator(inv: Invocation, device: str) -> Any:
@@ -1609,13 +1616,20 @@ def _allreduce_fused_rmsnorm_inputs(inv: Invocation, device: str, gen: Any) -> D
     return out
 
 
+def _allreduce_fused_rmsnorm_reference(inputs: Dict[str, Any]) -> Any:
+    """Rank 0's output: the norm of the residual plus every rank's `x`
+    summed. Every rank's `x` is rebuilt from rank 0's (`RefSpec.per_rank`),
+    so a launch that never reduced across the group — the one-process floor
+    that once cross-checked green — does not agree with this."""
+    from .comm import rank_tensor
+    world = int(inputs["n_comm_ranks"])
+    x = sum(rank_tensor(inputs["x"], r, world).float() for r in range(world))
+    return _fused_add_rmsnorm_reference({**inputs, "x": x})
+
+
 register_ref("allreduce_fused_rmsnorm",
-             # No reference: on one process the all-reduce is the identity,
-             # so a residual+norm oracle would agree with a provider that
-             # also omitted the collective — which is how a kernel that
-             # never communicated cross-checked green. A provider that runs
-             # `n_comm_ranks` processes brings its own.
-             RefSpec(_allreduce_fused_rmsnorm_inputs, None))
+             RefSpec(_allreduce_fused_rmsnorm_inputs,
+                     _allreduce_fused_rmsnorm_reference, per_rank=("x",)))
 
 
 # ---------------------------------------------------------------------------
@@ -5336,33 +5350,16 @@ def _collective_rank_seeds(inv: Invocation, ranks: int):
 
     Owned by `Invocation.seed_for_rank`. This module reads the method; it
     does not mix `seed + rank` itself, so two ranks cannot disagree about
-    what the others held.
+    what the others held. The bytes a rank actually holds are not this
+    draw: they are rank 0's buffer turned by `comm.rank_tensor`, which is
+    what `comm.Group` applies (`RefSpec.per_rank`) and what the oracle
+    reduces. The seeds stay on the inputs so a rank can still name the
+    draw `seed_for_rank` would have made.
     """
     try:
         return tuple(inv.seed_for_rank(r) for r in range(ranks))
     except ValueError:
         return None
-
-
-def _collective_payload(signature: str, n_elems: int, ranks: int, rank: int,
-                        dtype, device: str, seed: int):
-    """This rank's buffer at `seed`, on `device`.
-
-    The cell's payload is always `n_comm_elems` (eval's T). all-gather's
-    T is the gathered buffer, so this rank only draws its send shard of
-    T/N and places it; the other collectives draw the whole T.
-    """
-    import torch
-    gen = torch.Generator("cpu").manual_seed(int(seed))
-    dt = dtype if dtype is not None else torch.float32
-    if signature == "all_gather" and ranks > 1 and n_elems % ranks == 0:
-        chunk = n_elems // ranks
-        shard = torch.randn(chunk, dtype=torch.float32, generator=gen)
-        payload = torch.zeros(n_elems, dtype=torch.float32)
-        payload[int(rank) * chunk:(int(rank) + 1) * chunk] = shard
-        return payload.to(dtype=dt, device=device)
-    payload = torch.randn(n_elems, dtype=torch.float32, generator=gen)
-    return payload.to(dtype=dt, device=device)
 
 
 def _collective_inputs(inv: Invocation, device: str, gen: Any) -> Dict[str, Any]:
@@ -5385,50 +5382,33 @@ def _collective_inputs(inv: Invocation, device: str, gen: Any) -> Dict[str, Any]
     for whichever of them the signature's cell declares, so the flat
     exchange's inputs do not change.
 
-    An oracle only where there is something to compare. On ONE process
-    every one of these collectives is the identity, so a reference built
-    here would agree with a provider that never communicated — which is
-    exactly how a fused all-reduce once cross-checked green without a
-    fabric. So the payload is drawn at the cell's `gen` and no reference
-    is offered.
-
-    A cell measured by a real GROUP is the other case: each rank draws at
-    `Invocation.seed_for_rank`, so two ranks of one all-reduce do NOT hold
-    the same buffer, and `_collective_reference` rebuilds every rank from
-    those seeds and reduces them on the CPU. A kernel that moved nothing
-    then disagrees, which is the comparison the single-process path cannot
-    have. `_collective_rank_seeds` returns None exactly when there is no
-    keyed group, which is what selects between the two.
+    The payload is each rank's own (`RefSpec.per_rank`): rank r holds rank
+    0's turned by `comm.rank_tensor`, which is what lets the oracle below
+    compute the exchange from rank 0's copy alone — and what keeps a launch
+    that never communicated (on one process every collective is the
+    identity) from agreeing with it. `comm.Group` applies that turn after
+    this function, and only on the peers; a caller that already knows its
+    rank (the multi-host harness, one process per die) gets the turn here,
+    from `inv.rank`, so the two paths hold the same bytes.
     """
     import torch
     dims = _dims(inv)
     ranks = int(dims["n_comm_ranks"])
-    shape = _shape(inv, "payload")
-    dt = _dtype(inv.dtype)
-    seeds = _collective_rank_seeds(inv, ranks)
-    if seeds is None:
-        payload = torch.randn(*shape, dtype=dt, device=device, generator=gen)
-    else:
-        n_elems = 1
-        for extent in shape:
-            n_elems *= int(extent)
-        payload = _collective_payload(
-            inv.signature, n_elems, ranks, int(inv.rank), dt, device,
-            seeds[int(inv.rank)])
-        if payload.shape != shape:
-            payload = payload.reshape(*shape)
+    payload = torch.randn(*_shape(inv, "payload"),
+                          dtype=_dtype(inv.dtype), device=device, generator=gen)
+    rank = int(inv.rank)
+    if rank:
+        from .comm import rank_tensor
+        payload = rank_tensor(payload, rank, ranks)
     out = {
         "payload": payload,
         "n_comm_ranks": ranks,
         "n_comm_stride": int(dims["n_comm_stride"]),
-        # What `_collective_reference` needs to rebuild the other ranks;
-        # `rank_seeds` is None on the single-process path, which is what
-        # makes that path offer no reference at all.
-        "rank": int(inv.rank),
-        "signature": inv.signature,
-        "rank_seeds": seeds,
-        "payload_dtype": inv.dtype,
+        "rank": rank,
     }
+    seeds = _collective_rank_seeds(inv, ranks)
+    if seeds is not None:
+        out["rank_seeds"] = seeds
     # Only what this signature's cell declares: the flat exchange's inputs
     # must not so much as LOOK at a routing axis, or every collective would
     # read dims its cell does not have
@@ -5441,87 +5421,78 @@ def _collective_inputs(inv: Invocation, device: str, gen: Any) -> Dict[str, Any]
     return out
 
 
-def _collective_reference(inputs: Dict[str, Any]):
-    """The collective's result on this rank, reconstructed from every
-    rank's seed.
+def _canonical_payload(inputs: Dict[str, Any]):
+    """Rank 0's buffer, recovered when `payload` is already this rank's copy.
 
-    REFUSES without `rank_seeds`. On one process the collective IS the
-    identity, so returning the payload unchanged would be a reference that
-    a provider which never communicated agrees with — green for a kernel
-    that moved nothing, which is the failure this whole per-rank draw
-    exists to prevent. `_collective_oracle` asks first and offers no
-    reference at all in that case; reaching here without seeds is a bug
-    in that gate, not a cell to wave through.
+    `rank_tensor` rolls by `rank * (n // world + 1)`. Rank 0's copy is the
+    buffer itself, so a reference asked on rank 0 — `comm.Group`'s
+    cross-check, and a caller that passed the canonical buffer with no
+    rank — is unchanged.
     """
-    import torch
     payload = inputs["payload"]
-    ranks = int(inputs["n_comm_ranks"])
+    world = int(inputs["n_comm_ranks"])
     rank = int(inputs.get("rank", 0) or 0)
-    signature = str(inputs.get("signature") or "")
-    seeds = inputs.get("rank_seeds")
-    if not seeds or ranks < 2:
-        raise ValueError(
-            "collective reference asked for without per-rank seeds: on one "
-            "process this collective is the identity and any reference here "
-            "would pass a kernel that never communicated")
-    dt = payload.dtype
-    n_elems = int(payload.numel())
-    device = payload.device
-    payloads = [
-        _collective_payload(signature, n_elems, ranks, r, torch.float32,
-                            "cpu", seeds[r]).reshape(-1)
-        for r in range(ranks)
-    ]
-    stacked = torch.stack(payloads, dim=0)
-    if signature == "all_reduce":
-        out = stacked.sum(dim=0)
-    elif signature == "all_gather":
-        chunk = n_elems // ranks
-        out = torch.cat([p[r * chunk:(r + 1) * chunk]
-                         for r, p in enumerate(payloads)], dim=0)
-    elif signature == "reduce_scatter":
-        chunk = n_elems // ranks
-        reduced = stacked.sum(dim=0)
-        out = reduced[rank * chunk:(rank + 1) * chunk]
-    elif signature == "all_to_all":
-        chunk = n_elems // ranks
-        out = torch.cat([payloads[peer][rank * chunk:(rank + 1) * chunk]
-                         for peer in range(ranks)], dim=0)
-    elif signature == "send_recv":
-        peer = rank ^ 1 if ranks == 2 else (rank + 1) % ranks
-        out = payloads[peer]
-    else:
-        out = stacked.sum(dim=0)
-    return out.to(dtype=dt, device=device)
+    if rank == 0 or payload.numel() <= 1:
+        return payload
+    n = payload.numel()
+    shift = (rank * (n // world + 1)) % n
+    return payload.reshape(-1).roll(-shift).reshape(payload.shape)
 
 
-# Which signatures those are is the catalog's own declaration — the
-# signatures whose cell IS a collective launch (`shape_projection`), asked
-# rather than restated as a list of collective names here.
-def _collective_oracle(inputs: Dict[str, Any]):
-    """The reference, or none at all.
-
-    A cell measured by a real group carries every rank's seed, so the
-    other ranks can be rebuilt and a kernel that moved nothing disagrees.
-    A single-process cell carries no seeds and gets NO reference: there
-    the collective is the identity and any reference would agree with a
-    provider that never communicated.
-    """
-    if not inputs.get("rank_seeds"):
-        # The driver reads a raising reference as `no_reference` and
-        # measures without a cross-check, which is the honest answer here
-        # — not the identity this cell would otherwise agree with.
-        raise ValueError(
-            "a collective on one process is the identity; a provider that "
-            "brings `n_comm_ranks` processes brings its own comparison")
-    return _collective_reference(inputs)
+def _ranks_payload(inputs: Dict[str, Any]) -> Tuple[int, int, list]:
+    """(ranks, an equal share, every rank's flattened payload in fp32)."""
+    from .comm import rank_tensor
+    canonical = _canonical_payload(inputs)
+    world = int(inputs["n_comm_ranks"])
+    return world, canonical.numel() // world, [
+        rank_tensor(canonical, r, world).reshape(-1).float() for r in range(world)]
 
 
+def _all_reduce_reference(inputs: Dict[str, Any]) -> Any:
+    """Every rank ends with the sum of every rank's payload."""
+    _, _, flat = _ranks_payload(inputs)
+    return sum(flat)
+
+
+def _all_gather_reference(inputs: Dict[str, Any]) -> Any:
+    """Every rank ends with every rank's own shard (rank r's r-th), in order."""
+    import torch
+    world, k, flat = _ranks_payload(inputs)
+    return torch.cat([flat[r][r * k:(r + 1) * k] for r in range(world)])
+
+
+def _reduce_scatter_reference(inputs: Dict[str, Any]) -> Any:
+    """This rank ends with its slice of the sum. Rank 0 keeps the first."""
+    _, k, flat = _ranks_payload(inputs)
+    rank = int(inputs.get("rank", 0) or 0)
+    return sum(f[rank * k:(rank + 1) * k] for f in flat)
+
+
+def _all_to_all_reference(inputs: Dict[str, Any]) -> Any:
+    """This rank ends with its slice of every rank's payload, in rank order.
+    Rank 0 keeps the first slice of each."""
+    import torch
+    _, k, flat = _ranks_payload(inputs)
+    rank = int(inputs.get("rank", 0) or 0)
+    return torch.cat([f[rank * k:(rank + 1) * k] for f in flat])
+
+
+for _name, _reference in (("all_reduce", _all_reduce_reference),
+                          ("all_gather", _all_gather_reference),
+                          ("reduce_scatter", _reduce_scatter_reference),
+                          ("all_to_all", _all_to_all_reference)):
+    register_ref(_name, RefSpec(_collective_inputs, _reference,
+                                per_rank=("payload",)))
+
+# Every other collective (the routed exchange, the pipeline hop) gets its
+# inputs and no oracle yet: no provider measures it. Which signatures are
+# collectives is the catalog's own declaration — the cell IS a collective
+# launch (`shape_projection`) — asked rather than restated here.
 for _sig in all_signatures():
-    if _sig.shape_projection == "collective":
-        register_ref(_sig.name, RefSpec(_collective_inputs,
-                                        _collective_oracle))
-del _sig
+    if _sig.shape_projection == "collective" and get_ref(_sig.name) is None:
+        register_ref(_sig.name, RefSpec(_collective_inputs, None,
+                                        per_rank=("payload",)))
+del _sig, _name, _reference
 
 
 # ---------------------------------------------------------------------------

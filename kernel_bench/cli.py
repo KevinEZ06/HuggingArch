@@ -417,21 +417,39 @@ def _cmd_run(argv: List[str]) -> int:
     elif comm_domain is None:
         comm_domain = "host"
 
+    # Every card this run can touch, taken together. A collective job names
+    # its dies (`dies_for_jobs`); a run with none still sees every visible
+    # card, because a collective cell runs a rank on each of them. One lock
+    # holds the set, in identity order (`GpuLock`), so two runs that see the
+    # same cards cannot each hold one and wait for the other. Waiting
+    # (`--wait-for-gpu`) lets go between tries rather than holding one card
+    # idle while another is busy.
+    import time
+
     from .group import dies_for_jobs
     from .gpulock import GpuBusy, GpuLock
     group_dies = dies_for_jobs(jobs, stride=args.comm_stride,
                                origin=args.comm_origin)
-    lock = GpuLock(wait=args.wait_for_gpu, enabled=not args.no_gpu_lock,
-                   **({"devices": group_dies} if group_dies else {}))
-    try:
-        lock.acquire()
-    except GpuBusy as e:
-        print(f"\nREFUSED: {e}")
-        return 2
-    if lock.active:
-        print(f"gpu lock: held ({lock.path})")
-    if lock.preflight_warning:
-        print(f"WARNING: {lock.preflight_warning}")
+    devices = (group_dies if group_dies
+               else list(range(max(1, env.devices or 0))))
+    locks = [GpuLock(devices=devices, enabled=not args.no_gpu_lock)]
+    while True:
+        try:
+            for lock in locks:
+                lock.acquire()
+            break
+        except GpuBusy as e:
+            for lock in locks:
+                lock.release()
+            if not args.wait_for_gpu:
+                print(f"\nREFUSED: {e}")
+                return 2
+            time.sleep(10)
+    for lock in locks:
+        if lock.active:
+            print(f"gpu lock: held ({lock.path})")
+        if lock.preflight_warning:
+            print(f"WARNING: {lock.preflight_warning}")
 
     bad: list = []
     append, measured_keys = resume_from_output(
@@ -531,7 +549,12 @@ def _cmd_run(argv: List[str]) -> int:
         return 1
     finally:
         writer.close()
-        lock.release()
+        # The group's ranks leave their cards before the cards are unlocked:
+        # the next run's lock would otherwise find them there.
+        from .comm import Group
+        Group.release()
+        for lock in locks:
+            lock.release()
 
     from collections import Counter
     outcomes = Counter(_benchmarks.outcome_of(r) for r in res.rows)
@@ -713,6 +736,16 @@ def _cmd_run_all(argv: List[str]) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="print the per-env commands without running them")
     args = ap.parse_args(argv)
+    # A stop (the queue passing its SIGTERM on, an operator's kill) must stop
+    # the env this run is supervising too: each runs in its own session, so
+    # nothing reaches it unless the supervisor is unwound and stops it
+    # (`supervisor.supervise_process`). Python's default for SIGTERM exits
+    # without unwinding; this makes it an exit that does.
+    import signal
+
+    def _stop(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, _stop)
 
     import os
     import pathlib
@@ -1173,7 +1206,9 @@ def _cmd_upload(argv: List[str]) -> int:
                             "make_public": bool(args.public)}).encode()
         req = urllib.request.Request(url, data=body, method="POST", headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {args.token}"})
+            "Authorization": f"Bearer {args.token}",
+            # urllib's default UA is refused at a Cloudflare edge (403, 1010).
+            "User-Agent": "huggingarch-kernel-bench/1"})
         tag = os.path.basename(f)
         try:
             with urllib.request.urlopen(req, timeout=180) as resp:

@@ -34,6 +34,7 @@ from backend.measure.auto_sweep import (
 )
 from backend.inference.defaults import (COMM_LATENCY_US_DEFAULT,
                                        LAUNCH_FLOOR_US_DEFAULT)
+from backend.inference.capacity import max_batch_rung
 from backend.inference.sol_law import (
     FloorCard,
     LawGraph,
@@ -221,7 +222,7 @@ def test_a_stored_k1_measure_is_the_direct_speculative_walk():
         capacityCards=("H100-SXM",), capacityContexts=(1024,),
         measureContexts=(1024,), measureBatchGrid=[{"decode_batch_size": 1}])
     table = record["phases"]["decode"]["measurePoints"]
-    assert table["schema"] == "measure-points-v7"
+    assert table["schema"] == "measure-points-v8"
     ks = {int(point["draftTokens"]) for point in table["points"]}
     assert ks == {0, *FRONTIER_DRAFT_TOKENS}
     stored = servingMeasurePoint(
@@ -248,8 +249,9 @@ def test_a_stored_measure_point_survives_json_and_the_matrix_fold():
         measureContexts=(1024,), measureBatchGrid=[{"decode_batch_size": 1}])
     throughJson = json.loads(json.dumps(record))
     table = throughJson["phases"]["decode"]["measurePoints"]
-    assert table["cardless"]
+    # A walk class's table names no card; a reader stamps its own.
     assert all("gpu" not in point for point in table["points"])
+    assert gpu not in json.dumps(table)
     ks = [0, 1] if record.get("speculative") else [0]
     wanted = [(1024, 1, k) for k in ks]
     assert set(wanted) <= {
@@ -297,8 +299,8 @@ def test_stored_measure_points_are_point_keys_after_json():
         assert record.get("schema") == gallery.walkRecordSchema, (model, record)
         throughJson = json.loads(json.dumps(record))
         table = throughJson["phases"]["decode"]["measurePoints"]
-        assert table["cardless"]
         assert all("gpu" not in point for point in table["points"])
+        assert not any(card in json.dumps(table) for card in cards)
         publicPoints = {(int(point["context"]), int(point["batch"]),
                          int(point.get("draftTokens", 0)))
                         for point in table["points"]}
@@ -309,12 +311,15 @@ def test_stored_measure_points_are_point_keys_after_json():
             if (ceiling <= 0 or fact.get("infeasibility_reason")
                     or fact.get("beyond_max_context")):
                 continue
+            # The `max` public point is the rung (`max_batch_rung`,
+            # docs/sweep_card_class.md §2.C): the stored table's max point is
+            # the rung the panels draw, the exact ceiling a capacity fact.
             expected = {
                 (int(fact["context"]), int(item["decode_batch_size"]), 0)
                 for item in FRONTIER_BATCH_GRID
                 if item["decode_batch_size"] is not None
                 and int(item["decode_batch_size"]) <= ceiling
-            } | {(int(fact["context"]), ceiling, 0)}
+            } | {(int(fact["context"]), max_batch_rung(ceiling), 0)}
             if record.get("speculative"):
                 draftFacts = record.get("draft_capacity") or []
                 draftCeiling = next(
@@ -329,7 +334,7 @@ def test_stored_measure_points_are_point_keys_after_json():
                         for item in FRONTIER_BATCH_GRID
                         if item["decode_batch_size"] is not None
                         and int(item["decode_batch_size"]) <= draftCeiling
-                    } | {(int(fact["context"]), draftCeiling, k)
+                    } | {(int(fact["context"]), max_batch_rung(draftCeiling), k)
                          for k in FRONTIER_DRAFT_TOKENS}
             missing = expected - publicPoints
             assert not missing, (model, fact["gpu_sku"], fact["context"],

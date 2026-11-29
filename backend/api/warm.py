@@ -30,7 +30,9 @@ queued remote writes are drained before the process exits.
 The gallery has no precision axis: every model is shown as shipped.
 Its offline frontier warm hands one card class every missing model × layout
 walk in one ranked queue (parameter count × layout GPUs, largest first); a
-model's entry is assembled only after all of its layouts have landed.
+model's entry is assembled only after all of its layouts have landed. The
+walk classes run side by side, one chain each (`warm_by_class`), ranked in
+Gallery order so a later class fills only the slots an earlier one leaves.
 """
 from __future__ import annotations
 
@@ -40,19 +42,21 @@ import logging
 import os
 import pathlib
 import sys
+import time
 from typing import Any, Callable
 
 from backend.fingerprint import engine_version
 from backend.measure.cache import WRITE_BEHIND
+from backend.measure.timing import log_timing
 from backend.api._models import (
     BatchPoint,
     InferenceEstimateSweepRequest,
     InferenceParallelSweepRequest,
 )
+from backend.arch.snapshots import iter_snapshot_ids
 from backend.api.gallery_overview import (
     _GALLERY_CACHE_DIR,
     build_model_facts,
-    featured_examples,
 )
 from backend.api.gallery_frontier import (
     FrontierView, keepSharedWalk, warm_frontier,
@@ -67,6 +71,7 @@ from backend.api.sweep_runtime import (
 from backend.api import offload
 from backend.measure import pool
 from backend.inference import gpu_specs
+from backend.inference.card import Card
 from backend.inference.parallel_sweep import (
     ALL_MODES,
     default_sweep_gpus,
@@ -76,8 +81,8 @@ from backend.inference.sweep_grid import (
     DEFAULT_INFER_MODEL,
     GALLERY_GPUS,
     GALLERY_LANDING_GPU,
+    GALLERY_SEQ_LENS,
     ROUTINE_OUTPUT_TOKENS,
-    ROUTINE_SEQ_LENS,
     SCALING_PANEL_BATCH_GRID,
     SCALING_DEGREES,
 )
@@ -147,25 +152,30 @@ _PLAN_OUTPUT_TOKENS = ROUTINE_OUTPUT_TOKENS  # Inference.tsx useState(SWEEP_OUTP
 def _scaling_models(models: list[str] | None) -> list[str]:
     if models:
         return list(models)
-    # The default landing model (DeepSeek-V3) is the single most common
-    # first hit; the featured set may not include it. Union it in, default
-    # first, de-duped, so the default page load is always warmed.
-    featured = featured_examples()
-    return [DEFAULT_INFER_MODEL] + [m for m in featured if m != DEFAULT_INFER_MODEL]
+    # Every model the Gallery warms — the one declaration of the corpus
+    # (`iter_snapshot_ids`, what `build_model_facts` lists) — because a
+    # swept model costs no extra walk: its projections read the canonical
+    # walk the frontier already produced. The default landing model stays
+    # first (the single most common first hit). The featured set no longer
+    # narrows this: a visitor to the Scaling panel can pick any model, and
+    # a warm that leaves 58 of them to live computation is a warm that
+    # times out for exactly the models nobody benchmarked.
+    every = sorted(iter_snapshot_ids())
+    return [DEFAULT_INFER_MODEL] + [m for m in every if m != DEFAULT_INFER_MODEL]
 
 
 def default_scaling_sweep_request(model_id: str):
     """The exact `InferenceParallelSweepRequest` a first visitor to the Scaling
     panel produces for a model — so warm writes the key the endpoint reads.
     One request serves every context the panel draws: the sweep prices the
-    routine context grid (`ROUTINE_SEQ_LENS`, the throughput cloud's contexts and
+    shared context grid (`GALLERY_SEQ_LENS`, the throughput cloud's contexts and
     the Prefill chart's) whichever context the panel's dropdown shows. See the field-source comment above; `gpu_sku` is inherited-but-ignored
     in the parallel key, and `gpu_skus=None` matches the panel (which does not
     send it → the server's curated default series)."""
     return InferenceParallelSweepRequest(
         model_id=model_id,
         gpu_sku="",
-        contexts=list(ROUTINE_SEQ_LENS),
+        contexts=list(GALLERY_SEQ_LENS),
         modes=list(ALL_MODES),
         gpu_memory_fraction=_SCALING_FRAC,
         avg_output_tokens=_PLAN_OUTPUT_TOKENS,
@@ -183,7 +193,7 @@ def default_scaling_batch_request(
     return InferenceEstimateSweepRequest(
         model_id=model_id,
         gpu_sku=gpu,
-        seq_lens=list(ROUTINE_SEQ_LENS),
+        seq_lens=list(GALLERY_SEQ_LENS),
         batch_grid=[BatchPoint(**bp) for bp in SCALING_PANEL_BATCH_GRID],
         avg_output_tokens=_PLAN_OUTPUT_TOKENS,
         parallel_preset={"mode": mode, "degree": degree},
@@ -221,25 +231,31 @@ def scaling_jobs(
     return jobs
 
 
+def scaling_walk_cards(gpus: list[str] | None) -> list[str]:
+    """The walk card of every class the Scaling series spans, in series
+    order: the card each class's canonical walk is asked on."""
+    series = list(gpus or default_sweep_gpus())
+    return list(dict.fromkeys(class_cards(gpu, series)[0] for gpu in series))
+
+
 async def ensureSharedWalks(models: list[str] | None,
-                            gpus: list[str] | None) -> int:
+                            gpus: list[str] | None,
+                            walk_cards: list[str] | None = None) -> int:
     """Produce the canonical walk classes a Scaling warm will consume.
 
     The Gallery warm fills its public card classes. A Scaling-only card (the
     measured RTX-4090) still needs one producer-side bundle before its cells
     can be projections; this walks only classes whose complete record bundle
     is absent. The anchor spans every Scaling context, so this is once per
-    model and card class, not once per request matrix cell.
+    model and card class, not once per request matrix cell. `walk_cards`
+    narrows it to those classes (`scaling_walk_cards`); None is every one.
     """
-    series = list(gpus or default_sweep_gpus())
-    representatives: dict[str, str] = {}
-    for gpu in series:
-        cards = class_cards(gpu, series)
-        representatives[cards[0]] = cards[0]
+    representatives = (scaling_walk_cards(gpus) if walk_cards is None
+                       else list(walk_cards))
     wanted = list(dict.fromkeys(_scaling_models(models)))
-    work = [(model, walkCard, askedGpu)
+    work = [(model, walkCard, walkCard)
             for model in wanted
-            for walkCard, askedGpu in representatives.items()]
+            for walkCard in representatives]
     total = len(work)
     window = asyncio.Semaphore(max(1, pool.worker_count()))
 
@@ -269,6 +285,7 @@ async def warm_sweeps(
     modes: list[str] | None = None,
     degrees: list[int] | None = None,
     job_concurrency: int | None = None,
+    walks: int | None = None,
 ) -> int:
     """Fill the sweep cache (`_SWEEP`: memory→disk→Supabase) for every Scaling
     panel POST (parallel + Context × Batch + KV) through the SAME
@@ -278,12 +295,24 @@ async def warm_sweeps(
     the lookup and fold.
     Per-job failures are isolated;
     one bad model never aborts the run. Returns the count of jobs that stored
-    successfully."""
-    walks = await ensureSharedWalks(models, gpus)
+    successfully. `walks` is the count of canonical walks a caller already
+    ensured (`warm_by_class`); None ensures them here first."""
+    if walks is None:
+        walks = await ensureSharedWalks(models, gpus)
     if poolOnly:
         print("SOL answer cache disabled: canonical walks kept only", flush=True)
         return int(walks > 0)
     jobs = scaling_jobs(models, gpus, modes, degrees)
+    # Batch cells first, parallel cells last: the parallel sweep's cells
+    # ARE the batch cells at the max rung, viewed per model — running
+    # them after the batch jobs means the pool's cell results are warm
+    # and the parallel jobs read them instead of re-computing. The
+    # overlay cache (one walk per class) makes both halves cheaper
+    # still; together this is the parallel sweep's retirement as a
+    # computation, its response assembled from cells the batch warm
+    # already produced (`docs/sweep_card_class.md` §2.D).
+    jobs = ([j for j in jobs if j[0] == "batch"]
+            + [j for j in jobs if j[0] == "parallel"])
     n_par = sum(1 for k, _, _ in jobs if k == "parallel")
     n_batch = sum(1 for k, _, _ in jobs if k == "batch")
     print(f"sweep engine version: {engine_version()}", flush=True)
@@ -305,6 +334,7 @@ async def warm_sweeps(
     async def run_job(index: int, kind: str, label: str, req: Any) -> bool:
         async with window:
             print(f"[{index}/{len(jobs)}] {kind} {label}", flush=True)
+            started = time.perf_counter()
             try:
                 if kind == "parallel":
                     await compute_parallel_sweep_cached(req)
@@ -314,6 +344,12 @@ async def warm_sweeps(
             except Exception as e:  # isolate: one model never aborts warm
                 print(f"  fail {kind} {label}: {e}", flush=True)
                 succeeded = False
+            log_timing(
+                "sweep", kind=kind, label=label,
+                model=getattr(req, "model_id", None),
+                gpu=getattr(req, "gpu_sku", None), index=index,
+                elapsed_s=time.perf_counter() - started,
+                succeeded=succeeded)
         async with progress:
             state["done"] += 1
             state["ok"] += int(succeeded)
@@ -353,11 +389,14 @@ class WarmProcess:
         (`HA_SWEEP_POOL_WORKERS`): the warm runs beside the API's pool in one
         container, so it is budgeted apart (fly.toml) — else min(32, cpu-2):
         run offline, a cold warm is thousands of independent layout walks,
-        and a 4-worker pool left a 112-core box idle for hours."""
+        and a 4-worker pool left a 112-core box idle for hours. The CPUs are
+        the ones this process may use (`pool.usable_cpus`: affinity and
+        cgroup quota), not the machine's: a 112-core box capped at 12
+        CPUs runs 10."""
         raw = os.environ.get("HA_WARM_WORKERS", "").strip()
         if raw:
             return int(raw)
-        return max(0, min(32, (os.cpu_count() or 1) - 2))
+        return max(0, min(32, pool.usable_cpus() - 2))
 
     def __enter__(self) -> "WarmProcess":
         current = os.nice(0)
@@ -366,11 +405,19 @@ class WarmProcess:
         # Read by `pool._max_workers` when the pool is first built,
         # which happens after this point (first sweep cell).
         os.environ["HA_SWEEP_POOL_WORKERS"] = str(self.workers)
+        # A warm touches every model in one set of workers. Replace a worker
+        # after a bounded number of jobs so its process-local registries --
+        # class overlays, walk cells, compiled laws -- cannot accumulate into
+        # the cgroup's memory ceiling. 16 jobs is enough to amortize spawn
+        # while keeping ten workers well below the 120 GiB budget.
+        os.environ.setdefault(
+            "HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "16")
         # Every heavy job — each gallery model, each sweep cell — runs in
         # the pool, as in the server. The pool is budgeted beside the API's
         # in one container (fly.toml).
         if self.workers >= 1:
-            offload.serve_requests_off_process(deadline_s=None)
+            # It answers no request (`offload.run_off_process`).
+            offload.run_off_process()
         if self.pidfile is not None:
             self.pidfile.parent.mkdir(parents=True, exist_ok=True)
             self.pidfile.write_text(f"{os.getpid()}\n")
@@ -387,6 +434,55 @@ class WarmProcess:
         if (self.pidfile is not None and self.pidfile.exists()
                 and self.pidfile.read_text().strip() == str(os.getpid())):
             self.pidfile.unlink(missing_ok=True)
+
+
+async def warm_by_class(gallery_gpus: list[str], sweep_gpus: list[str] | None,
+                        models: list[str] | None,
+                        model_params: dict[str, int | None], *,
+                        scaling: bool) -> tuple[bool, int]:
+    """Every Gallery view and, with `scaling`, every Scaling walk, as one
+    chain per walk class run side by side in one pool.
+
+    A class's chain is its views in Gallery order — the first walks the
+    class, the others price that walk — then the class's Scaling walks,
+    which reuse every layout the Gallery walked. Chains do not share a walk,
+    so they need not wait for each other — a walk bundle is keyed by its
+    class (`ServingWalkKey.of_card`), the key chains are grouped by, and
+    within a chain the order of its steps is what lets the later ones read
+    the first one's walk. They are ranked in Gallery order
+    (`offload.offline_rank`, Scaling-only classes last), so a later class
+    takes only the cell slots an earlier one leaves idle — its tail, and the
+    reads and folds that hold fewer jobs than the pool has workers — and
+    the landing view is still the first one filled. (A view's reads are
+    single jobs, outside the slots and unranked; they are short.) Returns whether any
+    Gallery view drew a model, and the Scaling walks ensured."""
+    chains: dict[Any, dict[str, list[str]]] = {}
+    for gpu in gallery_gpus:
+        chains.setdefault(Card.of(gpu).klass.key(),
+                          {"views": [], "walks": []})["views"].append(gpu)
+    if scaling:
+        for card in scaling_walk_cards(sweep_gpus):
+            chains.setdefault(Card.of(card).klass.key(),
+                              {"views": [], "walks": []})["walks"].append(card)
+
+    async def chain(rank: int, views: list[str], walks: list[str]
+                    ) -> tuple[bool, int]:
+        offload.offline_rank(rank)
+        drew = False
+        for gpu in views:
+            print(f"warming the decode frontier on {gpu}", flush=True)
+            if _report_payload(await warm_frontier(FrontierView(gpu),
+                                                   model_params)):
+                drew = True
+        ensured = (await ensureSharedWalks(models, sweep_gpus, walks)
+                   if walks else 0)
+        return drew, ensured
+
+    answers = await asyncio.gather(*[
+        asyncio.create_task(chain(rank, part["views"], part["walks"]))
+        for rank, part in enumerate(chains.values())])
+    return (any(drew for drew, _ in answers),
+            sum(ensured for _, ensured in answers))
 
 
 def _warm_frontier(gpu: str,
@@ -481,6 +577,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Write this process's pid here; removed on a clean exit.",
     )
     args = parser.parse_args(argv)
+    started = time.perf_counter()
+    log_timing("warm_start", engine=engine_version(), workers=(
+        args.workers if args.workers is not None
+        else WarmProcess.default_workers()))
     if args.show_config:
         print(f"gallery cache dir: {_GALLERY_CACHE_DIR}")
         print(f"SOL pool dir:      {sharedSolPool.root}")
@@ -502,6 +602,11 @@ def main(argv: list[str] | None = None) -> int:
             not args.sweeps or args.landing or args.gallery or args.gpus)
         if warmGallery:
             model_params = _warm_model_facts()
+        sweep_gpus = _gpu_list(
+            gpus=args.gpus, all_gpus=args.all_gpus,
+            default=default_sweep_gpus,
+        )
+        walks = None  # the Scaling walks, once a class chain ensured them
         if args.landing and warmGallery:
             print("warming the homepage default view", flush=True)
             if not _warm_frontier(GALLERY_LANDING_GPU, model_params):
@@ -511,20 +616,20 @@ def main(argv: list[str] | None = None) -> int:
         elif warmGallery:
             gpus = _gpu_list(gpus=args.gpus, all_gpus=False,
                              default=_gallery_gpus())
-            any_ok = False
-            for gpu in gpus:
-                if _warm_frontier(gpu, model_params):
-                    any_ok = True
+            # The Gallery and the Scaling walks, one chain per walk class
+            # (`warm_by_class`); the sweeps project off them after.
+            any_ok, ensured = asyncio.run(warm_by_class(
+                gpus, sweep_gpus, args.models, model_params,
+                scaling=warmScaling))
             if gpus and not any_ok:
                 print("warm produced no successful entries", file=sys.stderr)
                 rc = 1
-        if warmScaling:
-            sweep_gpus = _gpu_list(
-                gpus=args.gpus, all_gpus=args.all_gpus,
-                default=default_sweep_gpus,
-            )
-            if not asyncio.run(warm_sweeps(models=args.models, gpus=sweep_gpus)):
-                rc = 1
+            if warmScaling:
+                walks = ensured
+        if warmScaling and not asyncio.run(warm_sweeps(
+                models=args.models, gpus=sweep_gpus, walks=walks)):
+            rc = 1
+    log_timing("warm_end", elapsed_s=time.perf_counter() - started)
     return rc
 
 

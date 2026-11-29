@@ -97,7 +97,7 @@ from backend.api.offload import (
 from backend.arch.eval.precision import AS_SHIPPED
 from backend.arch.snapshots import iter_snapshot_ids
 from backend.inference.batch_sweep import measure_points
-from backend.inference.capacity import point_served
+from backend.inference.capacity import max_batch_rung, point_served
 from backend.inference.card import Card
 from backend.measure import lookup as _measure_lookup
 from backend.measure.auto_sweep import DECLINED, STATES, blend
@@ -144,6 +144,7 @@ from backend.inference.sol_data import (
 )
 from backend.inference.sol_data import sharedSolPool
 from backend.code_trace.provider import recording, run_recorded
+from backend.measure.timing import log_timing
 from backend.inference.sol_law import (
     draftForwardsLaw,
     servingLawCapacity,
@@ -387,7 +388,8 @@ def draft_refusal(model_id: str) -> Optional[str]:
 
 def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                     walk_key: Optional[ServingWalkKey] = None,
-                    view: Optional[FrontierView] = None) -> dict:
+                    view: Optional[FrontierView] = None,
+                    recordDigest: str = "unverified-record") -> dict:
     """One layout's serving law on `gpu_sku`, one of the class's
     cards: `{"theory": [point…], "draft_errors": […]}` — each point served
     on the card, its decode step as a function of the floors there, and for
@@ -422,7 +424,9 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                     servedOnly=True, floorForms=True)
             request = view.servingLawRequest(
                 walk_key, record["parallel"], draft_tokens=draft_tokens)
-            return projectServingLawPoints(record, request, floorForms=True)
+            return projectServingLawPoints(
+                record, request, floorForms=True, publicEnvelope=True,
+                recordDigest=recordDigest)
 
         def form(served: dict) -> dict:
             """The point's decode step as a function of the floors, moved
@@ -444,9 +448,15 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                         beyond_max_context=served["beyond_max_context"],
                         requests=batchPoint["decode_batch_size"] or 1):
                     continue
+                seen = byPoint.get((str(seq), served["phases"]["decode"]["batch"]))
+                if seen is not None:
+                    if batchPoint["key"] != "max":
+                        continue
+                    # A `max` rung that coincides with a `bN` rung is that
+                    # point once, named by the display alias readers filter on.
+                    theory.remove(seen)
                 item = _theory_item(
-                    str(seq), cfg,
-                    _batch_key(served["phases"]["decode"]["batch"]), served,
+                    str(seq), cfg, str(batchPoint["key"]), served,
                     measureRecord, form(served))
                 theory.append(item)
                 byPoint[(str(seq), served["phases"]["decode"]["batch"])] = item
@@ -482,7 +492,11 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                         # A batch only the draft's capacity admits: a
                         # K-step point, with no plain step (`_at_view`).
                         item = _theory_item(
-                            str(seq), cfg, _batch_key(batch), served,
+                            str(seq), cfg,
+                            ("max" if batch == max_batch_rung(
+                                served["max_decode_batch_per_gpu"])
+                             else _batch_key(batch)),
+                            served,
                             None, None)
                         theory.append(item)
                         byPoint[(str(seq), batch)] = item
@@ -509,8 +523,12 @@ def _restamp(model_id: str, walk: dict, gpu_sku: str,
     (one serving-law record per layout any card of the class prices): the
     layouts a frontier on this card prices (`frontier_layouts`), each
     priced on it (`_restamp_layout`) and folded (`_fold`). No walk."""
-    walked = {json.dumps(w["parallel"], sort_keys=True): w["walk"]
-              for w in walk["layouts"]}
+    walked: Dict[str, dict] = {}
+    digests: Dict[str, str] = {}
+    for w in walk["layouts"]:
+        layout = json.dumps(w["parallel"], sort_keys=True)
+        walked[layout] = w["walk"]
+        digests[layout] = str(w.get("recordDigest", "unverified-record"))
     layouts = [ParallelConfig.from_dict(p)
                for p in walk["layoutsByCard"][gpu_sku]]
     walk_key = (
@@ -518,7 +536,10 @@ def _restamp(model_id: str, walk: dict, gpu_sku: str,
         if view is not None and view.keeps_walk() else None)
     results = [_restamp_layout(
                    walked[json.dumps(cfg.to_dict(), sort_keys=True)],
-                   gpu_sku, cfg, walk_key, view) for cfg in layouts]
+                   gpu_sku, cfg, walk_key, view,
+                   recordDigest=digests[
+                       json.dumps(cfg.to_dict(), sort_keys=True)])
+              for cfg in layouts]
     entry = _fold(model_id, layouts, results)
     if walk_key is not None:
         entry["_measurePool"] = walk_key.identity.key
@@ -1041,7 +1062,7 @@ class _Stored(NamedTuple):
         return self.serving_key(view).identity
 
     def keep_walk(self, view: FrontierView, walk: dict,
-                  traces: Optional[List[Any]] = None) -> None:
+                  traces: Optional[List[Any]] = None) -> bool:
         """Keep a model's class walk, when the view's is the kept one; each
         layout's record with the trace of the job that walked it (`traces`,
         in layout order)."""
@@ -1050,7 +1071,7 @@ class _Stored(NamedTuple):
         walk_key = self.serving_key(view)
         names = [StepLawKey.of_layout(walk_key, item["parallel"]).record_name
                  for item in walk["layouts"]]
-        return sharedSolPool.write(
+        wrote = sharedSolPool.write(
             walk_key.identity,
             zip(names, walk["layouts"], strict=True),
             traces=(dict(zip(names, traces, strict=True))
@@ -1062,6 +1083,17 @@ class _Stored(NamedTuple):
                 "facts": ServingWalkFacts.producer().to_json(),
                 "recordSchema": walkRecordSchema,
             })
+        if not wrote:
+            return False
+        # The fresh walk and a later pool reader must name the same projected
+        # rows. Attach the digests the pool just wrote before the entry is
+        # priced from the in-memory records.
+        for item, name in zip(walk["layouts"], names, strict=True):
+            digest = sharedSolPool.record_digest(
+                walk_key.identity.key, name)
+            if digest is not None:
+                item["recordDigest"] = digest
+        return True
 
     def shared_walk(self, view: FrontierView) -> Optional[dict]:
         """The class walk from the local SOL pool, or None on any miss.
@@ -1091,10 +1123,11 @@ class _Stored(NamedTuple):
         for record_name in recordIds:
             if record_name not in wantedNames:
                 continue
-            item = sharedSolPool.record(bundle_key, record_name)
-            if item is None:
+            record = sharedSolPool.record_with_digest(bundle_key, record_name)
+            if record is None:
                 return None
-            layouts.append(item)
+            value, digest = record
+            layouts.append({**value, "recordDigest": digest})
         return {**metadata, "layouts": layouts}
 
     def entry_key(self, view: FrontierView) -> str:
@@ -1222,33 +1255,57 @@ async def frontier_track(view: FrontierView) -> Track:
     return await asyncio.to_thread(_view_scope, view)
 
 
+def _kept_drawing(model_id: str, resolved: Any, version: Optional[str],
+                  view: FrontierView, track: Track) -> Optional[dict]:
+    """What a model under `view` and `track` reads without pricing
+    anything: the drawing kept for them, or the drawing of a model no spec
+    resolves; None when only pricing answers it."""
+    if resolved is None:
+        return _draw({"model_id": model_id, "layouts": [],
+                      "error": "no spec resolves for this model"},
+                     view, "none", None)
+    if version is None:
+        return None
+    return _Stored(model_id, version).kept(view, track)
+
+
+def _kept_drawings(model_ids: List[str], view: FrontierView,
+                   track: Track) -> Dict[str, dict]:
+    """Every model of `model_ids` whose drawing `_kept_drawing` reads, by
+    id — one job of cache reads alone, so a view already drawn comes back
+    whole in one quick job, whatever the pool is pricing."""
+    out = {}
+    for model_id in model_ids:
+        _config, resolved, version = _resolve_one(model_id)
+        hit = _kept_drawing(model_id, resolved, version, view, track)
+        if hit is not None:
+            out[model_id] = hit
+    return out
+
+
 def _frontier_read(model_id: str, view: FrontierView,
-                   track: Optional[Track] = None, *,
-                   cache_only: bool = False) -> dict:
+                   track: Optional[Track] = None) -> dict:
     """One model under `view` and `track` (the request's lake answer; read
     here when not given), as far as the caches answer it: `{"drawn":
-    …}` — the view's drawing kept, else drawn off the kept entry (its named
-    measure records read only when the view's measured rates are not kept) —
-    else priced off the model's class walk kept for the view's card
-    (`_restamp`) — or `{"walk": plan}`: the cards and layouts a class walk
-    walks (`FrontierView.walk_cards`, `class_frontier_layouts`, and per
-    card the layouts its frontier prices). A whole entry is never read for
-    a view already drawn, and its measure records never for floors, K or
-    acceptance.
+    …}` — the view's drawing kept (`_kept_drawing`), else drawn off the
+    kept entry (its named measure records read only when the view's
+    measured rates are not kept) — else priced off the model's class walk
+    kept for the view's card (`_restamp`) — or `{"walk": plan}`: the cards
+    and layouts a class walk walks (`FrontierView.walk_cards`,
+    `class_frontier_layouts`, and per card the layouts its frontier
+    prices). A whole entry is never read for a view already drawn, and its
+    measure records never for floors, K or acceptance.
+
+    Past the kept drawing this prices — a measured fold, a restamp — so it
+    is compute: callers run it in a ranked slot (`run_ranked`).
     Runs where the compute runs: what crosses back is the drawing."""
     _config, resolved, version = _resolve_one(model_id)
     stored = _Stored(model_id, version)
-    if resolved is None:
-        return {"drawn": _draw({"model_id": model_id, "layouts": [],
-                                "error": "no spec resolves for this model"},
-                               view, "none", None)}
+    track = track if track is not None else _view_scope(view)
+    hit = _kept_drawing(model_id, resolved, version, view, track)
+    if hit is not None:
+        return {"drawn": hit}
     if version is not None:
-        track = track if track is not None else _view_scope(view)
-        hit = stored.kept(view, track)
-        if hit is not None:
-            return {"drawn": hit}
-        if cache_only:
-            return {}
         core = _FRONTIER.get(stored.entry_key(view), remote_ok=True)
         if core is not None:
             drawn = stored.drawn(view, core, track)
@@ -1336,6 +1393,13 @@ def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
         stored, view, _restamp(model_id, walk, view.gpu_sku, view), track)
 
 
+def walkRecord(layout: ParallelConfig, result: dict) -> dict:
+    """The shared pool's record of one layout's walk (`_layout_law`): the
+    shape every reader of a class bundle opens (`record["walk"]`). Every
+    producer of a bundle record builds it here."""
+    return {"parallel": layout.to_dict(), "walk": result}
+
+
 async def keepSharedWalk(model_id: str, gpu_sku: str) -> bool:
     """`_keptSharedWalk` as one recorded computation
     (`code_trace.provider.recording`)."""
@@ -1370,9 +1434,14 @@ async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
             for name in wanted:
                 # A record whose code changed reads as a miss
                 # (`SolPool.record`): only it is walked again.
+                # A refusal is an answer too: the manifest is the current
+                # record schema, so a stored refusal is this code's refusal.
+                # Walking it again every warm cannot change it, and the
+                # complete bundle would not take the result anyway.
                 record = sharedSolPool.record(bundle_key, name)
-                if (record is not None
-                    and record.get("walk", {}).get("schema") == walkRecordSchema):
+                walked = (record or {}).get("walk") or {}
+                if (walked.get("schema") == walkRecordSchema
+                        or "refused" in walked):
                     existing[name] = record
                     traces[name] = sharedSolPool.recordTrace(bundle_key, name)
         published = {
@@ -1394,7 +1463,7 @@ async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
     computed = {}
     for layout, (result, trace) in zip(layouts, results, strict=True):
         name = StepLawKey.of_layout(walk_key, layout).record_name
-        computed[name] = {"parallel": layout.to_dict(), "walk": result}
+        computed[name] = walkRecord(layout, result)
         traces[name] = trace
     return sharedSolPool.write(
         walk_key.identity,
@@ -1412,38 +1481,36 @@ async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
 
 async def frontier_model(model_id: str, view: FrontierView,
                          track: Optional[Track] = None, *,
-                         compute: Optional[PrioritySlots] = None,
-                         cache_only: bool = False) -> dict:
+                         compute: Optional[PrioritySlots] = None) -> dict:
     """`_frontier_model` as one recorded computation
     (`code_trace.provider.recording`): the read, the layout jobs and the fold
     (each a worker job whose trace comes back to it), so every part it
     keeps is stored with the code that made it."""
     with recording():
-        return await _frontier_model(
-            model_id, view, track, compute=compute, cache_only=cache_only)
+        return await _frontier_model(model_id, view, track, compute=compute)
 
 
 async def _frontier_model(model_id: str, view: FrontierView,
                           track: Optional[Track] = None, *,
-                          compute: Optional[PrioritySlots] = None,
-                          cache_only: bool = False) -> dict:
+                          compute: Optional[PrioritySlots] = None) -> dict:
     """One model's frontier under `view` and `track`: read off the caches —
     the view's drawing, its entry, or its class walk priced on its card —
     or each layout of the class walk its own compute job and the fold
     (`_finish_frontier`). Kernel Bench rows fold on after the SOL entry is
     in hand, so the lake's answer reaches the pricing and never the walk.
 
-    The read is one quick job and queues for nothing, so a model already
-    kept lands at once whatever is computing. Only a model that computes
-    holds one of `compute` (the frontier's model slots), and its steps queue
-    at its urgency (`offload.urgency`): the model a client picked, or has on
-    screen, before the rest."""
-    got = await run_off_loop(
-        _frontier_read, model_id, view, track, cache_only=cache_only)
+    The read may price (a measured fold, a restamp), so it queues in a
+    ranked slot (`run_ranked`) like every step: a client's view on screen
+    prices before a view it left, and never waits in the pool's queue
+    behind the left view's reads. Only a model that walks holds one of
+    `compute` (the frontier's model slots). Both rank at the model's
+    urgency (`offload.urgency`): the model a client picked, or has on
+    screen, before the rest. A model already drawn for the view is read
+    before any of this (`build_frontier`, `_kept_drawings`)."""
+    got = await run_ranked(_frontier_read, model_id, view, track,
+                           name=model_id)
     if "drawn" in got:
         return got["drawn"]
-    if cache_only:
-        return {}
     if compute is None:
         return await _compute_frontier(model_id, view, track, got)
     async with compute.hold(urgency(model_id)):
@@ -1473,8 +1540,11 @@ async def build_frontier(view: FrontierView,
     """Every model's decode frontier under `view`, `_model_concurrency`
     models computing at a time, reporting how many have finished and
     publishing each as it lands (`report_partial`), so a page draws it
-    without waiting for the slowest. Every model is read first, at once: a
-    kept one lands without waiting behind one that computes. Which model
+    without waiting for the slowest. Every drawing the view already has is
+    read first, together, in one job of cache reads (`_kept_drawings`):
+    that job prices nothing, so a view drawn before — the GPU a client
+    switches back to — lands whole while another view prices, rather than
+    model by model behind that view's jobs. Which model
     computes next is the client's order (`offload.urgency`: picked, then on
     screen). Every model is drawn under one lake answer, `track` — the one
     the request's identity names (`frontier_request_key`), read here
@@ -1492,21 +1562,19 @@ async def build_frontier(view: FrontierView,
     if track is None:
         track = await frontier_track(view)
     slots = PrioritySlots(_model_concurrency())
-    done = 0
+    kept = await run_off_loop(_kept_drawings, model_ids, view, track)
+    for mid in model_ids:
+        if mid in kept:
+            report_partial(kept[mid])
+    done = len(kept)
+    print(f"frontier {view.gpu_sku}: {done}/{len(model_ids)} kept", flush=True)
     report_progress(done, len(model_ids))
 
     async def one(mid: str) -> dict:
         nonlocal done
-        if track is not None and track[1] == "reads":
-            entry = await frontier_model(
-                mid, view, track, cache_only=True)
-            if entry:
-                done += 1
-                print(f"frontier {view.gpu_sku}: {done}/{len(model_ids)} · {mid}",
-                      flush=True)
-                report_progress(done, len(model_ids))
-                report_partial(entry)
-                return entry
+        if mid in kept:
+            return kept[mid]
+        if track[1] == "reads":
             # SOL is a first-class partial answer: publish and keep it before
             # any measurement lookup or fold is allowed to delay the page.
             sol = await frontier_model(
@@ -1541,6 +1609,7 @@ class _WarmLayoutWork:
     """One offline layout job, with the cost that ordered it in the queue."""
 
     model_id: str
+    gpu: str
     layout_index: int
     cost: int
     item: tuple[Any, ...]
@@ -1561,7 +1630,7 @@ def _warm_layout_works(
         for index, layout in enumerate(plan["layouts"]):
             gpus = ParallelConfig.from_dict(layout).cluster_size
             out.append(_WarmLayoutWork(
-                model_id=model_id, layout_index=index,
+                model_id=model_id, gpu=view.gpu_sku, layout_index=index,
                 cost=max(1, params) * int(gpus),
                 item=(model_id, plan["cards"],
                       float(view.gpu_memory_fraction),
@@ -1572,10 +1641,15 @@ def _warm_layout_works(
 
 def _layout_job(work: _WarmLayoutWork) -> tuple[dict, Any]:
     """One offline layout walk, isolated to that layout's own answer."""
+    started = time.perf_counter()
     try:
         return run_recorded(None, _layout_law, work.item)
     except Exception as exc:
         return ({"error": str(exc)}, None)
+    finally:
+        log_timing("layout_compute", model_id=work.model_id, gpu=work.gpu,
+                   layout_index=work.layout_index,
+                   elapsed_s=time.perf_counter() - started)
 
 
 async def warm_frontier(view: FrontierView,
@@ -1589,22 +1663,46 @@ async def warm_frontier(view: FrontierView,
     walk and Gallery entry the interactive path stores.
     """
     generation = spec_generation()
+    overall_started = time.perf_counter()
     model_ids = sorted(iter_snapshot_ids())
     head = _frontier_head(view)
     report_partial(head=head)
-    track = await run_off_loop(_view_scope, view)
+    # Every job of the offline queue holds a ranked cell slot (`run_ranked`),
+    # the reads too: a warm running several of these at once ranks them
+    # (`offload.offline_rank`), and a read waiting for a worker is ranked
+    # with the walks, not queued behind every cell of a later batch.
+    track = await run_ranked(_view_scope, view)
 
     read_slots = asyncio.Semaphore(_model_concurrency())
+    reads_done = 0
+    reads_started = 0
 
     async def read_one(model_id: str) -> dict:
+        nonlocal reads_done, reads_started
+        reads_started += 1
+        read_started = time.perf_counter()
+        if reads_started <= 10 or reads_started % 10 == 0:
+            print(f"frontier {view.gpu_sku}: start read "
+                  f"{reads_started}/{len(model_ids)} · {model_id}",
+                  flush=True)
         async with read_slots:
             try:
-                return await run_off_loop(
-                    _frontier_read, model_id, view, track)
+                return await run_ranked(
+                    _frontier_read, model_id, view, track, name=model_id)
             except Exception as exc:
                 return {"drawn": _draw(
                     {"model_id": model_id, "layouts": [], "error": str(exc)},
                     view, "none", None)}
+            finally:
+                reads_done += 1
+                elapsed = time.perf_counter() - read_started
+                log_timing("read", model_id=model_id, gpu=view.gpu_sku,
+                           elapsed_s=elapsed)
+                if (reads_done <= 10 or reads_done % 10 == 0
+                        or elapsed >= 30):
+                    print(f"frontier {view.gpu_sku}: done read "
+                          f"{reads_done}/{len(model_ids)} · {model_id} · "
+                          f"{elapsed:.1f}s", flush=True)
 
     reads = list(await asyncio.gather(*[read_one(mid) for mid in model_ids]))
     drawings: dict[str, dict] = {}
@@ -1616,8 +1714,15 @@ async def warm_frontier(view: FrontierView,
             walks.append((model_id, got["walk"]))
 
     works = _warm_layout_works(walks, view, model_params)
+    started_at = time.perf_counter()
+    log_timing("gpu_start", gpu=view.gpu_sku, models=len(walks),
+               layouts=len(works))
+    top_works = ", ".join(
+        f"{work.model_id}#{work.layout_index}({work.cost:,})"
+        for work in works[:5])
     print(f"frontier {view.gpu_sku}: {len(walks)} models to walk · "
-          f"{len(works)} layouts · largest first", flush=True)
+          f"{len(works)} layouts · largest first · top {top_works}",
+          flush=True)
     outcomes: dict[str, list[tuple[dict, Any] | None]] = {
         model_id: [None] * len(plan["layouts"])
         for model_id, plan in walks
@@ -1626,7 +1731,20 @@ async def warm_frontier(view: FrontierView,
     finish_tasks: dict[str, Any] = {}
     layouts_done = 0
     models_done = 0
+    layout_seconds: dict[str, float] = {
+        model_id: 0.0 for model_id, _plan in walks}
     report_progress(0, len(works))
+
+    async def heartbeat() -> None:
+        """Say where the queue is even while a long layout owns a worker."""
+        while True:
+            await asyncio.sleep(60)
+            elapsed = time.perf_counter() - started_at
+            print(f"frontier {view.gpu_sku}: {layouts_done}/{len(works)} "
+                  f"layouts · {models_done}/{len(walks)} models · "
+                  f"{elapsed / 60:.1f}m", flush=True)
+
+    heartbeat_task = asyncio.create_task(heartbeat())
 
     async def finish_one(model_id: str, plan: dict) -> dict:
         if outcomes[model_id]:
@@ -1635,15 +1753,27 @@ async def warm_frontier(view: FrontierView,
         else:
             answers, traces = [], []
         try:
+            finish_started = time.perf_counter()
             out = await run_ranked(
                 _finish_frontier, model_id, view, plan, answers,
                 track, traces, name=model_id)
+            finish_elapsed = time.perf_counter() - finish_started
             nonlocal models_done
             models_done += 1
+            log_timing(
+                "model", model_id=model_id, gpu=view.gpu_sku,
+                wall_s=time.perf_counter() - overall_started,
+                finish_s=finish_elapsed, layouts=len(plan["layouts"]),
+                layout_s=layout_seconds[model_id])
             print(f"frontier {view.gpu_sku}: {models_done}/{len(walks)} · "
                   f"{model_id}", flush=True)
             return out
         except Exception as exc:
+            log_timing(
+                "model", model_id=model_id, gpu=view.gpu_sku,
+                wall_s=time.perf_counter() - overall_started,
+                finish_s=0.0, layouts=len(plan["layouts"]),
+                layout_s=layout_seconds[model_id], error=str(exc))
             return _draw({"model_id": model_id, "layouts": [],
                           "error": str(exc)}, view, "none", None)
 
@@ -1657,6 +1787,7 @@ async def warm_frontier(view: FrontierView,
 
     async def layout(work: _WarmLayoutWork) -> None:
         nonlocal layouts_done
+        layout_started = time.perf_counter()
         try:
             outcomes[work.model_id][work.layout_index] = await run_ranked(
                 _layout_job, work, name=work.model_id)
@@ -1665,19 +1796,43 @@ async def warm_frontier(view: FrontierView,
                 {"error": str(exc)}, None)
         remaining[work.model_id] -= 1
         layouts_done += 1
+        elapsed = time.perf_counter() - layout_started
+        layout_seconds[work.model_id] += elapsed
+        log_timing(
+            "layout", model_id=work.model_id, gpu=view.gpu_sku,
+            layout_index=work.layout_index, elapsed_s=elapsed)
+        if layouts_done <= 10 or layouts_done % 10 == 0 or elapsed >= 30:
+            print(f"frontier {view.gpu_sku}: done layout "
+                  f"{layouts_done}/{len(works)} · {work.model_id}#"
+                  f"{work.layout_index} · {elapsed:.1f}s", flush=True)
         report_progress(layouts_done, len(works))
         for model_id, plan in walks:
             if model_id == work.model_id:
                 maybe_finish(model_id, plan)
                 break
 
-    await asyncio.gather(*[asyncio.create_task(layout(work))
-                           for work in works])
+    try:
+        await asyncio.gather(*[asyncio.create_task(layout(work))
+                               for work in works])
+    finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
     finished = (await asyncio.gather(
         *(finish_tasks[model_id] for model_id in sorted(finish_tasks)))
         if finish_tasks else [])
     by_model = dict(zip(sorted(finish_tasks), finished, strict=True))
     models = [drawings.get(mid) or by_model[mid] for mid in model_ids]
+    for model_id in model_ids:
+        if model_id in drawings:
+            log_timing("model", model_id=model_id, gpu=view.gpu_sku,
+                       kept=True, wall_s=0.0, finish_s=0.0, layouts=0,
+                       layout_s=0.0)
+    log_timing("gpu_end", gpu=view.gpu_sku, models=len(walks),
+               layouts=len(works),
+               elapsed_s=time.perf_counter() - overall_started)
     ensure_spec_generation(generation)
     return {
         **head,
