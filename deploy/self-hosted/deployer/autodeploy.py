@@ -31,7 +31,8 @@ Environment: HA_REPO_URL, HA_BRANCH, HA_GATE_CHECK, HA_ENV_FILE (the host's
 secrets; this reads HA_DEPLOY_GITHUB_TOKEN, an optional read-only token for
 the API quota, HA_PUBLIC_URL, the public smoke's base URL, and the standard
 HTTP_PROXY / HTTPS_PROXY when the containers reach the internet through a
-proxy), HA_WORK (/work), HA_INTERVAL_S, HA_GATE_POLL_S.
+proxy; the deployer's own GitHub calls try it first and go direct when it
+fails), HA_WORK (/work), HA_INTERVAL_S, HA_GATE_POLL_S.
 """
 from __future__ import annotations
 
@@ -51,6 +52,9 @@ from typing import Callable
 SHA = re.compile(r"^[0-9a-f]{40}$")
 #: The proxy variables the containers are given (deploy.sh), in both spellings.
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+#: What a call that could not get through raises (a dead proxy, a stalled route).
+UNREACHABLE = (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+               urllib.error.URLError, OSError)
 
 
 def log(message: str) -> None:
@@ -170,6 +174,7 @@ class Deployer:
         self.egress = Egress(run)
         self._announced: tuple[str, str] | None = None
         self._pending: tuple[str, float] | None = None    # (sha, when its gate was asked)
+        self._direct = False                              # the proxy failed last time
 
     # ---- state: the last deployed and the last failed head
 
@@ -199,10 +204,30 @@ class Deployer:
                 "http_proxy": secrets.get("HTTP_PROXY") or proxy, "https_proxy": proxy,
                 "NO_PROXY": no_proxy, "no_proxy": no_proxy}
 
+    def online(self, what: str, call: Callable[[dict[str, str]], object]):
+        """`call(network_env)` through the proxy, and once more direct when
+        that fails: a dead proxy must not hide main from the deployer, and
+        GitHub is reachable without it. Logged when the route changes."""
+        proxied = self.network_env()
+        if proxied:
+            try:
+                result = call(proxied)
+                if self._direct:
+                    log("the proxy works again")
+                self._direct = False
+                return result
+            except UNREACHABLE as e:
+                if not self._direct:
+                    log(f"{what} through the proxy failed ({type(e).__name__}: {e}); "
+                        f"going direct while it does")
+                self._direct = True
+        return call({})
+
     def head(self) -> str:
-        out = self.run(["git", "ls-remote", self.repo_url, f"refs/heads/{self.branch}"],
-                       check=True, capture_output=True, text=True, timeout=60,
-                       env=dict(os.environ, **self.network_env())).stdout.split()
+        out = self.online("git ls-remote", lambda net: self.run(
+            ["git", "ls-remote", self.repo_url, f"refs/heads/{self.branch}"],
+            check=True, capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, **net))).stdout.split()
         if not out or not SHA.match(out[0]):
             raise RuntimeError(f"git ls-remote named no head for {self.branch}: {out!r}")
         return out[0]
@@ -216,7 +241,8 @@ class Deployer:
         token = read_env_file(self.env_file).get("HA_DEPLOY_GITHUB_TOKEN") or None
         url = (f"https://api.github.com/repos/{self.slug}/commits/{sha}/check-runs"
                f"?check_name={self.gate_check}&filter=latest")
-        runs = self.api(url, token, self.network_env().get("HTTPS_PROXY")).get("check_runs", [])
+        runs = self.online("the gate query", lambda net: self.api(
+            url, token, net.get("HTTPS_PROXY"))).get("check_runs", [])
         if not runs:
             return "pending"
         if any(r.get("status") != "completed" for r in runs):
@@ -226,13 +252,15 @@ class Deployer:
     # ---- doing it
 
     def deploy(self, sha: str) -> bool:
-        net = dict(os.environ, **self.network_env())
-        if not (self.checkout / ".git").exists():
-            self.run(["git", "clone", "--quiet", self.repo_url, str(self.checkout)], check=True,
-                     timeout=900, env=net)
         git = ["git", "-C", str(self.checkout)]
-        self.run([*git, "fetch", "--quiet", "origin", self.branch], check=True, timeout=600,
-                 env=net)
+        if not (self.checkout / ".git").exists():
+            self.online("git clone", lambda net: self.run(
+                ["git", "clone", "--quiet", self.repo_url, str(self.checkout)], check=True,
+                timeout=900, env=dict(os.environ, **net)))
+        self.online("git fetch", lambda net: self.run(
+            [*git, "fetch", "--quiet", "origin", self.branch], check=True, timeout=600,
+            env=dict(os.environ, **net)))
+        net = dict(os.environ, **self.network_env())
         self.run([*git, "checkout", "--quiet", "--detach", sha], check=True)
         secrets = read_env_file(self.env_file)
         env = dict(net, NO_PULL="1", HA_ENV_FILE=str(self.env_file),
@@ -280,9 +308,7 @@ class Deployer:
         while True:
             try:
                 self.step()
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-                    urllib.error.URLError, OSError,
-                    RuntimeError, ValueError) as e:
+            except (*UNREACHABLE, RuntimeError, ValueError) as e:
                 log(f"pass failed: {type(e).__name__}: {e}")
             time.sleep(self.interval)
 

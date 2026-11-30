@@ -31,11 +31,14 @@ class World:
         self.iptables: list[list[str]] = []
         self.now, self.api_calls = 0.0, 0
         self.git_env: list[dict] = []
+        self.proxy_down = False
 
     def run(self, cmd, **kw):
         ok = subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and {"ls-remote", "clone", "fetch"} & set(cmd):
             self.git_env.append(kw.get("env") or {})
+            if self.proxy_down and (kw.get("env") or {}).get("HTTPS_PROXY"):
+                raise subprocess.CalledProcessError(128, cmd, stderr="proxy refused")
         if cmd[:2] == ["git", "ls-remote"]:
             ok.stdout = f"{self.head}\trefs/heads/main\n"
         elif cmd[0] == "git" and "checkout" in cmd:
@@ -70,6 +73,8 @@ class World:
     def api(self, url, token, proxy=None):
         self.api_calls += 1
         self.api_proxy = proxy
+        if self.proxy_down and proxy:
+            raise autodeploy.urllib.error.URLError("proxy refused")
         sha = url.split("/commits/")[1].split("/")[0]
         gate = self.gates.get(sha)
         if gate is None:
@@ -261,3 +266,34 @@ def test_without_a_proxy_the_deployer_goes_direct(world, deployer, monkeypatch):
     assert world.api_proxy is None
     assert len(world.git_env) == 3
     assert not [e for e in world.git_env if "HTTPS_PROXY" in e]
+
+
+def test_a_dead_proxy_falls_back_to_github_direct(world, deployer, tmp_path, monkeypatch,
+                                                  capsys):
+    """With the host's proxy down the deployer still sees main and its gate:
+    each GitHub call is tried through the proxy, then once direct."""
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\n")
+    world.proxy_down = True
+    world.gates[A] = ("completed", "success")
+    assert deployer.step() == "deployed"
+    assert world.deployed == [A]
+    assert world.api_proxy is None                              # the gate answered direct
+    proxied = [bool(e.get("HTTPS_PROXY")) for e in world.git_env]
+    assert proxied == [True, False] * 3                         # ls-remote, clone, fetch
+    world.head = B
+    deployer.step()
+    assert capsys.readouterr().out.count("going direct") == 1   # logged once, not per pass
+    world.proxy_down = False
+    world.gates[B] = ("completed", "success")
+    world.now += deployer.gate_poll                             # B's gate was pending
+    assert deployer.step() == "deployed"
+    assert world.api_proxy == "http://192.168.5.2:7897"         # back on the proxy
+    assert "the proxy works again" in capsys.readouterr().out
+
+
+def test_the_deployer_runs_under_an_init_that_reaps_orphans():
+    """A git killed on its timeout orphans its git-remote-https; python as
+    PID 1 never reaps it, so the container needs Docker's init."""
+    compose = yaml.safe_load((HOST / "deployer.compose.yml").read_text())
+    assert compose["services"]["deployer"].get("init") is True
