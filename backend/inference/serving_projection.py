@@ -97,8 +97,7 @@ def _recordCovers(record: Mapping[str, Any], request: PublicServingLawRequest,
     decides what it covers.
     """
     capacity = (
-        record.get("draft_capacity")
-        if request.draft_tokens and "draft_capacity" in record
+        record.get("draft_capacity") if request.count_draft
         else record.get("capacity"))
     if capacity is None:
         return True
@@ -130,6 +129,9 @@ class PublicServingLawRequest:
     verify_widths: tuple[int, ...]
     measurement_scope: Any = NONE
     draft_tokens: int = 0
+    #: Count the draft's K forwards in the step (draft + target); off, the
+    #: step is the target's verify alone (`sol_law.servingLawPoints`).
+    count_draft: bool = False
 
     def __post_init__(self) -> None:
         layout = (
@@ -206,12 +208,13 @@ class PublicServingLawRequest:
             kind="serving-projection",
             version={"record": self.law_key.identity.key,
                      "recordDigest": recordDigest,
-                     "schema": "serving-projection-v2"},
+                     "schema": "serving-projection-v3"},
             content={
                 "card": self.card,
                 "contexts": contexts,
                 "batches": batches,
                 "draft_tokens": int(self.draft_tokens),
+                "count_draft": bool(self.count_draft),
                 "output_tokens": int(self.environment["avg_output_tokens"]),
                 "acceptance_rate": float(
                     self.environment.get("acceptance_rate") or 1.0),
@@ -277,6 +280,7 @@ def projectServingLawPoints(
             prefixCached=canonical.prefix_tokens,
             verifyWidth=canonical.verify_widths,
             draftTokens=canonical.draft_tokens,
+            countDraft=canonical.count_draft,
             acceptanceRate=float(
                 canonical.environment.get("acceptance_rate") or 1.0),
             comm_latency_us=float(

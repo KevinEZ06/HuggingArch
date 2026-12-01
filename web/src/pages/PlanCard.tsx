@@ -1,5 +1,5 @@
 import type { MyCalibration } from "../auth";
-import { SPEC_ACCEPTANCE_DEFAULT } from "../compare";
+import { SPEC_ACCEPTANCE_DEFAULT, SPEC_COUNT_LABELS } from "../speculative";
 import { escapeHtml } from "../format";
 import { gpuOptionLabel, intraNodeLink, skuOf, type GpuItem } from "../gpu";
 import { axis, type Parallel, type ParallelShape } from "../parallel";
@@ -7,11 +7,11 @@ import { PrecisionPresets } from "../PrecisionPresets";
 import { tipHandlers } from "../Tip";
 import type { DeploymentAssumption } from "./ResultSummary";
 
-/** What speculative decoding prices: the one form, an EAGLE draft. */
+/** What speculative decoding prices: the one form, EAGLE's, counted two ways. */
 const SPEC_DECODE_TIP =
-  "EAGLE-style speculative decoding with this model's MTP stack as the draft: each decode step runs K draft forwards " +
-  "of 1 token each (weights, KV/state reads, activations) and one target verify over K + 1 positions, " +
-  "and keeps 1 + α·K tokens per request (α = acceptance rate).";
+  "EAGLE-style speculative decoding: each decode step verifies K draft tokens in one target forward over K + 1 positions " +
+  "and keeps 1 + α·K tokens per request (α = acceptance rate). Target only counts that verify alone, for every model; " +
+  "Draft + target adds the draft's K forwards of 1 token each through this model's MTP stack (weights, KV/state reads, activations).";
 
 export type { GpuItem };
 
@@ -148,6 +148,8 @@ export function PlanCard(props: {
   onDecBatch: (v: string) => void;
   specOn: boolean;
   onSpecOn: (v: boolean) => void;
+  specCountDraft: boolean;
+  onSpecCountDraft: (v: boolean) => void;
   specK: number;
   onSpecK: (v: number) => void;
   specAlpha: number;
@@ -358,29 +360,38 @@ export function PlanCard(props: {
               value={props.decBatch} onChange={(e) => props.onDecBatch(e.target.value)} />
             <div className="mt-1 text-xs text-gray-500">per GPU · blank = max</div>
           </div>
-          <div id="infer-spec" className="sm:col-span-2 md:col-span-3 text-xs text-gray-500" title={props.draftAvailable ? SPEC_DECODE_TIP : (props.draftUnavailableReason ?? "")}>
+          <div id="infer-spec" className="sm:col-span-2 md:col-span-3 text-xs text-gray-500" title={SPEC_DECODE_TIP}>
             <div className="flex items-center gap-1.5 flex-wrap">
               <input
                 id="infer-spec-on"
                 type="checkbox"
                 className="accent-amber-500"
-                disabled={!props.draftAvailable}
-                checked={props.draftAvailable && props.specOn}
+                checked={props.specOn}
                 onChange={(e) => props.onSpecOn(e.target.checked)}
               />
-              <label htmlFor="infer-spec-on" className={props.draftAvailable ? "" : "text-gray-400"}>Speculative decoding (EAGLE, MTP draft)</label>
-              {props.draftAvailable && props.specOn && (
+              <label htmlFor="infer-spec-on">Speculative decoding (EAGLE)</label>
+              {props.specOn && (
                 <>
-                  <label htmlFor="infer-spec-K" className="ml-2" title="Draft tokens per step (K): K draft forwards, and the verify's width K + 1">K</label>
+                  <label htmlFor="infer-spec-K" className="ml-2" title="Draft tokens per step (K): the verify's width K + 1, and the draft's forwards">K</label>
                   <input id="infer-spec-K" type="number" min={1} step={1} className="w-16 px-2 py-0.5 text-xs border border-gray-300 rounded" value={props.specK} onChange={(e) => props.onSpecK(Math.max(1, Math.round(Number(e.target.value)) || 1))} />
                   <label htmlFor="infer-spec-alpha" className="ml-2" title="Acceptance rate α: the mean fraction of the K drafts the verify keeps">α</label>
                   <input id="infer-spec-alpha" type="number" min={0.05} max={1} step={0.05} className="w-16 px-2 py-0.5 text-xs border border-gray-300 rounded" value={props.specAlpha} onChange={(e) => props.onSpecAlpha(Math.min(1, Number(e.target.value) || SPEC_ACCEPTANCE_DEFAULT))} />
+                  <select
+                    id="infer-spec-count"
+                    aria-label="What a speculative step counts"
+                    className="ml-2 px-2 py-0.5 text-xs border border-gray-300 rounded bg-white"
+                    value={props.draftAvailable && props.specCountDraft ? "draft" : "target"}
+                    onChange={(e) => props.onSpecCountDraft(e.target.value === "draft")}
+                  >
+                    <option value="target">{SPEC_COUNT_LABELS.target}</option>
+                    <option value="draft" disabled={!props.draftAvailable}>{SPEC_COUNT_LABELS.draft} (MTP)</option>
+                  </select>
                 </>
               )}
             </div>
-            {!props.draftAvailable && props.draftUnavailableReason && (
+            {props.specOn && !props.draftAvailable && props.draftUnavailableReason && (
               <div id="infer-spec-reason" className="mt-0.5 text-11 text-gray-400">
-                Unavailable: {props.draftUnavailableReason}
+                {SPEC_COUNT_LABELS.draft} unavailable: {props.draftUnavailableReason}
               </div>
             )}
           </div>

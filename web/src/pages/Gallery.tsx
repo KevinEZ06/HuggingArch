@@ -22,6 +22,7 @@ import {
 import { CoverageTable, type FrontierMeasuredTrack } from "./GalleryCoverage";
 import { AS_SHIPPED } from "../precision";
 import type { FormulaFields } from "../tooltip";
+import { SPEC_COUNT_LABELS } from "../speculative";
 import { GALLERY_HASH_KEYS } from "../galleryHash";
 
 type GpusResponse = { items?: GpuItem[] };
@@ -82,7 +83,7 @@ type FrontierModel = {
   draft_unavailable?: string | null;
   /** Under a speculative view: each layout whose step at that K failed to
    *  price, and why (its points are missing from the curve). */
-  draft_errors?: { layout: string; draft_tokens: number; error: string }[];
+  draft_errors?: { layout: string; draft_tokens: number; count_draft: boolean; error: string }[];
   /** Whether Kernel Bench rows were read for this view, and how much of
    *  each context's SOL frontier they cover. */
   measured_track?: FrontierMeasuredTrack;
@@ -96,17 +97,18 @@ type FrontierPayload = {
  *  traversal's latency and the shortest one kernel launch takes. An absent
  *  one is the server's default. */
 type Floors = { comm_latency_us?: number; launch_floor_us?: number };
-/** Speculative decoding with the model's MTP draft: K drafted tokens per
- *  step kept at acceptance rate α (`axes.draft_tokens` /
- *  `axes.acceptance_rates`). Null is plain decode. */
-type Draft = { k: number; alpha: number } | null;
+/** Speculative decoding: K drafted tokens per step kept at acceptance rate α
+ *  (`axes.draft_tokens` / `axes.acceptance_rates`), the step the target's
+ *  verify alone or, with `countDraft`, the model's MTP draft's K forwards
+ *  with it. Null is plain decode. */
+type Draft = { k: number; alpha: number; countDraft: boolean } | null;
 /** A loaded frontier and what it was asked under (`key`: GPU, floors and
  *  draft). */
 type FrontierView = { gpuSku: string; key: string; draft: Draft; data: FrontierPayload };
 
 function frontierKey(gpuSku: string, floors: Floors, draft: Draft): string {
   return JSON.stringify([gpuSku, floors.comm_latency_us ?? null, floors.launch_floor_us ?? null,
-    draft?.k ?? null, draft?.alpha ?? null]);
+    draft?.k ?? null, draft?.alpha ?? null, draft?.countDraft ?? null]);
 }
 
 /** A non-negative number typed into a floor box, or undefined. */
@@ -246,8 +248,12 @@ export function Gallery() {
   const [specK, setSpecK] = useState(pickNumber(inbound.k, axes.draft_tokens, axes.draft_tokens[0]));
   const [specAlpha, setSpecAlpha] = useState(
     pickNumber(inbound.alpha, axes.acceptance_rates, axes.acceptance_default));
+  // A link from before the two counts drew the draft's (the one it had).
+  const [specCountDraft, setSpecCountDraft] = useState(
+    inbound.k !== undefined && inbound.count !== "target");
   const draft: Draft = useMemo(
-    () => (specOn ? { k: specK, alpha: specAlpha } : null), [specOn, specK, specAlpha]);
+    () => (specOn ? { k: specK, alpha: specAlpha, countDraft: specCountDraft } : null),
+    [specOn, specK, specAlpha, specCountDraft]);
 
   useEffect(() => {
     fetchJson<{ comm_latency_us?: number; launch_floor_us?: number }>("/inference/defaults")
@@ -298,9 +304,10 @@ export function Gallery() {
     writeGalleryHash({
       gpu: gpuSku, ctx: decCtx,
       kv: kvPrec === AS_SHIPPED ? undefined : kvPrec,
-      ...(specOn ? { k: String(specK), alpha: String(specAlpha) } : {}),
+      ...(specOn ? { k: String(specK), alpha: String(specAlpha),
+        count: specCountDraft ? "draft" : "target" } : {}),
     });
-  }, [gpuSku, decCtx, kvPrec, specOn, specK, specAlpha]);
+  }, [gpuSku, decCtx, kvPrec, specOn, specK, specAlpha, specCountDraft]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -327,6 +334,7 @@ export function Gallery() {
     if (draft) {
       query.draft_tokens = String(draft.k);
       query.acceptance_rate = String(draft.alpha);
+      if (draft.countDraft) query.speculative_draft = "recursive";
     }
     const key = frontierKey(gpuSku, floors, draft);
     // The models the server published so far for this view, drawn as they
@@ -525,9 +533,9 @@ export function Gallery() {
     () => new Map((front?.data.models || []).map((m) => [m.model_id, m])),
     [front],
   );
-  // Under a speculative view, models with no MTP draft are not drawn: they
-  // are listed under the chart instead.
-  const noDraft = useMemo(() => (front?.draft == null ? new Set<string>() : new Set(
+  // Under a view that counts the draft, models with no MTP draft are not
+  // drawn: they are listed under the chart instead.
+  const noDraft = useMemo(() => (!front?.draft?.countDraft ? new Set<string>() : new Set(
     (front.data.models || []).filter((m) => m.draft_unavailable).map((m) => m.model_id))), [front]);
   const frontierSeries: FrontierSeries[] = useMemo(() => perfModels
     .filter((m) => !noDraft.has(m.model_id)).map((m) => ({
@@ -618,7 +626,9 @@ export function Gallery() {
       stale={frontStale ? <span>Showing {front?.gpuSku} — {frontFailed ?? (frontState.phase === "loading" ? frontWaitingText : null)}</span> : undefined}
       title={`Decode Pareto frontier — ${fmtSeqLabel(Number(decCtx))} context · ${front?.gpuSku ?? gpuSku}`}
       subtitle={`Each point is the best layout${maxGpus ? ` of up to ${maxGpus} GPUs` : ""} (TP / EP / DP / CP) at one batch per GPU, named where it changes (hover a curve for every point, click one to highlight it); up and to the right is better.${frontDraft
-        ? ` Speculative decoding with the model's MTP draft, K = ${frontDraft.k} at acceptance α = ${frontDraft.alpha}: each step counts the K draft forwards and the verify over K + 1 positions, and keeps 1 + α·K tokens per request.`
+        ? ` Speculative decoding, K = ${frontDraft.k} at acceptance α = ${frontDraft.alpha}: each step counts ${frontDraft.countDraft
+          ? "the K draft forwards through the model's MTP draft and the verify"
+          : "the target's verify alone"} over K + 1 positions, and keeps 1 + α·K tokens per request.`
         : ""} Solid is SOL; dashed is measured where Kernel Bench covers the step.${partialOn
           ? " Dotted is partial measured: measured ops at their measured time, the rest at SOL — hover a point for the share of its time that is measured." : ""}`}
       controls={<Tabs options={decodeTabs} value={decCtx} onChange={setDecCtx} idPrefix="g-dec-tab" />}
@@ -654,7 +664,7 @@ export function Gallery() {
   ) : null;
   const frontNoDraftNote = frontNoDraft.length ? (
     <p id="g-front-no-draft" className="-mt-3 mb-6 px-1 text-xs text-gray-500">
-      Not drawn with speculative decoding (no MTP draft): {frontNoDraft.join(", ")}
+      Not drawn with the draft counted (no MTP draft): {frontNoDraft.join(", ")}
     </p>
   ) : null;
   const frontDraftErrorNote = frontDraftErrors.length ? (
@@ -870,9 +880,9 @@ export function Gallery() {
             <input id="g-partial-on" type="checkbox" checked={partialOn} onChange={(e) => setPartialOn(e.target.checked)} />
             <span className="font-medium text-gray-600">Partial measured</span>
           </label>
-          <label className="flex items-center gap-1.5 text-xs pb-2" title="Speculative decoding with the model's own MTP draft: each step runs K one-token draft forwards and one verify over K + 1 positions, and keeps 1 + α·K tokens per request. Only models with an MTP draft are drawn; Kernel Bench covers this speculative step where every key is measured.">
+          <label className="flex items-center gap-1.5 text-xs pb-2" title="EAGLE-style speculative decoding: each step verifies K draft tokens in one forward over K + 1 positions and keeps 1 + α·K tokens per request. Target only counts that verify alone, for every model; Draft + target adds the K one-token draft forwards through the model's own MTP draft, so only models with one are drawn. Kernel Bench covers this speculative step where every key is measured.">
             <input id="g-spec-on" type="checkbox" checked={specOn} onChange={(e) => setSpecOn(e.target.checked)} />
-            <span className="font-medium text-gray-600">Speculative decoding (MTP)</span>
+            <span className="font-medium text-gray-600">Speculative decoding (EAGLE)</span>
           </label>
           {specOn && (
             <>
@@ -888,6 +898,14 @@ export function Gallery() {
                 <select id="g-spec-alpha" className="mt-1 block text-sm border border-gray-300 rounded-lg px-3 py-1.5 bg-white"
                   value={specAlpha} onChange={(e) => setSpecAlpha(Number(e.target.value))}>
                   {axes.acceptance_rates.map((a) => <option key={a} value={a}>{a}</option>)}
+                </select>
+              </label>
+              <label className="block text-xs" title="Target only: the verify forward alone, every model. Draft + target: also the K draft forwards through the model's MTP draft; a model with none is listed under the chart.">
+                <span className="font-medium text-gray-600">Counts</span>
+                <select id="g-spec-count" className="mt-1 block text-sm border border-gray-300 rounded-lg px-3 py-1.5 bg-white"
+                  value={specCountDraft ? "draft" : "target"} onChange={(e) => setSpecCountDraft(e.target.value === "draft")}>
+                  <option value="target">{SPEC_COUNT_LABELS.target}</option>
+                  <option value="draft">{SPEC_COUNT_LABELS.draft}</option>
                 </select>
               </label>
             </>

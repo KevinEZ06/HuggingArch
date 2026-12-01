@@ -694,9 +694,10 @@ def test_inference_cp_reset_to_one_is_announced_with_the_reason(browser_base):
     s.assert_clean()
 
 
-def test_inference_speculation_is_unavailable_with_the_reason(browser_base):
-    """A model with no draft graph: the speculative toggle is disabled and
-    says why in the backend's words."""
+def test_inference_draft_count_is_unavailable_with_the_reason(browser_base):
+    """A model with no draft graph speculates with the target's verify
+    alone: "Draft + target" is disabled and says why in the backend's
+    words, and the estimate counts no draft."""
     reason = ("this model declares no MTP stack (`aux_kind: mtp`), so there "
               "is no draft graph to price")
     browser, base = browser_base
@@ -704,19 +705,29 @@ def test_inference_speculation_is_unavailable_with_the_reason(browser_base):
         "/inference/speculative-draft": {
             "available": False, "unavailable_reason": reason,
             "draft_stacks": []}})
-    s.goto("/inference.html")
+    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200"
+           "&spec_mode=eagle&spec_drafts=3&spec_draft=recursive")
     assert s.wait_for(lambda: s.count("/inference/speculative-draft") >= 1)
     s.page.wait_for_selector("#infer-spec-reason", state="attached", timeout=15000)
-    assert s.page.eval_on_selector("#infer-spec-on", "el => el.disabled") is True
+    assert s.page.eval_on_selector("#infer-spec-on", "el => el.disabled") is False
+    assert s.page.eval_on_selector(
+        "#infer-spec-count option[value=draft]", "el => el.disabled") is True
+    assert s.page.eval_on_selector("#infer-spec-count", "el => el.value") == "target"
     shown = s.page.eval_on_selector("#infer-spec-reason", "el => el.textContent")
     assert reason in shown
+    before = s.count("/inference/estimate")
+    s.page.click("[data-action=run-estimate]")
+    assert s.wait_for(lambda: s.count("/inference/estimate") > before)
+    body = s.requests["/inference/estimate"][-1]["body"]
+    assert body["speculative_draft_tokens"] == 3, body
+    assert "speculative_draft" not in body, body
     s.assert_clean()
 
 
 def test_inference_speculation_reaches_estimate_and_shows_the_draft(browser_base):
-    """Speculative decoding is the one EAGLE form: turning it on sends K, α
-    and the draft with the estimate; the decode tab shows the draft's own
-    term from the response."""
+    """Speculative decoding is the one EAGLE form: turning it on sends K and
+    α, the target's verify alone; "Draft + target" sends the draft too, and
+    the decode tab shows the draft's own term from the response."""
     estimate = _fixture("estimate_deepseek_v3_b200.json")
     decode = estimate["phases"]["decode"]
     draft_rows = estimate["per_op_timing_decode"][:3]
@@ -745,6 +756,12 @@ def test_inference_speculation_reaches_estimate_and_shows_the_draft(browser_base
     s.page.click("[data-action=run-estimate]")
     assert s.wait_for(lambda: s.count("/inference/estimate") > before)
     body = s.requests["/inference/estimate"][-1]["body"]
+    assert body["speculative_draft_tokens"] == 3 and "speculative_draft" not in body, body
+    s.page.select_option("#infer-spec-count", "draft")
+    before = s.count("/inference/estimate")
+    s.page.click("[data-action=run-estimate]")
+    assert s.wait_for(lambda: s.count("/inference/estimate") > before)
+    body = s.requests["/inference/estimate"][-1]["body"]
     assert body["speculative_draft"] == "recursive", body
     assert body["speculative_draft_tokens"] == 3 and body["acceptance_rate"] == 0.7, body
     s.page.wait_for_selector("#infer-phase-draft", timeout=15000)
@@ -758,7 +775,8 @@ def test_inference_old_links_load_in_their_saved_meaning(browser_base):
     """A link saved when K was the verify window (`spec_k`, draft tokens + 1)
     prices the step it did: `spec_k=4` loads as 3 draft tokens, and the next
     write replaces the retired key with `spec_drafts`. A retired preset name
-    (`spec_mode=medusa`) is the one form, on, at the K and α saved beside it."""
+    (`spec_mode=medusa`) is the one form, on, at the K and α saved beside it,
+    and — no `spec_draft` — the target's verify alone, as it priced."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&spec_mode=medusa&spec_k=4&spec_alpha=0.6")
@@ -777,7 +795,7 @@ def test_inference_old_links_load_in_their_saved_meaning(browser_base):
     assert s.wait_for(lambda: s.count("/inference/estimate") > before)
     body = s.requests["/inference/estimate"][-1]["body"]
     assert body["speculative_draft_tokens"] == 3 and body["acceptance_rate"] == 0.6, body
-    assert body["speculative_draft"] == "recursive", body
+    assert "speculative_draft" not in body, body
     assert "speculative_window" not in body
     s.assert_clean()
 
@@ -1862,10 +1880,12 @@ def test_gallery_frontier_is_asked_under_the_floors_and_an_edit_reasks(browser_b
 
 
 def test_gallery_speculative_switch_reasks_the_frontier_under_its_draft(browser_base):
-    """The MTP switch asks the frontier again with the draft length and
-    acceptance; another K asks again; switched off, neither is sent. A
-    model with no MTP draft is named under the chart, not drawn; a layout
-    whose speculative step failed is named with why."""
+    """The speculative switch asks the frontier again with the draft length
+    and acceptance, the target's verify alone by default — every model
+    drawn; "Draft + target" asks with the draft, and a model with no MTP
+    draft is then named under the chart, not drawn; another K asks again;
+    switched off, none is sent. A layout whose speculative step failed is
+    named with why."""
     browser, base = browser_base
     no_draft = {**_FRONTIER, "models": [
         {**_FRONTIER["models"][0], "draft_errors": [
@@ -1882,6 +1902,14 @@ def test_gallery_speculative_switch_reasks_the_frontier_under_its_draft(browser_
     q = s.requests["/gallery/frontier"][-1]["query"]
     assert int(q["draft_tokens"]) == SPEC_DRAFT_TOKENS[0]
     assert float(q["acceptance_rate"]) == SPEC_ACCEPTANCE_DEFAULT
+    assert "speculative_draft" not in q
+    s.page.wait_for_selector("#g-front-draft-errors", timeout=15000)
+    assert s.page.query_selector("#g-front-no-draft") is None
+    before = s.count("/gallery/frontier")
+    s.page.select_option("#g-spec-count", "draft")
+    assert s.wait_for(lambda: s.count("/gallery/frontier") > before)
+    assert s.requests["/gallery/frontier"][-1]["query"][
+        "speculative_draft"] == "recursive"
     s.page.wait_for_selector("#g-front-no-draft", timeout=15000)
     assert "DeepSeek-V3.2" in s.page.inner_text("#g-front-no-draft")
     errors = s.page.inner_text("#g-front-draft-errors")

@@ -373,15 +373,21 @@ def test_gallery_and_scaling_reuse_the_same_projected_rows(
 
     monkeypatch.setattr(projection, "servingLawPoints", counted)
     galleryEntry = gallery._restamp(MODEL, walk, "H100-SXM", view)
+    # The Gallery projects plain decode and each K of the verify alone, all
+    # over the one public envelope.
+    assert len(calls) == 1 + len(gallery.SPEC_DRAFT_TOKENS)
+    galleryCalls = len(calls)
     sweepCells = scaling._sharedWalkResults(
         scaling._ESTIMATE, scaling._estimate_plan(req))
 
-    assert len(calls) == 1
+    # Scaling's plain sweep reads the Gallery's projection: no call of its own.
+    assert len(calls) == galleryCalls
     assert set(sweepCells) == {0}
-    assert calls[0][0] == tuple(projection.GALLERY_SEQ_LENS)
-    assert calls[0][1] == tuple(
-        point["decode_batch_size"]
-        for point in projection.FRONTIER_BATCH_GRID)
+    for contexts, batches in calls:
+        assert contexts == tuple(projection.GALLERY_SEQ_LENS)
+        assert batches == tuple(
+            point["decode_batch_size"]
+            for point in projection.FRONTIER_BATCH_GRID)
     assert not galleryEntry.get("error")
     assert sweepCells[0]
 

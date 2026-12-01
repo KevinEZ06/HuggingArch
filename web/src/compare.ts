@@ -1,7 +1,7 @@
 /** Sweep/compare hash. Keys match url-state.js (`sub`/`m`/`s`), not DOM ids. */
 
-import axes from "./gallery/axes.json";
 import type { Parallel } from "./parallel";
+import { SPEC_ACCEPTANCE_DEFAULT, specRequestFields, type SpecRequestFields } from "./speculative";
 import { withoutRetiredPrecision } from "./precision";
 import type { Estimate, PhaseMetrics } from "./pages/ResultSummary";
 
@@ -182,7 +182,7 @@ export const SWEEP_SECTION_KEYS = {
     "prefix_cached_tokens",
     "prefill_chunk_size",
     "speculative_mode", "speculative_draft_tokens", "acceptance_rate",
-    "include_aux_weights", "host_offload",
+    "speculative_draft", "include_aux_weights", "host_offload",
   ],
 } as const;
 
@@ -260,26 +260,6 @@ export const SWEEP_OUTPUT_TOKENS = 256;
 /** vLLM V1 / SGLang default chunked-prefill token budget. 0 = unchunked. */
 export const DEFAULT_PREFILL_CHUNK_SIZE = 8192;
 
-/** Speculative decoding has one form: an EAGLE-style draft (the model's own
- *  MTP stack, K forwards of one token each) proposes K tokens and the target
- *  verifies them in one forward over K + 1 positions, keeping 1 + α·K tokens
- *  per step. The K and α the Gallery and the Scaling panel offer are
- *  `backend.inference.sweep_grid`'s, carried here by the generated axes; the
- *  Inference page takes any K and α. */
-export const SPEC_DRAFT_TOKENS: readonly number[] = axes.draft_tokens;
-export const SPEC_ACCEPTANCE_RATES: readonly number[] = axes.acceptance_rates;
-export const SPEC_ACCEPTANCE_DEFAULT: number = axes.acceptance_default;
-
-/** The speculative fields of a request: K drafts at acceptance α with the
- *  draft's forwards counted, or nothing — plain decode — at K = 0. */
-export function specRequestFields(k: number, alpha: number): Pick<
-  EstimateCfgFields, "speculative_draft_tokens" | "acceptance_rate" | "speculative_draft"
-> {
-  return k > 0
-    ? { speculative_draft_tokens: k, acceptance_rate: alpha, speculative_draft: "recursive" }
-    : {};
-}
-
 /** The /inference/estimate request fields a deployment config determines. */
 export type EstimateCfgFields = {
   gpu_sku?: string;
@@ -293,13 +273,9 @@ export type EstimateCfgFields = {
   /** Tokens one prefill forward carries (vLLM `max_num_batched_tokens`,
    *  SGLang `chunked_prefill_size`). 0 = unchunked full-seq prefill. */
   prefill_chunk_size?: number;
-  speculative_draft_tokens?: number;
-  acceptance_rate?: number;
-  /** Counts the draft's forwards: the one draft form, EAGLE's. */
-  speculative_draft?: "recursive";
   include_aux_weights?: boolean;
   host_offload?: boolean;
-};
+} & SpecRequestFields;
 
 export type SweepRequestBody = EstimateCfgFields & {
   model_id: string;
@@ -501,11 +477,12 @@ export function estimateCfgFields(cfg: SweepCfg): EstimateCfgFields {
   if (chunk !== undefined) body.prefill_chunk_size = chunk;
   // Speculative decoding is on unless the mode says "none" (an older link's
   // preset name — mtp / medusa / eagle / custom — is the one form, and it
-  // carries its K and α beside it).
+  // carries its K and α beside it); `speculative_draft` counts the draft.
   const specMode = strField(cfg.speculative_mode);
   const k = numFieldVal(cfg.speculative_draft_tokens);
   if (specMode && specMode !== "none" && k !== undefined) {
-    Object.assign(body, specRequestFields(k, numFieldVal(cfg.acceptance_rate) ?? SPEC_ACCEPTANCE_DEFAULT));
+    Object.assign(body, specRequestFields(
+      k, numFieldVal(cfg.acceptance_rate) ?? SPEC_ACCEPTANCE_DEFAULT, !!strField(cfg.speculative_draft)));
   }
   if (typeof cfg.include_aux_weights === "boolean") {
     body.include_aux_weights = cfg.include_aux_weights;

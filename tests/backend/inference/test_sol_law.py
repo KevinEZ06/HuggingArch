@@ -25,7 +25,6 @@ from backend.inference.sol_law import (
     FloorCard,
     LawGraph,
     cardBinding,
-    draftForwardsLaw,
     servingLawPoints,
     servingLawPoint,
     servingLawRecord,
@@ -285,9 +284,9 @@ def test_cse_keeps_an_as_written_extremum_over_cases():
     record = servingLawRecord(
         environment, gpu_sku="RTX-4090", anchorContext=1024,
         outputTokens=256, parallel=parallel,
-        capacityCards=("RTX-4090",), capacityContexts=(1024,),
-        draft_forwards=draftForwardsLaw)
+        capacityCards=("RTX-4090",), capacityContexts=(1024,))
     law = record["phases"]["decode"]["law"]
+    assert "draft_forwards" in law["inputs"]
     assert law["definitions"]
     assert "program" not in law
     encoded = json.dumps(record, separators=(",", ":"))
@@ -301,25 +300,42 @@ def test_cse_keeps_an_as_written_extremum_over_cases():
         launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
     answer = graph.evaluate({**binding, "B": 1, "s_input": 1024,
                              "s_output": 256, "s_prefix": 0, "s_verify": 2,
-                             "rho": 0.8})
+                             "draft_forwards": 1, "rho": 0.8})
     assert 0 < answer["t_sol_s"] < 1
     for batch in (1, None):
         expected = servingLawPoint(
                 record, card=Card.of("RTX-4090"), context=1024,
                 outputTokens=256, decodeBatch=batch, prefillBatch=1,
-                verifyWidth=2, draftTokens=1, acceptanceRate=.8,
+                verifyWidth=2, draftTokens=1, countDraft=True,
+                acceptanceRate=.8,
                 comm_latency_us=COMM_LATENCY_US_DEFAULT,
                 launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
         other = servingLawPoint(
                 record, card=Card.of("RTX-4090"), context=1024,
                 outputTokens=256, decodeBatch=batch, prefillBatch=1,
-                verifyWidth=2, draftTokens=1, acceptanceRate=.6,
+                verifyWidth=2, draftTokens=1, countDraft=True,
+                acceptanceRate=.6,
                 comm_latency_us=COMM_LATENCY_US_DEFAULT,
                 launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
         assert (other["phases"]["decode"]["t_sol_s"]
                 == expected["phases"]["decode"]["t_sol_s"])
         assert (other["phases"]["decode"]["throughput"]["sol"]["per_gpu"]
                 != expected["phases"]["decode"]["throughput"]["sol"]["per_gpu"])
+    # The same walk read the other way: the target's verify alone, the
+    # draft's forwards bound to none.
+    verifyOnly = servingLawPoint(
+        record, card=Card.of("RTX-4090"), context=1024, outputTokens=256,
+        decodeBatch=1, prefillBatch=1, verifyWidth=2, draftTokens=1,
+        acceptanceRate=.8, comm_latency_us=COMM_LATENCY_US_DEFAULT,
+        launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
+    drafted = servingLawPoint(
+        record, card=Card.of("RTX-4090"), context=1024, outputTokens=256,
+        decodeBatch=1, prefillBatch=1, verifyWidth=2, draftTokens=1,
+        countDraft=True, acceptanceRate=.8,
+        comm_latency_us=COMM_LATENCY_US_DEFAULT,
+        launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
+    assert (0 < verifyOnly["phases"]["decode"]["t_sol_s"]
+            < drafted["phases"]["decode"]["t_sol_s"])
 
 
 def test_draft_rows_enter_the_collective_sidecar(monkeypatch):

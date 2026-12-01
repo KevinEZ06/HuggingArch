@@ -52,14 +52,15 @@ no entry; another view reads the points and their named records
 (`_frontier_read`).
 
 Each point's step is cached as a function of the two floors (`FloorForm`,
-the projection's own form of the law: `sol_law._FloorTerms`), and for a
-model with an MTP draft at every K of `SPEC_DRAFT_TOKENS` too —
-projected once when the entry is built (the warm builds it), one
-speculative law per layout with every K read off it by substitution. So
-the entry is keyed on the walk alone (`entry_key`): a view's floors, K and
-acceptance are substituted when it is drawn (`_at_view`); none of them
-walks or projects. A K whose step failed to price is published with the
-views at that K (`draft_errors`).
+the projection's own form of the law: `sol_law._FloorTerms`), at every K
+of `SPEC_DRAFT_TOKENS` too, counted two ways: the target's verify alone
+(`verify`, every model) and, for a model with an MTP draft, the draft's K
+forwards with it (`draft`) — projected once when the entry is built (the
+warm builds it), one law per layout with every K and both counts read off
+it by substitution. So the entry is keyed on the walk alone (`entry_key`):
+a view's floors, K, count and acceptance are substituted when it is drawn
+(`_at_view`); none of them walks or projects. A K whose step failed to
+price is published with the views at that K (`draft_errors`).
 """
 from __future__ import annotations
 
@@ -146,7 +147,6 @@ from backend.inference.sol_data import sharedSolPool
 from backend.code_trace.provider import recording, run_recorded
 from backend.measure.timing import log_timing
 from backend.inference.sol_law import (
-    draftForwardsLaw,
     servingLawCapacity,
     servingMeasureMatrix,
     servingLawPoints,
@@ -171,7 +171,7 @@ pareto_front = _pareto_front
 # version): the entry, and what views read off it (the measured rates and a
 # drawn view). A drawing's fields change without the entry's, and an entry is
 # priced again only when its own do.
-_FRONTIER_SCHEMA = "gallery-frontier-v15"
+_FRONTIER_SCHEMA = "gallery-frontier-v16"
 _DRAWING_SCHEMA = "gallery-frontier-drawing-v6"
 _GALLERY_SELECTION = "envelope"
 #: The precision profile every frontier is priced under: as shipped.
@@ -191,11 +191,13 @@ class FrontierView(NamedTuple):
     gpu_memory_fraction: float = GPU_MEMORY_FRACTION_DEFAULT
     comm_latency_us: float = COMM_LATENCY_US_DEFAULT
     launch_floor_us: float = LAUNCH_FLOOR_US_DEFAULT
-    #: Speculative decoding with the model's MTP draft: K drafted tokens
-    #: per step (0 is plain decode; one of `SPEC_DRAFT_TOKENS`) kept at
-    #: `acceptance_rate`. Read off the entry like the floors.
+    #: Speculative decoding: K drafted tokens per step (0 is plain decode;
+    #: one of `SPEC_DRAFT_TOKENS`) kept at `acceptance_rate`, the step the
+    #: target's verify alone or, with `count_draft`, the model's MTP draft's
+    #: K forwards with it. Read off the entry like the floors.
     draft_tokens: int = 0
     acceptance_rate: float = SPEC_ACCEPTANCE_DEFAULT
+    count_draft: bool = False
 
     def walk_parts(self) -> List[Any]:
         """What a model's cached entry is priced under: not the floors —
@@ -232,12 +234,19 @@ class FrontierView(NamedTuple):
         }
 
     def servingLawRequest(self, walk: ServingWalkKey, layout: Any, *,
-                          draft_tokens: int = 0) -> PublicServingLawRequest:
+                          draft_tokens: int = 0, count_draft: bool = False
+                          ) -> PublicServingLawRequest:
         return PublicServingLawRequest(
             walk=walk, card=self.gpu_sku, layout=layout,
             environment=self._servingLawEnvironment(),
-            draft_tokens=draft_tokens,
+            draft_tokens=draft_tokens, count_draft=count_draft,
             **self._servingLawAxes(draft_tokens=draft_tokens))
+
+    def step(self) -> Tuple[int, bool]:
+        """Which stored step the view reads: K, and whether the draft is
+        counted (never at K = 0, where nothing is drafted)."""
+        k = int(self.draft_tokens)
+        return k, bool(self.count_draft) and k > 0
 
     def entry_view(self) -> "FrontierView":
         """The view a model's entry is projected under: this one at the
@@ -260,7 +269,7 @@ class FrontierView(NamedTuple):
 
     def key_parts(self) -> List[Any]:
         return [*self.walk_parts(), float(self.comm_latency_us),
-                float(self.launch_floor_us), int(self.draft_tokens),
+                float(self.launch_floor_us), *self.step(),
                 float(self.acceptance_rate) if self.draft_tokens else None]
 
     def floors_s(self) -> Tuple[float, float]:
@@ -327,37 +336,32 @@ def _layout_law(item: Tuple[str, List[str], float, dict, dict]) -> dict:
                               cfg.to_dict())
     try:
         environment = resolve_estimate_environment(request)
-        if draft_refusal(model_id) is None:
-            capacity = servingLawCapacity(
-                environment, gpu_sku=cards[0], parallel=cfg,
-                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
-            if all(int(fact["max_decode_batch"] or 0) <= 0
-                   and int(fact["max_prefill_batch"] or 0) <= 0
-                   for fact in capacity):
-                return {"refused": next(
-                    fact.get("infeasibility_reason")
-                    or "layout admits no request" for fact in capacity)}
-            spec = request.model_copy(update={
-                "speculative_draft_tokens": 1,
-                "speculative_draft": "recursive",
-                "acceptance_rate": SPEC_ACCEPTANCE_DEFAULT,
-                "selection_mode": "theoretical_only",
-            })
-            record = servingLawRecord(
-                resolve_estimate_environment(spec),
-                gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
-                outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
-                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS,
-                draft_forwards=draftForwardsLaw,
-                publicCapacity=capacity)
-            if "refused" in record:
-                return record
-        else:
-            record = servingLawRecord(
-                environment,
-                gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
-                outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
-                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
+        capacity = servingLawCapacity(
+            environment, gpu_sku=cards[0], parallel=cfg,
+            capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
+        if all(int(fact["max_decode_batch"] or 0) <= 0
+               and int(fact["max_prefill_batch"] or 0) <= 0
+               for fact in capacity):
+            return {"refused": next(
+                fact.get("infeasibility_reason")
+                or "layout admits no request" for fact in capacity)}
+        # Walked speculating — the verify width the symbol, so plain decode
+        # and every K, verify alone or with the draft, read off one law —
+        # with the model's MTP draft when it has one. Plain decode stays
+        # the plain capacity's (`publicCapacity`).
+        spec = request.model_copy(update={
+            "speculative_draft_tokens": 1,
+            "speculative_draft": ("recursive" if draft_refusal(model_id) is None
+                                  else None),
+            "acceptance_rate": SPEC_ACCEPTANCE_DEFAULT,
+            "selection_mode": "theoretical_only",
+        })
+        record = servingLawRecord(
+            resolve_estimate_environment(spec),
+            gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
+            outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
+            capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS,
+            publicCapacity=capacity)
         return record
     except Exception as e:
         try:
@@ -392,9 +396,10 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                     recordDigest: str = "unverified-record") -> dict:
     """One layout's serving law on `gpu_sku`, one of the class's
     cards: `{"theory": [point…], "draft_errors": […]}` — each point served
-    on the card, its decode step as a function of the floors there, and for
-    a model with an MTP draft its step at every K (`_draft_points`) — or
-    the walk's refusal or error, said on this card."""
+    on the card, its decode step as a function of the floors there, and its
+    step at every K: the verify alone (`verify`) and, for a model with an
+    MTP draft, with the draft counted (`draft`) — or the walk's refusal or
+    error, said on this card."""
     if walked.get("schema") == walkRecordSchema:
         card = Card.of(gpu_sku)
         view = (view if view is not None else FrontierView(gpu_sku)).entry_view()
@@ -409,7 +414,8 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
             if walk_key is not None
             and "measurePoints" in walked["phases"]["decode"] else None)
 
-        def rows(record: dict, *, draft_tokens: int = 0) -> list[list[dict | None]]:
+        def rows(record: dict, *, draft_tokens: int = 0,
+                 count_draft: bool = False) -> list[list[dict | None]]:
             if walk_key is None:
                 return servingLawPoints(
                     record, card=card, contexts=list(GALLERY_SEQ_LENS),
@@ -417,13 +423,14 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                                    for point in FRONTIER_BATCH_GRID],
                     outputTokens=GALLERY_OUTPUT_TOKENS, prefillBatches=1,
                     prefixCached=0, verifyWidth=draft_tokens + 1,
-                    draftTokens=draft_tokens,
+                    draftTokens=draft_tokens, countDraft=count_draft,
                     acceptanceRate=SPEC_ACCEPTANCE_DEFAULT,
                     comm_latency_us=view.comm_latency_us,
                     launch_floor_us=view.launch_floor_us,
                     servedOnly=True, floorForms=True)
             request = view.servingLawRequest(
-                walk_key, record["parallel"], draft_tokens=draft_tokens)
+                walk_key, record["parallel"], draft_tokens=draft_tokens,
+                count_draft=count_draft)
             return projectServingLawPoints(
                 record, request, floorForms=True, publicEnvelope=True,
                 recordDigest=recordDigest)
@@ -462,17 +469,21 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                 byPoint[(str(seq), served["phases"]["decode"]["batch"])] = item
         # A layout no card serves has no point a draft could extend; its K
         # projections are absent, not errors, and are not priced at all.
-        if walked.get("speculative") and theory:
-            draftRecords = {str(k): walked for k in SPEC_DRAFT_TOKENS}
-        else:
-            draftRecords = {}
-        for textK, draftRecord in draftRecords.items():
-            k = int(textK)
+        # Every K is read with the verify alone; a model with an MTP draft
+        # also has it with the draft counted.
+        stepViews = ([(k, False) for k in SPEC_DRAFT_TOKENS]
+                     + ([(k, True) for k in SPEC_DRAFT_TOKENS]
+                        if walked.get("speculative") else [])
+                     if theory else [])
+        for k, countDraft in stepViews:
+            textK = str(k)
             try:
-                draftPoints = rows(draftRecord, draft_tokens=k)
+                draftPoints = rows(walked, draft_tokens=k,
+                                   count_draft=countDraft)
             except Exception as exc:
                 draftErrors.append({
-                    "layout": label, "draft_tokens": k, "error": str(exc),
+                    "layout": label, "draft_tokens": k,
+                    "count_draft": countDraft, "error": str(exc),
                 })
                 continue
             for seq, row in zip(GALLERY_SEQ_LENS, draftPoints, strict=True):
@@ -500,7 +511,7 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                             None, None)
                         theory.append(item)
                         byPoint[(str(seq), batch)] = item
-                    item.setdefault("draft", {})[textK] = stepForm
+                    item.setdefault(_stepForms(countDraft), {})[textK] = stepForm
         return {
             "theory": theory,
             "draft_errors": draftErrors,
@@ -616,10 +627,10 @@ def _at_view(item: dict, view: FrontierView,
     K (`_measured_rates`): its measured total, which no floor moves, and the
     partial track (`auto_sweep.blend`) — the measured terms' SOL read off the
     form at the view's floors (`FloorForm.terms_at`)."""
-    k = int(view.draft_tokens)
+    k, countDraft = view.step()
     sol = item["sol"]
     dec = dict(sol["phases"]["decode"])
-    stepForm = _stepForm(item, k)
+    stepForm = _stepForm(item, k, countDraft)
     if stepForm is None:
         return None
     dec["t_sol_s"] = stepForm.at(*view.floors_s())
@@ -649,10 +660,18 @@ def _at_view(item: dict, view: FrontierView,
     return {**item, "sol": {**sol, "phases": {**sol["phases"], "decode": dec}}}
 
 
-def _stepForm(item: Mapping[str, Any], k: int) -> Optional[FloorForm]:
+def _stepForms(countDraft: bool) -> str:
+    """Where a point keeps its K steps: with the draft counted (`draft`) or
+    the target's verify alone (`verify`)."""
+    return "draft" if countDraft else "verify"
+
+
+def _stepForm(item: Mapping[str, Any], k: int,
+              countDraft: bool = False) -> Optional[FloorForm]:
     """The stored point's step at K = `k` as a function of the floors: the
-    plain step's form at 0, its K's otherwise. None when the point has no
-    step at `k` (a K whose projection failed; under plain decode, a point
+    plain step's form at 0, its K's otherwise — the verify alone, or with
+    the draft counted. None when the point has no such step (a K whose
+    projection failed, a model with no draft; under plain decode, a point
     stored from a K-step). A plain point stored without its form is not an
     entry of this schema."""
     if not k:
@@ -665,7 +684,7 @@ def _stepForm(item: Mapping[str, Any], k: int) -> Optional[FloorForm]:
                 "carries no step form: not a "
                 f"{_FRONTIER_SCHEMA} entry")
         return FloorForm.from_json(form)
-    form = (item.get("draft") or {}).get(str(k))
+    form = (item.get(_stepForms(countDraft)) or {}).get(str(k))
     return None if form is None else FloorForm.from_json(form)
 
 
@@ -722,7 +741,7 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
     """
     timings = {} if timings is None else timings
     bundle = core.get("_measurePool")
-    wanted: Dict[str, List[Tuple[int, int, int]]] = {}
+    wanted: Dict[str, List[Tuple[int, int, int, bool]]] = {}
     for point in core.get("_theory") or []:
         name = point.get("measureRecord")
         at = _at_view(point, view)
@@ -735,12 +754,12 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
                 f"{_stepDraftTokens(dec)}, not the requested K={view.draft_tokens}")
         if name is not None:
             wanted.setdefault(str(name), []).append(
-                (int(point["seq"]), int(dec["batch"]), int(view.draft_tokens)))
+                (int(point["seq"]), int(dec["batch"]), *view.step()))
     if not wanted:
         raise MeasurementFoldMismatch(
             f"the entry has no K={view.draft_tokens} point with a measure record")
     matrices: Dict[str, Any] = {}
-    points: Dict[Tuple[str, str, int, int, int], tuple[Any, int]] = {}
+    points: Dict[Tuple[str, str, int, int, int, bool], tuple[Any, int]] = {}
 
     def read(_i: int, point: dict) -> Optional[dict]:
         name = point.get("measureRecord")
@@ -754,7 +773,7 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
                 f"frontier point {point.get('label')} binds K="
                 f"{_stepDraftTokens(dec)}, not the requested K={view.draft_tokens}")
         at = (name, gpu_sku, int(point["seq"]), int(dec["batch"]),
-              int(view.draft_tokens))
+              *view.step())
         if at not in points:
             if name not in matrices:
                 started = time.perf_counter()
@@ -839,7 +858,7 @@ def _measured_rates(core: dict,
         # term past the formula's is another step — refused here, where a
         # mismatch is an engine error the drawing survives, not at draw.
         terms = int(dec["total_rows"])
-        stepForm = _stepForm(core["_theory"][i], int(view.draft_tokens))
+        stepForm = _stepForm(core["_theory"][i], *view.step())
         if (stepForm is None or stepForm.width < terms
                 or any(k >= terms for k in stepForm.index)):
             raise MeasurementFoldMismatch(
@@ -934,7 +953,8 @@ def _draw(core: dict, view: FrontierView, state: str,
     out = _public_entry(core)
     out["draft_errors"] = [e for e in core.get("_draft_errors") or []
                            if view.draft_tokens
-                           and e["draft_tokens"] == int(view.draft_tokens)]
+                           and (e["draft_tokens"], e["count_draft"])
+                           == view.step()]
     out["measured_track"] = {"state": state}
     records: list[CloudRecord] = []
     # The entry index each drawn point was read off, for its coverage.
@@ -1145,7 +1165,7 @@ class _Stored(NamedTuple):
         rates keep (step times and measured terms); a view's enter where it
         draws (`_at_view`)."""
         return self._key("gallery-frontier-measured",
-                         [*view.walk_parts(), int(view.draft_tokens),
+                         [*view.walk_parts(), *view.step(),
                           _GALLERY_SELECTION], scope,
                          _DRAWING_SCHEMA)
 
@@ -1853,6 +1873,7 @@ def _frontier_head(view: FrontierView) -> dict:
             "draft_tokens": view.draft_tokens,
             "acceptance_rate": (view.acceptance_rate if view.draft_tokens
                                 else None),
+            "count_draft": view.step()[1],
             "max_gpus": FRONTIER_MAX_GPUS,
             "output_tokens": GALLERY_OUTPUT_TOKENS,
             "precision": _GALLERY_PRECISION.to_json(),

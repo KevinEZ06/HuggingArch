@@ -589,13 +589,16 @@ def law_columns(exprs: Mapping[str, sp.Expr], book: "LawBook"
 #: time (`COMM_LATENCY_S[_<collective>][_<algorithm>]`), the card's launch
 #: floor (`LAUNCH_S`),
 #: and the measured side's
-#: launches `n_<k>` and launch time `T_<k>` of a step's term `k`. Closed:
+#: launches `n_<k>` and launch time `T_<k>` of a step's term `k`, and the
+#: speculative draft's forwards a step runs (`draft_forwards`, the weight of
+#: its rows in the step: `sol_law.draftForwardsLaw`). Closed:
 #: laws cross processes and the disk, and a re-read trusts no other name.
 _LAW_NAME = re.compile(
     r"(?P<workload>B|s_input|s_output|s_prefix|s_verify|rho)"
     r"|(?P<bw>PEAK_BW)|(?P<peak>PEAK_FLOPS(_\w+)?)"
     r"|(?P<comm>COMM_S_PER_BYTE(_\w+)?)|(?P<latency>COMM_LATENCY_S(_\w+)?)"
     r"|(?P<launch_floor>LAUNCH_S)|(?P<launches>n_\d+)"
+    r"|(?P<draft_forwards>draft_forwards)"
     r"|(?P<launch_time>T_\d+)")
 
 
@@ -608,11 +611,11 @@ def law_symbol(name: str) -> sp.Symbol:
             f"a law may not read {name!r}: its names are {', '.join(POINT_NAMES)}, "
             "PEAK_BW, PEAK_FLOPS[_<dtype>], COMM_S_PER_BYTE[_<collective>], "
             "COMM_LATENCY_S[_<collective>], "
-            "LAUNCH_S, n_<k>, T_<k>")
+            "LAUNCH_S, n_<k>, T_<k>, draft_forwards")
     if m.group("workload"):
         return _WORKLOAD_BY_NAME[name]
     if (m.group("comm") or m.group("latency")
-            or m.group("launch_floor")
+            or m.group("launch_floor") or m.group("draft_forwards")
             or m.group("launches") or m.group("launch_time")):
         return sp.Symbol(name, nonnegative=True)
     return sp.Symbol(name, positive=True)

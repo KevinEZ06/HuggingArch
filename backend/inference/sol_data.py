@@ -34,7 +34,7 @@ from backend.measure.scope import ResultIdentity, of_walk
 # prices (`FrontierView.walk_cards`), not only the Gallery's.
 # v9: its measure table (`measure-points-v8`) names no card — one entry per
 # point for the whole class, the card stamped by the reader.
-walkRecordSchema = "serving-law-v9"
+walkRecordSchema = "serving-law-v10"
 servingContexts = tuple(ROUTINE_SEQ_LENS)
 defaultPrefillChunkSize = 8192
 

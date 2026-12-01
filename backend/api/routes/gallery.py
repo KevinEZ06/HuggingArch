@@ -7,6 +7,8 @@ registers the endpoints on `app`.
 """
 from __future__ import annotations
 
+from typing import Literal, Optional
+
 from backend.api.gallery_overview import (
     build_model_facts,
     featured_examples_off_loop,
@@ -63,6 +65,7 @@ async def gallery_frontier(
         draft_tokens: int = 0,
         acceptance_rate: float = Query(SPEC_ACCEPTANCE_DEFAULT, gt=0.0,
                                        le=1.0),
+        speculative_draft: Optional[Literal["recursive"]] = None,
         priority: str = "",
         have_tag: int = 0,
         have: int = Query(0, ge=0)):
@@ -75,9 +78,11 @@ async def gallery_frontier(
     (`defaults`), as the estimate takes them. Each model's frontier is
     cached on its spec and this view (`FrontierView`); the warm fills the
     defaults' (``python -m backend.warm_caches``). `draft_tokens` K > 0 (one
-    of `SPEC_DRAFT_TOKENS`) reads the speculative view of the same
-    entry: the MTP draft's K tokens kept at `acceptance_rate`; a model with
-    no MTP draft draws nothing there and says why.
+    of `SPEC_DRAFT_TOKENS`) reads the speculative view of the same entry:
+    K drafted tokens kept at `acceptance_rate`, the step the target's verify
+    alone — every model has it — or, with `speculative_draft` (the
+    estimate's field), the model's MTP draft's K forwards with it; a model
+    with no MTP draft draws nothing there and says why.
 
     While the view computes, each 503 carries the models finished since the
     client's last one (`have_tag` / `have`: the work and how many of its
@@ -93,9 +98,13 @@ async def gallery_frontier(
         raise HTTPException(
             400, f"draft_tokens is 0 or one of {list(SPEC_DRAFT_TOKENS)}, "
                  f"got {draft_tokens}")
+    if speculative_draft and not draft_tokens:
+        raise HTTPException(
+            400, "speculative_draft counts a draft: name its draft_tokens")
     view = FrontierView(gpu_sku, float(gpu_memory_fraction),
                         float(comm_latency_us), float(launch_floor_us),
-                        int(draft_tokens), float(acceptance_rate))
+                        int(draft_tokens), float(acceptance_rate),
+                        speculative_draft is not None)
     # The lake's answer is read per request and is part of the response's
     # identity: a response drawn under one track is never served under
     # another (`frontier_request_key`).

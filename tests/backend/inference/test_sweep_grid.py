@@ -76,9 +76,11 @@ def test_one_speculative_declaration():
     generated axes (`gallery_axes`), not from a table of its own."""
     decode = next(t for t in ROUTINE_TRACKS if t.phase == "decode")
     assert tuple(decode.draft_tokens) == (0, *SPEC_DRAFT_TOKENS)
-    ts = (_WEB / "compare.ts").read_text()
+    ts = (_WEB / "speculative.ts").read_text()
     assert re.search(r'from "\./gallery/axes\.json"', ts)
-    assert not re.search(r"\bK:\s*\d", ts), "a speculative K table in compare.ts"
+    for name in ("compare.ts", "speculative.ts"):
+        assert not re.search(r"\bK:\s*\d", (_WEB / name).read_text()), (
+            f"a speculative K table in {name}")
 
 
 def test_react_gallery_axes_json_matches_sweep_grid():

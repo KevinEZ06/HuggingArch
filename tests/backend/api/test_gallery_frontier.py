@@ -110,7 +110,11 @@ def _fold_nothing(items, **_kw):
 def _serving_law_record(*, max_batch=100, draft_max_batch=None,
                         speculative=False, measure=False):
     """A minimal current serving-law record: a real law graph (so projection
-    is the path under test) over stub capacity facts, with no measure law."""
+    is the path under test) over stub capacity facts, with no measure law.
+    A speculative record always states its drafted capacity, as the walk
+    does (`draft_max_batch`, else plain decode's)."""
+    if speculative and draft_max_batch is None:
+        draft_max_batch = max_batch
     graph = {
         "inputs": ["B", "s_input", "s_verify"],
         "definitions": [],
@@ -166,7 +170,8 @@ def _projecting_record(monkeypatch, calls, *, fail=None, fail_k=None,
 
     def projected(record_arg, **kwargs):
         calls.append({"contexts": list(kwargs["contexts"]),
-                      "draft_tokens": kwargs["draftTokens"]})
+                      "draft_tokens": kwargs["draftTokens"],
+                      "count_draft": kwargs.get("countDraft", False)})
         if fail is not None and kwargs["draftTokens"] and (
                 fail_all or kwargs["draftTokens"] == fail_k):
             calls[-1]["raised"] = str(fail)
@@ -279,7 +284,7 @@ def test_a_speculative_view_reads_the_drafts_step_and_keeps_one_plus_alpha_k():
     request keeps 1 + α·K tokens of it: tpot is the step over that."""
     sk = str(GALLERY_SEQ_LENS[0])
     item = _timed_item(sk, drafts={2: 0.016})
-    view = f.FrontierView("B200", draft_tokens=2, acceptance_rate=0.5)
+    view = f.FrontierView("B200", count_draft=True, draft_tokens=2, acceptance_rate=0.5)
     dec = f._at_view(item, view)["sol"]["phases"]["decode"]
     assert dec["t_sol_s"] == 0.016
     assert dec["binding"]["effective_tokens_per_step"] == 4 * (1 + 0.5 * 2)
@@ -287,7 +292,7 @@ def test_a_speculative_view_reads_the_drafts_step_and_keeps_one_plus_alpha_k():
     assert rates["time_per_output_token_s"] == 0.016 / 2
     assert rates["per_gpu"] == 4 * 2 / 0.016 / 2
     # Another acceptance reads the same form; the plain view is untouched.
-    hi = f._at_view(item, f.FrontierView("B200", draft_tokens=2,
+    hi = f._at_view(item, f.FrontierView("B200", count_draft=True, draft_tokens=2,
                                          acceptance_rate=1.0))
     assert hi["sol"]["phases"]["decode"]["throughput"]["sol"][
         "time_per_output_token_s"] == 0.016 / 3
@@ -306,9 +311,9 @@ def test_a_point_with_no_step_under_the_view_is_not_drawn():
     entry = {"model_id": "m", "layouts": [], "error": None,
              "draft_unavailable": None,
              "_theory": [both, plain_only, drafted_only]}
-    k1 = f._read_entry(entry, f.FrontierView("B200", draft_tokens=1))
+    k1 = f._read_entry(entry, f.FrontierView("B200", count_draft=True, draft_tokens=1))
     assert sorted(p["batch"] for p in k1["frontier"][sk]) == [4, 6]
-    assert f._at_view(plain_only, f.FrontierView("B200", draft_tokens=2)) is None
+    assert f._at_view(plain_only, f.FrontierView("B200", count_draft=True, draft_tokens=2)) is None
     assert f._at_view(drafted_only, f.FrontierView("B200")) is None
 
 
@@ -335,10 +340,10 @@ def test_a_plain_view_omits_a_batch_served_only_by_the_draft(monkeypatch):
     assert by_batch[16]["batch_key"] == "max"
     plain = f._read_entry(entry, f.FrontierView("B200"))
     assert sorted(point["batch"] for point in plain["frontier"][sk]) == [8]
-    k1 = f._read_entry(entry, f.FrontierView("B200", draft_tokens=1))
+    k1 = f._read_entry(entry, f.FrontierView("B200", count_draft=True, draft_tokens=1))
     assert sorted(point["batch"] for point in k1["frontier"][sk]) == [16]
     for point in entry["_theory"]:
-        at_k1 = f._at_view(point, f.FrontierView("B200", draft_tokens=1))
+        at_k1 = f._at_view(point, f.FrontierView("B200", count_draft=True, draft_tokens=1))
         if at_k1 is not None:
             assert at_k1["sol"]["phases"]["decode"]["binding"][
                 "speculative_draft_tokens"] == 1
@@ -354,7 +359,7 @@ def test_a_plain_view_omits_a_batch_served_only_by_the_draft(monkeypatch):
 
     monkeypatch.setattr(f, "measure_points", fold)
     for view, want in ((f.FrontierView("B200"), {1, 8}),
-                       (f.FrontierView("B200", draft_tokens=1), {1, 8, 16})):
+                       (f.FrontierView("B200", count_draft=True, draft_tokens=1), {1, 8, 16})):
         folded.clear()
         rates = f._measured_rates(
             entry, lambda _i, _point: {"any": 1}, view, None)
@@ -379,7 +384,7 @@ def test_a_plain_view_omits_a_batch_served_only_by_the_draft(monkeypatch):
             {"any": 1}
             if point["sol"]["phases"]["decode"]["binding"][
                 "speculative_draft_tokens"] == 1 else None))
-    drafted = f._read_entry(entry, f.FrontierView("B200", draft_tokens=1))
+    drafted = f._read_entry(entry, f.FrontierView("B200", count_draft=True, draft_tokens=1))
     assert drafted["measured_track"]["state"] == "reads"
 
 
@@ -388,17 +393,17 @@ def test_a_model_with_no_mtp_draft_reads_an_empty_speculative_frontier():
     entry = {"model_id": "m", "layouts": [], "error": None,
              "draft_unavailable": "this model declares no MTP stack",
              "_theory": [_timed_item(sk)]}
-    out = f._read_entry(entry, f.FrontierView("B200", draft_tokens=3))
+    out = f._read_entry(entry, f.FrontierView("B200", count_draft=True, draft_tokens=3))
     assert all(pts == [] for pts in out["frontier"].values())
     assert out["draft_unavailable"] == "this model declares no MTP stack"
     assert len(f._read_entry(entry, f.FrontierView("B200"))["frontier"][sk]) == 1
 
 
 def test_a_speculative_view_is_its_own_request_but_not_its_own_entry():
-    plain, k2 = f.FrontierView("B200"), f.FrontierView("B200", draft_tokens=2)
+    plain, k2 = f.FrontierView("B200"), f.FrontierView("B200", count_draft=True, draft_tokens=2)
     assert plain.walk_parts() == k2.walk_parts()
     assert plain.key_parts() != k2.key_parts()
-    assert (f.FrontierView("B200", draft_tokens=2, acceptance_rate=0.6).key_parts()
+    assert (f.FrontierView("B200", count_draft=True, draft_tokens=2, acceptance_rate=0.6).key_parts()
             != k2.key_parts())
     # Acceptance is not a key under plain decode.
     assert f.FrontierView("B200", acceptance_rate=0.6).key_parts() == plain.key_parts()
@@ -424,7 +429,7 @@ def test_a_serving_entry_draws_each_k_and_floor_off_its_step_forms():
     sk = str(GALLERY_SEQ_LENS[0])
     item = _timed_item(sk)
     item["draft"] = {"2": FloorForm(0.01, (FloorTerm.of(0.004, [], 1000.0),)).to_json()}
-    view = f.FrontierView("B200", draft_tokens=2, acceptance_rate=0.5,
+    view = f.FrontierView("B200", count_draft=True, draft_tokens=2, acceptance_rate=0.5,
                           launch_floor_us=1.0)
     dec = f._at_view(item, view)["sol"]["phases"]["decode"]
     assert dec["t_sol_s"] == pytest.approx(0.01 + 0.004)
@@ -433,7 +438,7 @@ def test_a_serving_entry_draws_each_k_and_floor_off_its_step_forms():
     slow = view._replace(launch_floor_us=6.0)
     assert f._at_view(item, slow)["sol"]["phases"]["decode"][
         "t_sol_s"] == pytest.approx(0.01 + 0.006)
-    assert f._at_view(item, f.FrontierView("B200", draft_tokens=1)) is None
+    assert f._at_view(item, f.FrontierView("B200", count_draft=True, draft_tokens=1)) is None
     item.pop("floors")
     with pytest.raises(ValueError, match="no step form"):
         f._at_view(item, f.FrontierView("B200"))
@@ -625,18 +630,49 @@ def test_incomplete_measured_coverage_does_not_publish_tok_s(monkeypatch):
     assert out["frontier_measured"][sk] == []
 
 
+_EVERY_STEP = [(0, False), *((k, False) for k in SPEC_DRAFT_TOKENS),
+               *((k, True) for k in SPEC_DRAFT_TOKENS)]
+
+
 def test_every_k_is_one_projection_of_every_context(monkeypatch):
     """Each K of `SPEC_DRAFT_TOKENS` is a projection of the same serving
-    law at its own verify width — one law, every K read off it."""
+    law at its own verify width, the verify alone and with the draft
+    counted — one law, every K and both counts read off it."""
     calls: list = []
     record = _projecting_record(monkeypatch, calls)
     res = f._restamp_layout(record, "B200", ParallelConfig(tp_attention=2))
-    assert [c["draft_tokens"] for c in calls] == [0, *SPEC_DRAFT_TOKENS]
+    assert [(c["draft_tokens"], c["count_draft"]) for c in calls] == _EVERY_STEP
     assert all(c["contexts"] == list(GALLERY_SEQ_LENS) for c in calls)
     assert res["draft_errors"] == []
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
-    assert sorted(point["draft"]) == sorted(
-        str(k) for k in SPEC_DRAFT_TOKENS)
+    for forms in ("verify", "draft"):
+        assert sorted(point[forms]) == sorted(
+            str(k) for k in SPEC_DRAFT_TOKENS), forms
+
+
+def test_a_model_with_no_draft_has_every_k_of_the_verify_alone(monkeypatch):
+    """A model with no MTP draft is read at every K too — the target's
+    verify alone — and has no step with the draft counted."""
+    real = f.servingLawPoints
+    calls: list = []
+
+    def projected(record_arg, **kwargs):
+        calls.append((kwargs["draftTokens"], kwargs.get("countDraft", False)))
+        return real(record_arg, **kwargs)
+
+    monkeypatch.setattr(f, "servingLawPoints", projected)
+    res = f._restamp_layout(_serving_law_record(), "B200",
+                            ParallelConfig(tp_attention=2))
+    assert calls == [(0, False), *((k, False) for k in SPEC_DRAFT_TOKENS)]
+    point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
+    assert sorted(point["verify"]) == sorted(str(k) for k in SPEC_DRAFT_TOKENS)
+    assert "draft" not in point
+    k = SPEC_DRAFT_TOKENS[1]
+    verify = f._at_view(point, f.FrontierView("B200", draft_tokens=k))
+    assert verify["sol"]["phases"]["decode"]["binding"][
+        "speculative_draft_tokens"] == k
+    assert f._at_view(point, f.FrontierView(
+        "B200", count_draft=True, draft_tokens=k)) is None
 
 
 def test_a_layout_no_card_serves_projects_no_draft(monkeypatch):
@@ -690,8 +726,8 @@ def test_one_fold_reads_each_measure_record_once(monkeypatch):
     ]
     record_matrix = MeasureMatrix.of_measures(measures)
     record_matrix.point_rows.update({
-        (int(GALLERY_SEQ_LENS[0]), 1, 0): 0,
-        (int(GALLERY_SEQ_LENS[0]), 2, 0): 1,
+        (int(GALLERY_SEQ_LENS[0]), 1, 0, False): 0,
+        (int(GALLERY_SEQ_LENS[0]), 2, 0, False): 1,
     })
     monkeypatch.setattr(
         f, "servingMeasureMatrix",
@@ -722,14 +758,16 @@ def test_a_failed_speculative_projection_is_every_ks_published_error(monkeypatch
     cfg = ParallelConfig.from_dict(_TP2)
     res = f._restamp_layout(record, "B200", cfg)
     assert res["theory"]
-    assert [(e["layout"], e["draft_tokens"], e["error"]) for e in res["draft_errors"]] == [
-        ("TP2", k, "verify refused") for k in SPEC_DRAFT_TOKENS]
+    assert [(e["layout"], e["draft_tokens"], e["count_draft"], e["error"])
+            for e in res["draft_errors"]] == [
+        ("TP2", k, count, "verify refused") for k, count in _EVERY_STEP[1:]]
     entry = f._fold("test/Model", [cfg], [res])
     entry["draft_unavailable"] = None
     k = SPEC_DRAFT_TOKENS[1]
-    out = f._read_entry(entry, f.FrontierView("B200", draft_tokens=k))
+    out = f._read_entry(entry, f.FrontierView("B200", count_draft=True, draft_tokens=k))
     assert out["draft_errors"] == [
-        {"layout": "TP2", "draft_tokens": k, "error": "verify refused"}]
+        {"layout": "TP2", "draft_tokens": k, "count_draft": True,
+         "error": "verify refused"}]
     assert all(pts == [] for pts in out["frontier"].values())
     assert f._read_entry(entry, f.FrontierView("B200"))["draft_errors"] == []
     assert "_draft_errors" not in out
@@ -742,12 +780,14 @@ def test_one_k_that_fails_is_that_ks_error(monkeypatch):
     record = _projecting_record(
         monkeypatch, calls, fail=ValueError("verify width refused"), fail_k=bad)
     res = f._restamp_layout(record, "B200", ParallelConfig(tp_attention=2))
-    assert [c["draft_tokens"] for c in calls] == [0, *SPEC_DRAFT_TOKENS]
-    assert [(e["draft_tokens"], e["error"]) for e in res["draft_errors"]] == [
-        (bad, "verify width refused")]
+    assert [(c["draft_tokens"], c["count_draft"]) for c in calls] == _EVERY_STEP
+    assert [(e["draft_tokens"], e["count_draft"], e["error"])
+            for e in res["draft_errors"]] == [
+        (bad, False, "verify width refused"), (bad, True, "verify width refused")]
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
-    assert sorted(point["draft"]) == sorted(
-        str(k) for k in SPEC_DRAFT_TOKENS if k != bad)
+    for forms in ("verify", "draft"):
+        assert sorted(point[forms]) == sorted(
+            str(k) for k in SPEC_DRAFT_TOKENS if k != bad), forms
 
 
 def _kept(monkeypatch, tmp_path, *, state="reads"):
@@ -849,9 +889,9 @@ def test_floors_reuse_the_fold_and_each_k_folds_its_own_formula(
     record_reads.clear()
     stored = f._Stored(model, "v1")
     cases = ((f.FrontierView("B200", comm_latency_us=5.0), 0),
-             (f.FrontierView("B200", draft_tokens=1), 1),
-             (f.FrontierView("B200", draft_tokens=3, acceptance_rate=0.6), 1),
-             (f.FrontierView("B200", draft_tokens=3, acceptance_rate=0.9), 0))
+             (f.FrontierView("B200", count_draft=True, draft_tokens=1), 1),
+             (f.FrontierView("B200", count_draft=True, draft_tokens=3, acceptance_rate=0.6), 1),
+             (f.FrontierView("B200", count_draft=True, draft_tokens=3, acceptance_rate=0.9), 0))
     for view, reader_reads in cases:
         reads.clear()
         got = f._frontier_read(model, view)
@@ -892,7 +932,7 @@ def test_an_entry_missing_its_measure_record_draws_sol(monkeypatch, tmp_path):
     assert "has no K=0 measure" in got["drawn"]["measured_track"]["error"]
     assert got["drawn"]["frontier"][str(GALLERY_SEQ_LENS[0])]
     # A view that reads no measurements draws off the same entry.
-    assert "drawn" in f._frontier_read(model, f.FrontierView("B200", draft_tokens=1))
+    assert "drawn" in f._frontier_read(model, f.FrontierView("B200", count_draft=True, draft_tokens=1))
 
 
 def test_another_gpu_of_the_class_is_priced_off_the_kept_walk(monkeypatch, tmp_path):
@@ -1276,7 +1316,7 @@ def test_a_speculative_view_without_its_k_measure_is_an_engine_error(monkeypatch
     sk = str(GALLERY_SEQ_LENS[0])
     out = f._read_entry({"model_id": "m", "layouts": [], "error": None,
                          "_theory": [_timed_item(sk, drafts={1: 0.012})]},
-                        f.FrontierView("B200", draft_tokens=1))
+                        f.FrontierView("B200", count_draft=True, draft_tokens=1))
     assert out["frontier"][sk]
     assert out["measured_track"]["state"] == "engine_error"
     assert "no K=1 point with a measure record" in out["measured_track"]["error"]

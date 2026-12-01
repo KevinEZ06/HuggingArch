@@ -399,8 +399,8 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
     """A compare row that received the template by "push" posts the same
     deployment fields as the single-model estimate of that config: both go
     through `estimateCfgFields`, and every pushed key reaches the body
-    (speculative decoding → speculative_draft_tokens/acceptance_rate and
-    the EAGLE draft,
+    (speculative decoding → speculative_draft_tokens/acceptance_rate, and
+    the draft when the config counts it,
     cp_scheme). Neither carries a precision field: the backend refuses the
     retired ones, and Compare prices every model as shipped. A shared config saved when K was the verify window
     (`speculative_K`) hydrates as `speculative_draft_tokens` = window − 1."""
@@ -427,6 +427,7 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
         "prefix_cached_tokens": 256,
         "prefill_chunk_size": 4096,
         "speculative_mode": "eagle", "speculative_draft_tokens": 4, "acceptance_rate": 0.65,
+        "speculative_draft": "recursive",
         "include_aux_weights": True,
     }
     outfile = tmp_path / "compare.mjs"
@@ -451,6 +452,10 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
         "if (single.speculative_draft_tokens !== 4 || single.acceptance_rate !== 0.65\n"
         "    || single.speculative_draft !== 'recursive') {\n"
         "  throw new Error('speculative decoding not materialised: ' + JSON.stringify(single));\n"
+        "}\n"
+        "const target = estimateCfgFields({...template, speculative_draft: ''});\n"
+        "if (target.speculative_draft_tokens !== 4 || 'speculative_draft' in target) {\n"
+        "  throw new Error('target-only step posted the draft: ' + JSON.stringify(target));\n"
         "}\n"
         "const plain = estimateCfgFields({...template, speculative_mode: 'none'});\n"
         "if ('speculative_draft_tokens' in plain || 'speculative_draft' in plain) {\n"
