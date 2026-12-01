@@ -7,6 +7,9 @@ services:
   deployer:
     build: ./deployer
     restart: unless-stopped
+    # Docker's init as PID 1 reaps orphans: a git killed on its timeout leaves
+    # its git-remote-https child behind, and python as PID 1 never reaps it.
+    init: true
     # The VM's network: the smoke reads the app's loopback port, and the
     # egress rules are the VM's iptables (NET_ADMIN).
     network_mode: host

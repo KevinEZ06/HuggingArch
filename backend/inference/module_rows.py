@@ -30,7 +30,7 @@ from .row_roofline import ROW, column_names
 # new timing field rides along instead of silently missing), but shipping
 # every per-op component field on the module rows too would send the same
 # row twice in one response — these stay on `per_op_timing`, which the
-# response also carries and the batch sweep rescales from.
+# response also carries and the direct row sweep rescales from.
 _TIMING_DROP = column_names(published_by=ROW, on_module_table=False)
 
 

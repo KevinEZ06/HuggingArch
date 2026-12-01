@@ -64,7 +64,7 @@ def test_every_surface_context_is_a_measured_context():
 
 
 def test_the_gpu_and_decode_ladders_are_grid_subsets():
-    # The batch warm's degrees span the full GPU_COUNT_GRID
+    # The model-level answer's degrees span the full GPU_COUNT_GRID
     # (`SCALING_DEGREES = GPU_COUNT_GRID`, docs/sweep_card_class.md §2.B).
     assert list(GPU_COUNT_GRID) == SCALING_DEGREES
     expected = (1, 8, 16, 32, 64, 128, 256, 512, 1024)

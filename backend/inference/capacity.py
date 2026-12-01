@@ -2252,7 +2252,7 @@ class ContextAnchors:
     and cached prefix into that walk's laws.
 
     The one statement of that rule, read by both sweeps that price several
-    contexts off one walk: the Context × Batch cell (`_sweep_cell`) and the
+    contexts off one walk: the direct row cell (`_sweep_cell`) and the
     parallel sweep's layouts (`parallel_sweep._estimate_layout`), which asks
     it once per card class and hands it each card of the class (a card
     restamped onto the class's walk, `_restamp_gpu`)."""

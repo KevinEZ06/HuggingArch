@@ -157,7 +157,7 @@ class PhaseMetrics:
     time_unpublished_reason: str = ""
     #: pp>1: the sums the times above were published from — Σ per-stage
     #: roofline + inter-stage hops, bubble unmodelled — and every stage's
-    #: row laws (`stage_laws`), which the batch sweep re-prices at another
+    #: row laws (`stage_laws`), which the direct row sweep re-prices at another
     #: batch or card and sums the same way. None at pp=1.
     pipeline_time: Optional[Dict[str, Any]] = None
     #: The part of `note` the batch does not change (`phase_note`): a phase
@@ -829,7 +829,7 @@ def estimate_phase(
     # the graph serving runs. The logical walk (`flops_fold`) has no grafted
     # activation cast, so a total folded off it fell short of the rows by
     # every cast's FLOPs, and the phase described a different step than its
-    # own per-op table. The batch sweep re-reads its points this way too.
+    # own per-op table. The direct row sweep re-reads its points this way too.
     flops = step.total(lambda t: int(t.row.get("flops_per_rank") or 0))
     total = step.total(lambda t: int(t.row.get("access_bytes_per_rank") or 0))
     mem_write = step.total(lambda t: int(t.row.get("act_out_bytes_per_rank") or 0))

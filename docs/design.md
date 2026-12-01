@@ -1081,9 +1081,10 @@ per-op shapes with the measured corpus. Measured time is kept beside the SOL
 track rather than overwriting it; a signed-in user's private rows overlay the
 shared corpus. See [measured calibration](measured_calibration.md).
 
-**Sweeps.** The Scaling panel sweeps one estimate across GPUs and parallel
-degree, and across batch × context (`/inference/estimate-parallel-sweep`,
-`/inference/estimate-sweep`).
+**Sweeps.** The Scaling panel asks one model-level answer for every GPU,
+parallel degree, batch rung and context
+(`/inference/estimate-parallel-sweep`). `/inference/estimate-sweep` is the
+Compare/direct row API, not a Scaling request.
 
 ### 7.3 Playground
 

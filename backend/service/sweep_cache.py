@@ -13,10 +13,11 @@ binds it.
 
 The `sweep_cache` table is shared by two KeyedCache namespaces (keys are
 sha256 material over disjoint part lists, so they never collide):
-  * `_SWEEP` (inference routes) — the Scaling sweeps' theory halves and
-    their SOL answers (`api/sweep_runtime.py`). Neither reads a measurement
-    or a user's rows (a sweep that reads measurements is answered live and
-    never stored), so every entry is shareable.
+  * `_SWEEP` (inference routes) — the model-level Scaling SOL answers and the
+    direct row SOL answers (`api/sweep_runtime.py`). Neither reads a
+    measurement or a user's rows (a sweep that reads measurements is answered
+    live and never stored), so every entry is shareable; the release artifact
+    publishes only the model-level answers.
   * `_GALLERY` and `_FRONTIER` (api/gallery_overview.py) — per-model
     gallery facts and decode-frontier entries. Always shareable (no user
     input), but error entries are kept local via `remote_if`.

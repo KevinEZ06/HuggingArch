@@ -63,11 +63,12 @@ _SWEEP = {
     "results_by_batch": {k: [_SWEEP_EST] * _SEQ_LENS for k in ("b1", "b16", "b64", "max")},
     "results": [_SWEEP_EST] * _SEQ_LENS,
 }
-# `/inference/estimate-parallel-sweep`: the panel's default card priced at
-# every GPU count of the ladder, at the default context — the counts and the
-# card Context × Batch may offer (it offers no card the sweep did not price).
+# `/inference/estimate-parallel-sweep`: the model-level answer — the panel's
+# default card priced at every GPU count of the ladder, each point carrying
+# the max `sol` row KV storage slices locally.
 _PAR_POINTS = [{"x": x, "context": 4096, "feasible": True,
-                "parallel": {"tp_attention": x}} for x in (1, 2, 4, 8, 16, 32, 64, 128)]
+                "parallel": {"tp_attention": x}, "sol": _SWEEP_EST}
+               for x in (1, 2, 4, 8, 16, 32, 64, 128)]
 _PAR_SWEEP = {"by_mode": {m: {"moe_enabled": True, "series": [
     {"gpu_sku": "B200", "points": _PAR_POINTS}]} for m in ("dp_ep", "cp_ep", "tp_ep", "tp_tp")}}
 # `/inference/estimate-sweep/frontier`: two compared rows at the trade-off
@@ -1263,10 +1264,8 @@ def test_scaling_and_compare_sweeps_calibrate_like_the_estimate(browser_base, si
     browser, base = browser_base
     s = Session(browser, base, _SIGNED_IN if signed_in else None)
     s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&ep=8&dp_attn=8")
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1)
     assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1)
-    for path in ("/inference/estimate", "/inference/estimate-sweep",
-                 "/inference/estimate-parallel-sweep"):
+    for path in ("/inference/estimate", "/inference/estimate-parallel-sweep"):
         for r in s.requests[path]:
             assert r["body"].get("calibrate_with_mine") is (True if signed_in else None), \
                 (path, r["body"])
@@ -1357,8 +1356,8 @@ def test_inference_share_link_reaches_estimate_and_drilldowns(browser_base):
 
 
 def test_inference_precision_preset_reaches_every_request(browser_base):
-    """A `prec=` link's preset is the page's profile: the estimate, both
-    Scaling sweeps and the compute graph carry it, and the response's label
+    """A `prec=` link's preset is the page's profile: the estimate, the
+    model-level Scaling sweep and the compute graph carry it, and the response's label
     is shown. Picking As shipped drops it from the URL and the requests."""
     browser, base = browser_base
     estimate = {**_fixture("estimate_deepseek_v3_b200.json"), "precision": {
@@ -1375,9 +1374,8 @@ def test_inference_precision_preset_reaches_every_request(browser_base):
     want = {"preset": "kv_fp8"}
     assert s.wait_for(lambda: s.count("/inference/estimate") >= 1)
     assert s.requests["/inference/estimate"][0]["body"]["precision"] == want
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1)
     assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1)
-    for path in ("/inference/estimate-sweep", "/inference/estimate-parallel-sweep"):
+    for path in ("/inference/estimate-parallel-sweep",):
         for r in s.requests[path]:
             assert r["body"]["precision"] == want, (path, r["body"])
             assert not _RETIRED_PRECISION_FIELDS & set(r["body"]), (path, r["body"])
@@ -1450,25 +1448,26 @@ def test_inference_graph_is_analysed_at_the_estimates_step(browser_base):
     s.assert_clean()
 
 
-def test_inference_scaling_ngpu_dropdown_reposts_sweep(browser_base):
-    """Context × Batch GPU-count is a dropdown; changing it re-posts the sweep
-    with that degree. Default stays 8 (AUDIT_PARALLEL)."""
+def test_inference_scaling_ngpu_dropdown_slices_one_answer(browser_base):
+    """KV storage's GPU-count is a dropdown, but changing it is a local slice
+    of the one model-level answer: no second POST. Default stays 8
+    (AUDIT_PARALLEL)."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html")
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1), "Scaling sweep never fired"
+    assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1), "Scaling sweep never fired"
     s.page.wait_for_selector("#infer-scaling-ngpu", timeout=15000)
     opts = s.page.eval_on_selector_all(
         "#infer-scaling-ngpu option", "els => els.map(e => e.value)")
     assert opts == ["1", "2", "4", "8", "16", "32", "64", "128"]
     assert s.page.input_value("#infer-scaling-ngpu") == "8"
-    first = s.requests["/inference/estimate-sweep"][-1]["body"] or {}
-    assert (first.get("parallel_preset") or {}).get("degree") == 8, first
+    first = s.requests["/inference/estimate-parallel-sweep"][-1]["body"] or {}
+    assert first.get("model_id") == "deepseek-ai/DeepSeek-V3", first
+    assert "gpu_skus" not in first, first
     s.page.select_option("#infer-scaling-ngpu", "16")
-    assert s.wait_for(lambda: any(
-        (r["body"] or {}).get("parallel_preset", {}).get("degree") == 16
-        for r in s.requests["/inference/estimate-sweep"]
-    )), "changing nGPU did not re-post the sweep at degree 16"
+    s.page.wait_for_timeout(300)
+    assert s.count("/inference/estimate-parallel-sweep") == 1
+    assert s.count("/inference/estimate-sweep") == 0
     s.assert_clean()
 
 
@@ -1532,8 +1531,8 @@ def test_inference_scaling_while_it_computes_keeps_its_shape_and_says_so_once(br
     rather than an empty box."""
     browser, base = browser_base
     s = Session(browser, base)
-    # Neither sweep nor any view of it ever answers.
-    for path in ("/inference/estimate-parallel-sweep", "/inference/estimate-sweep",
+    # Neither the model-level sweep nor a view of it ever answers.
+    for path in ("/inference/estimate-parallel-sweep",
                  "/inference/parallel-sweep/frontier"):
         s.hold.add(path)
     s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&ep=8&dp_attn=8")
@@ -1563,10 +1562,9 @@ def test_inference_scaling_while_it_computes_keeps_its_shape_and_says_so_once(br
     s.assert_clean()
 
 
-def test_inference_scaling_says_a_hold_shared_by_both_sweeps_once(browser_base):
-    """Both sweeps of the panel wait on the same thing — the caller's
-    calibration rows, still being read — and the panel says it once: the
-    sentence that used to be printed by each block on its own."""
+def test_inference_scaling_says_a_hold_once(browser_base):
+    """The panel's one sweep waits on the caller's calibration rows, still
+    being read, and says that once."""
     browser, base = browser_base
     s = Session(browser, base, overrides={"/api/auth/me": {
         "authEnabled": True, "user": {"id": "u1", "email": "a@b.c"},
@@ -1582,7 +1580,6 @@ def test_inference_scaling_says_a_hold_shared_by_both_sweeps_once(browser_base):
     # Nothing was asked while the rows are unknown: an uncalibrated sweep
     # would have to be thrown away and asked again.
     assert s.count("/inference/estimate-parallel-sweep") == 0
-    assert s.count("/inference/estimate-sweep") == 0
     s.assert_clean()
 
 
@@ -1676,25 +1673,20 @@ def test_inference_scaling_measured_line_breaks_where_unmeasured(browser_base):
     s.assert_clean()
 
 
-def test_inference_scaling_dropdown_roundtrip_hits_frontend_cache(browser_base):
-    """Switching Context × Batch nGPU away and back must not re-POST: the
-    panel caches a theory sweep's JSON by request body (a measured one is
-    asked again, `test_scaling_tab_cache_holds_theory_only`)."""
+def test_inference_scaling_dropdown_roundtrip_needs_no_request(browser_base):
+    """Switching KV storage's nGPU away and back is two slices of the one
+    model-level answer already on screen; neither direction asks anything."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html#selection=theoretical_only")
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1), "Scaling sweep never fired"
+    assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1), "Scaling sweep never fired"
     s.page.wait_for_selector("#infer-scaling-ngpu", timeout=15000)
     s.page.select_option("#infer-scaling-ngpu", "16")
-    assert s.wait_for(lambda: any(
-        (r["body"] or {}).get("parallel_preset", {}).get("degree") == 16
-        for r in s.requests["/inference/estimate-sweep"]
-    )), "changing nGPU did not re-post the sweep at degree 16"
-    before = s.count("/inference/estimate-sweep")
+    before = s.count("/inference/estimate-parallel-sweep")
     s.page.select_option("#infer-scaling-ngpu", "8")
     s.page.wait_for_timeout(800)
-    assert s.count("/inference/estimate-sweep") == before, (
-        "switching nGPU back to 8 re-posted; frontend cache missed")
+    assert s.count("/inference/estimate-parallel-sweep") == before
+    assert s.count("/inference/estimate-sweep") == 0
     s.assert_clean()
 
 
@@ -1703,21 +1695,19 @@ def test_inference_scaling_measured_toggle_asks_only_the_measured_answer(browser
     the parallel sweep's measured answer once — the same body without
     `sol_only`, for the context on screen alone: its SOL answer prices every
     context, a measured one is read live — and re-posts no SOL body (the tab
-    holds it). The Context × Batch sweep draws KV storage, a capacity fact
-    with no step time, so it is never asked for a measured answer at all.
+    holds it). KV storage is a capacity fact inside that SOL answer, so it is
+    never asked for a measured answer at all.
     Unticking asks nothing."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html")
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1), "Scaling sweep never fired"
+    assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1), "Scaling sweep never fired"
     s.page.wait_for_selector("#infer-throughput-measured", timeout=15000)
     s.page.wait_for_timeout(800)
     par = "/inference/estimate-parallel-sweep"
-    kv = "/inference/estimate-sweep"
     bodies = lambda p: [r["body"] for r in s.requests.get(p, [])]
-    for p in (kv, par):
-        assert bodies(p) and all(b.get("sol_only") is True for b in bodies(p)), p
-    before = {p: s.count(p) for p in (kv, par)}
+    assert bodies(par) and all(b.get("sol_only") is True for b in bodies(par))
+    before = {par: s.count(par)}
     s.page.check("#infer-throughput-measured")
     s.page.wait_for_timeout(1000)
     fresh = bodies(par)[before[par]:]
@@ -1730,17 +1720,17 @@ def test_inference_scaling_measured_toggle_asks_only_the_measured_answer(browser
     ctx = fresh[0]["contexts"][0]
     assert ctx in sol["contexts"]
     assert {**fresh[0], "sol_only": True} == {**sol, "contexts": [ctx]}
-    assert s.count(kv) == before[kv], "KV storage asked for a measured answer"
-    after = {p: s.count(p) for p in (kv, par)}
+    assert s.count("/inference/estimate-sweep") == 0, "KV storage asked for a measured answer"
+    after = {par: s.count(par)}
     s.page.uncheck("#infer-throughput-measured")
     s.page.wait_for_timeout(1000)
-    assert {p: s.count(p) for p in (kv, par)} == after, "unticking asked again"
+    assert {par: s.count(par)} == after, "unticking asked again"
     s.assert_clean()
 
 
-def test_inference_scaling_kv_storage_shares_batch_sweep(browser_base):
-    """KV storage has no own dropdowns or POST; it reads the Context × Batch
-    estimate-sweep (batch_grid) under the same GPU / parallel / nGPU."""
+def test_inference_scaling_kv_storage_slices_one_model_post(browser_base):
+    """KV storage has no own POST; its GPU / parallel / nGPU controls slice
+    the model-level parallel answer already on screen."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html")
@@ -1753,11 +1743,13 @@ def test_inference_scaling_kv_storage_shares_batch_sweep(browser_base):
     assert s.page.query_selector("#infer-scaling-kv-gpu") is None
     assert s.page.query_selector("#infer-scaling-kv-ngpu") is None
     assert s.page.query_selector("#infer-scaling-kv-par") is None
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1)
-    for r in s.requests["/inference/estimate-sweep"]:
+    assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1)
+    assert s.count("/inference/estimate-sweep") == 0
+    for r in s.requests["/inference/estimate-parallel-sweep"]:
         body = r.get("body") or {}
         if isinstance(body, dict):
-            assert "batch_grid" in body, body
+            assert "batch_grid" not in body, body
+            assert "parallel_preset" not in body, body
     s.assert_clean()
 
 
@@ -1765,11 +1757,11 @@ def test_inference_scaling_fires_for_model_with_trailing_space(browser_base):
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/inference.html")
-    assert s.wait_for(lambda: s.count("/inference/estimate-sweep") >= 1)
+    assert s.wait_for(lambda: s.count("/inference/estimate-parallel-sweep") >= 1)
     s.page.fill("#infer-model", "deepseek-ai/DeepSeek-V3.2 ")
     assert s.wait_for(lambda: any(
         (r["body"] or {}).get("model_id") == "deepseek-ai/DeepSeek-V3.2"
-        for r in s.requests["/inference/estimate-sweep"])), "Scaling stayed gated on the untrimmed id"
+        for r in s.requests["/inference/estimate-parallel-sweep"])), "Scaling stayed gated on the untrimmed id"
     s.assert_clean()
 
 
@@ -2675,7 +2667,7 @@ def test_a_request_rides_out_a_kernel_bench_restart(browser_base):
 
 
 def test_scaling_sweep_shows_a_progress_bar_while_computing(browser_base):
-    """Same on the Inference page's Context × Batch sweep: a cold sweep's
+    """Same on the Inference page's one model-level sweep: a cold sweep's
     503s carry the cells' count and the waiting slot draws the bar; the
     curves render when the payload lands."""
     browser, base = browser_base
@@ -2691,9 +2683,9 @@ def test_scaling_sweep_shows_a_progress_bar_while_computing(browser_base):
                                            "progress": {"done": len(calls), "total": 9}}))
         else:
             route.fulfill(status=200, content_type="application/json",
-                          body=json.dumps(_SWEEP))
+                          body=json.dumps(_PAR_SWEEP))
 
-    s.page.route("**/inference/estimate-sweep*", sweep)
+    s.page.route("**/inference/estimate-parallel-sweep*", sweep)
     s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200")
 
     def valuemaxes():

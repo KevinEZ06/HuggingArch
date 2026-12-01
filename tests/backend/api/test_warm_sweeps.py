@@ -114,35 +114,15 @@ def _frontend_first_visitor_body(model_id: str) -> dict:
     defaults: frac 0.9, selection 'envelope', and Plan's output length
     `outTok` = 256, the routine grid's; precision as shipped, which the panel sends as no
     `precision` at all). Its contexts are the shared grid (`GALLERY_SEQ_LENS`),
-    whichever context its dropdown shows. The panel does NOT send gpu_skus;
-    framework defaults to '' → not sent. gpu_sku is a real SKU but is dropped
-    from the parallel key."""
+    whichever context its dropdown shows. The panel sends neither gpu_skus nor
+    the ignored gpu_sku: the server's curated card series is part of the
+    answer."""
     return {
         "model_id": model_id,
-        "gpu_sku": "H100-SXM",
         "contexts": [1024, 4096, 16384, 131072, 262144, 1048576],
         "modes": ["dp_ep", "cp_ep", "tp_ep", "tp_tp"],
         "gpu_memory_fraction": 0.9,
         "avg_output_tokens": 256,
-        "selection_mode": "envelope",
-        "sol_only": True,
-    }
-
-
-def _frontend_batch_body(model_id: str, gpu: str, mode: str, degree: int) -> dict:
-    """Literal Context × Batch SOL POST from ScalingPanel.tsx + compare.ts grids."""
-    from backend.inference.sweep_grid import (
-        GALLERY_SEQ_LENS,
-        SCALING_PANEL_BATCH_GRID,
-    )
-    return {
-        "model_id": model_id,
-        "gpu_sku": gpu,
-        "seq_lens": list(GALLERY_SEQ_LENS),
-        "batch_grid": [dict(bp) for bp in SCALING_PANEL_BATCH_GRID],
-        "avg_output_tokens": 256,
-        "parallel_preset": {"mode": mode, "degree": degree},
-        "gpu_memory_fraction": 0.9,
         "selection_mode": "envelope",
         "sol_only": True,
     }
@@ -182,36 +162,17 @@ def test_scaling_warm_produces_each_missing_card_class_once(monkeypatch):
     assert calls == [("test/Model", "RTX-4090"), ("test/Model", "GB200")]
 
 
-def test_warm_batch_request_matches_frontend_first_visitor_key(isolated):
-    inf, warm, _ = isolated
-    from backend.api._models import InferenceEstimateSweepRequest
-
-    warm_req = warm.default_scaling_batch_request(MODEL, "B200", "dp_ep", 8)
-    frontend_req = InferenceEstimateSweepRequest(
-        **_frontend_batch_body(MODEL, "B200", "dp_ep", 8)
-    )
-    warm_key = inf._sweep_cache_key("sweep", warm_req)
-    frontend_key = inf._sweep_cache_key("sweep", frontend_req)
-    assert warm_key is not None
-    assert warm_key == frontend_key, (
-        "warm and the Scaling panel disagree on a keyed batch-sweep field"
-    )
-
-
 def test_warm_then_serve_is_a_hit_not_a_recompute(isolated):
     _inf, warm, calls = isolated
     import backend.api.sweep_runtime as sweep_rt
-    from backend.api._models import (
-        InferenceEstimateSweepRequest,
-        InferenceParallelSweepRequest,
-    )
+    from backend.api._models import InferenceParallelSweepRequest
 
     ok = asyncio.run(warm.warm_sweeps(
-        models=[MODEL], gpus=["B200"], modes=["dp_ep"], degrees=[8],
+        models=[MODEL],
     ))
-    assert ok == 2  # one parallel + one batch
+    assert ok == 1  # one model-level answer
     assert calls["n"] == 1
-    assert calls["sweep"] == 1
+    assert calls.get("sweep", 0) == 0
 
     frontend_req = InferenceParallelSweepRequest(
         **_frontend_first_visitor_body(MODEL)
@@ -220,80 +181,41 @@ def test_warm_then_serve_is_a_hit_not_a_recompute(isolated):
     # starts, `offload.set_start_hook`) is not charged for serving it.
     import backend.api.offload as offload
     starts = []
+    previous_hook = offload._start_hook
     offload.set_start_hook(lambda: starts.append(1))
     try:
         served = asyncio.run(sweep_rt.compute_parallel_sweep_cached(frontend_req))
     finally:
-        offload.set_start_hook(None)
+        offload.set_start_hook(previous_hook)
     assert starts == []
     assert served["results"] == ["marker"]
     assert served["code_version"]
     assert calls["n"] == 1
 
-    batch_req = InferenceEstimateSweepRequest(
-        **_frontend_batch_body(MODEL, "B200", "dp_ep", 8)
+    # The panel's KV section is a local slice of this answer, so there is no
+    # second Context × Batch key to warm: no sweep plan ran.
+
+
+def test_parallel_assemble_carries_the_cells_max_rows():
+    """The API layer attaches the model-level max row without changing the
+    inference plan's engine-stable answer: the point carries the very `sol`
+    object the cell produced, so KV storage slices one datum, not a copy or a
+    re-derivation."""
+    import backend.api.sweep_runtime as sweep_rt
+    from types import SimpleNamespace
+
+    sol = {"max_batch_per_gpu": 7, "kv_cache": {"per_request_kv_bytes": 11}}
+    plan = SimpleNamespace(
+        contexts=(1024,),
+        cells=(SimpleNamespace(modes=("dp_ep",), x=8),),
+        assemble=lambda _results: {"by_mode": {"dp_ep": {"series": [
+            {"gpu_sku": "B200", "points": [
+                {"x": 8, "context": 1024, "feasible": True}]}]}}},
     )
-    batch_served = asyncio.run(sweep_rt.compute_estimate_sweep_cached(batch_req))
-    assert "results_by_batch" in batch_served
-    assert calls["sweep"] == 1
-
-
-def test_a_long_tail_post_does_not_stop_the_next_post(isolated, monkeypatch):
-    """The pool's next work is submitted before the current POST completes.
-
-    A POST is a submitter whose cells occupy the pool, not one indivisible pool
-    job.  The old outer loop awaited it before submitting the next POST, so one
-    long-tail cell left every other worker idle.
-    """
-    _inf, warm, _calls = isolated
-    parallel_started = asyncio.Event()
-
-    async def fake_parallel(_req):
-        parallel_started.set()
-        return {"results": ["parallel"]}
-
-    async def fake_batch(_req):
-        try:
-            await asyncio.wait_for(parallel_started.wait(), timeout=1)
-        except TimeoutError:
-            raise AssertionError(
-                "the next POST waited for the long tail") from None
-        return {"results_by_batch": ["batch"]}
-
-    monkeypatch.setattr(warm, "compute_parallel_sweep_cached", fake_parallel)
-    monkeypatch.setattr(warm, "compute_estimate_sweep_cached", fake_batch)
-    monkeypatch.setattr(warm, "scaling_jobs", lambda *_args, **_kwargs: [
-        ("parallel", "slow", object()),
-        ("batch", "next", object()),
-    ])
-
-    assert asyncio.run(warm.warm_sweeps(models=[MODEL])) == 2
-
-
-def test_batch_jobs_start_before_the_parallel_projection(isolated, monkeypatch):
-    """The warm's own order: panel batch cells first, the parallel response's
-    projection second. The order is an optimisation, not a correctness
-    dependency, so it is pinned here rather than inferred from pool timing."""
-    _inf, warm, _calls = isolated
-    started: list[str] = []
-
-    async def fake_parallel(_req):
-        started.append("parallel")
-        return {"results": ["parallel"]}
-
-    async def fake_batch(_req):
-        started.append("batch")
-        return {"results_by_batch": ["batch"]}
-
-    monkeypatch.setattr(warm, "compute_parallel_sweep_cached", fake_parallel)
-    monkeypatch.setattr(warm, "compute_estimate_sweep_cached", fake_batch)
-    monkeypatch.setattr(warm, "scaling_jobs", lambda *_args, **_kwargs: [
-        ("parallel", "projection", object()),
-        ("batch", "panel", object()),
-    ])
-
-    assert asyncio.run(warm.warm_sweeps(models=[MODEL])) == 2
-    assert started == ["batch", "parallel"]
+    out = sweep_rt._parallel_assemble(
+        plan, [{"cards": {"B200": [{"context": 1024, "sol": sol}]}}])
+    point = out["by_mode"]["dp_ep"]["series"][0]["points"][0]
+    assert point["sol"] is sol
 
 
 def test_pool_only_warm_bakes_laws_without_response_documents(isolated, monkeypatch):
@@ -323,8 +245,7 @@ def test_parallel_jobs_sweep_every_model_once_default_first(monkeypatch):
         "backend.api.warm.iter_snapshot_ids",
         lambda: iter(["org/Featured-A", DEFAULT_INFER_MODEL, "org/Featured-B"]),
     )
-    jobs = [(label, req) for kind, label, req in warm.scaling_jobs(
-        gpus=["B200"], modes=["dp_ep"], degrees=[8]) if kind == "parallel"]
+    jobs = [(label, req) for kind, label, req in warm.scaling_jobs()]
     models = [req.model_id for _, req in jobs]
     assert models[0] == DEFAULT_INFER_MODEL              # default first
     assert models.count(DEFAULT_INFER_MODEL) == 1        # deduped (once)
@@ -335,25 +256,67 @@ def test_parallel_jobs_sweep_every_model_once_default_first(monkeypatch):
         assert 1048576 in req.contexts                   # upper bound is 1M
 
 
-def test_scaling_jobs_cover_parallel_and_batch(monkeypatch):
-    """`--sweeps` fills every Scaling dropdown: one parallel sweep per model
-    (every context inside) plus GPU × parallel × degree (Context × Batch).
-    KV storage reuses the batch payload, so it is not a third kind."""
+def test_scaling_jobs_are_model_level_only():
+    """`--sweeps` fills the one POST the panel sends. GPU, mode, degree and
+    KV storage are slices of that answer, not further request axes."""
     import backend.api.warm as warm
-    from backend.inference.parallel_sweep import ALL_MODES, default_sweep_gpus
-    from backend.inference.sweep_grid import SCALING_DEGREES
+    from backend.inference.parallel_sweep import ALL_MODES
 
     jobs = warm.scaling_jobs(models=[MODEL])
     kinds = {k for k, _, _ in jobs}
-    assert kinds == {"parallel", "batch"}
-    n_mid = 1
-    assert sum(1 for k, _, _ in jobs if k == "parallel") == n_mid
-    assert sum(1 for k, _, _ in jobs if k == "batch") == (
-        # The series a warm defaults to is the default framework's own
-        # cards (`default_sweep_gpus`): the sheet spans two devices now,
-        # and warming vLLM onto an Ascend card is `FrameworkNotOnDevice`.
-        n_mid * len(default_sweep_gpus()) * len(ALL_MODES) * len(SCALING_DEGREES)
+    assert kinds == {"parallel"}
+    assert len(jobs) == 1
+    assert jobs[0][2].modes == list(ALL_MODES)
+    assert jobs[0][2].gpu_skus is None
+
+
+def test_a_default_warm_walks_the_frameworks_own_cards():
+    """The sheet spans two devices. A warm that names no GPU produces
+    canonical walks on the default framework's cards (`default_sweep_gpus`),
+    not on an Ascend card vLLM cannot run (`FrameworkNotOnDevice`)."""
+    import backend.api.warm as warm
+    from backend.inference.parallel_sweep import (
+        DEFAULT_SWEEP_GPUS, class_cards, default_sweep_gpus,
     )
+
+    series = default_sweep_gpus()
+    assert warm.scaling_walk_cards(None) == list(dict.fromkeys(
+        class_cards(gpu, series)[0] for gpu in series))
+    whole = list(dict.fromkeys(
+        class_cards(gpu, DEFAULT_SWEEP_GPUS)[0] for gpu in DEFAULT_SWEEP_GPUS))
+    assert set(warm.scaling_walk_cards(None)) < set(whole)
+
+
+def test_an_explicit_gpu_narrows_the_model_level_answer():
+    """`--gpu` narrows the request and the walks together; the default body
+    stays byte-identical to the panel's (no `gpu_skus`)."""
+    import backend.api.warm as warm
+
+    (job,) = warm.scaling_jobs(models=[MODEL], gpus=["H200"])
+    assert job[2].gpu_skus == ["H200"]
+
+
+def test_warm_sweeps_passes_the_gpu_narrowing(monkeypatch):
+    """The CLI's explicit --gpu reaches the request builder; the default body
+    is not silently widened back to the full curated series."""
+    import backend.api.warm as warm
+
+    seen: list[list[str] | None] = []
+    monkeypatch.setattr(warm, "ensureSharedWalks",
+                        lambda *_args, **_kwargs: 1)
+    monkeypatch.setattr(
+        warm, "scaling_jobs",
+        lambda models=None, gpus=None: seen.append(gpus) or [
+            ("parallel", "m/x", object())])
+
+    async def compute(_req):
+        return {}
+
+    monkeypatch.setattr(warm, "compute_parallel_sweep_cached", compute)
+    monkeypatch.setattr(warm.pool, "jobs_enabled", lambda: False)
+    assert asyncio.run(warm.warm_sweeps(
+        models=["m/x"], gpus=["H200"], walks=1)) == 1
+    assert seen == [["H200"]]
 
 
 def test_only_an_answer_that_reads_no_measurement_is_keyed(monkeypatch):
@@ -405,7 +368,8 @@ def test_only_an_answer_that_reads_no_measurement_is_keyed(monkeypatch):
 
 
 def test_a_model_pays_for_result_version_once_per_config(monkeypatch):
-    """The warm's GPU × mode × degree jobs share one model `result_version`.
+    """A model's model-level and direct row requests share one
+    `result_version`.
 
     Deriving it walks the model's program; doing that once per POST made the
     response layer the warm's dominant cost. The config key beside the loader

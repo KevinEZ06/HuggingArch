@@ -123,14 +123,47 @@ def storage(monkeypatch):
 def _warm(root, n=40):
     """A warm machine's sweep directory: answers stored by `KeyedCache`
     (each with its trace), and a step that must not ship."""
-    cache = KeyedCache("sweep", DiskBackend(root))
+    cache = KeyedCache("sweep", DiskBackend(root, compress=True))
     keys = [f"{i:064x}" for i in range(n)]
     for i, key in enumerate(keys):
-        cache.get_or_compute(key, lambda i=i: {
-            "points": [[i, j, j * 0.5] for j in range(60)]})
+        cache.get_or_compute(key, lambda i=i: _modelLevelAnswer(i))
     (root / "steps").mkdir()
     (root / "steps" / "unfinished.json").write_text("{}", encoding="utf-8")
     return keys
+
+
+def _modelLevelAnswer(i: int) -> dict:
+    """A model-level answer small enough to publish quickly, shaped exactly as
+    the artifact contract requires."""
+    return {
+        "moe_enabled": True, "modes": ["dp_ep"], "contexts": [1024],
+        "by_mode": {"dp_ep": {"moe_enabled": True, "series": [
+            {"gpu_sku": "B200", "points": [
+                {"x": i + 1, "context": 1024, "feasible": True}]}]}},
+        "throughput_cloud": [{"x": i + 1, "context": 1024}],
+    }
+
+
+def test_compare_row_entries_never_enter_the_release_artifact(
+        tmp_path, monkeypatch, storage):
+    """The runtime cache may hold a Compare row answer, but the Scaling
+    artifact publishes only model-level parallel answers."""
+    source = tmp_path / "warm"
+    keys = _warm(source, n=1)
+    row_key = "f" * 64
+    row_cache = KeyedCache("sweep", DiskBackend(source, compress=True))
+    row_cache.get_or_compute(
+        row_key, lambda: {"results_by_batch": {"max": [{"row": 1}]}})
+
+    assert len(SWEEP_CACHE.files(source)) == 1
+    path = SWEEP_CACHE.publish(source)
+
+    _fresh_machine(tmp_path, monkeypatch, "row-filtered")
+    assert SWEEP_CACHE.pull(timeout=30) == 0
+    reader = KeyedCache("sweep", SWEEP_CACHE.disk())
+    assert reader.get(keys[0]) == _modelLevelAnswer(0)
+    assert reader.get(row_key) is None
+    assert path.startswith("sweep-cache-v2/")
 
 
 def test_projection_entries_never_enter_the_release_artifact(tmp_path):
@@ -152,7 +185,7 @@ def test_installing_an_artifact_clears_the_machine_local_projection(
     source = tmp_path / "warm"
     _warm(source, n=1)
     path = SWEEP_CACHE.publish(source)
-    assert path.startswith("sweep-cache-v1/")
+    assert path.startswith("sweep-cache-v2/")
 
     root = _fresh_machine(tmp_path, monkeypatch, "projection-fresh")
     projection = SWEEP_CACHE.disk("projection")
@@ -179,17 +212,16 @@ def test_publish_then_pull_serves_the_published_keys(
     keys = _warm(source)
     storage.fail_next_patch = 1
     path = SWEEP_CACHE.publish(source)
-    assert path.startswith("sweep-cache-v1/") and path.endswith(".tar.gz")
+    assert path.startswith("sweep-cache-v2/") and path.endswith(".tar.gz")
     assert storage.patches > 3  # resumable, in chunks, one retried
 
     root = _fresh_machine(tmp_path, monkeypatch, "fresh")
-    reader = KeyedCache("sweep", DiskBackend(root))
+    reader = KeyedCache("sweep", SWEEP_CACHE.disk())
     assert reader.get(keys[0]) is None  # cold before the pull
     assert SWEEP_CACHE.pull(timeout=30) == 0
 
     for i, key in enumerate(keys):
-        assert reader.get(key) == {
-            "points": [[i, j, j * 0.5] for j in range(60)]}
+        assert reader.get(key) == _modelLevelAnswer(i)
     assert not (root / "steps").exists()
     marker = json.loads((root / ".bootstrap.json").read_text())
     assert marker["artifact"] == path and marker["files"] == len(keys)
@@ -209,23 +241,24 @@ def test_an_archive_above_the_object_limit_publishes_ordered_parts(
     """
     source = tmp_path / "warm"
     keys = _warm(source)
-    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "4096")
+    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "256")
+    monkeypatch.setattr(release_artifacts, "TUS_CHUNK", 256)
     path = SWEEP_CACHE.publish(source)
 
     index = json.loads(storage.objects[
-        f"sol-pool/sweep-cache-v1/{cache_engine_version()}"
+        f"sol-pool/sweep-cache-v2/{cache_engine_version()}"
         "/index.json"])
     entry = index["artifacts"][0]
     assert index["schema"] == release_artifacts.SHARDED_INDEX_SCHEMA
     assert entry["path"] == path and len(entry["parts"]) > 1
     assert f"sol-pool/{path}" not in storage.objects
-    assert all(part["size"] <= 4096 for part in entry["parts"])
+    assert all(part["size"] <= 256 for part in entry["parts"])
     whole = b"".join(storage.objects[f"sol-pool/{part['path']}"]
                      for part in entry["parts"])
     assert hashlib.sha256(whole).hexdigest() == entry["sha256"]
 
     root = _fresh_machine(tmp_path, monkeypatch, "sharded-fresh")
-    reader = KeyedCache("sweep", DiskBackend(root))
+    reader = KeyedCache("sweep", SWEEP_CACHE.disk())
     assert SWEEP_CACHE.pull(timeout=30) == 0
     assert all(reader.get(key) is not None for key in keys)
     marker = json.loads((root / ".bootstrap.json").read_text())
@@ -236,13 +269,14 @@ def test_transient_part_downloads_are_retried(
         tmp_path, monkeypatch, storage):
     source = tmp_path / "warm"
     keys = _warm(source, n=30)
-    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "4096")
+    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "256")
+    monkeypatch.setattr(release_artifacts, "TUS_CHUNK", 256)
     SWEEP_CACHE.publish(source)
     storage.fail_next_get = 2
 
-    root = _fresh_machine(tmp_path, monkeypatch, "transient-download")
+    _fresh_machine(tmp_path, monkeypatch, "transient-download")
     assert SWEEP_CACHE.pull(timeout=30) == 0
-    reader = KeyedCache("sweep", DiskBackend(root))
+    reader = KeyedCache("sweep", SWEEP_CACHE.disk())
     assert all(reader.get(key) is not None for key in keys)
 
 
@@ -253,19 +287,20 @@ def test_a_transient_index_download_is_retried(
     SWEEP_CACHE.publish(source)
     storage.fail_next_index_get = 1
 
-    root = _fresh_machine(tmp_path, monkeypatch, "transient-index")
+    _fresh_machine(tmp_path, monkeypatch, "transient-index")
     assert SWEEP_CACHE.pull(timeout=30) == 0
-    reader = KeyedCache("sweep", DiskBackend(root))
+    reader = KeyedCache("sweep", SWEEP_CACHE.disk())
     assert all(reader.get(key) is not None for key in keys)
 
 
 def test_a_corrupt_part_fails_before_install(tmp_path, monkeypatch, storage):
     source = tmp_path / "warm"
     _warm(source, n=30)
-    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "4096")
+    monkeypatch.setenv("HA_ARTIFACT_OBJECT_MAX_BYTES", "256")
+    monkeypatch.setattr(release_artifacts, "TUS_CHUNK", 256)
     SWEEP_CACHE.publish(source)
     index_name = (
-        f"sol-pool/sweep-cache-v1/{cache_engine_version()}"
+        f"sol-pool/sweep-cache-v2/{cache_engine_version()}"
         "/index.json")
     part = json.loads(storage.objects[index_name])["artifacts"][0]["parts"][0]
     data = bytearray(storage.objects[f"sol-pool/{part['path']}"])
@@ -275,7 +310,7 @@ def test_a_corrupt_part_fails_before_install(tmp_path, monkeypatch, storage):
     root = _fresh_machine(tmp_path, monkeypatch, "corrupt-part")
     with pytest.raises(ValueError, match="artifact part digest mismatch"):
         SWEEP_CACHE.pull(timeout=30)
-    assert not root.exists() or not list(root.glob("*.json"))
+    assert not root.exists() or not SWEEP_CACHE.disk().files()
 
 
 def test_a_digest_mismatch_fails_closed(tmp_path, monkeypatch, storage):
@@ -290,5 +325,5 @@ def test_a_digest_mismatch_fails_closed(tmp_path, monkeypatch, storage):
     root = _fresh_machine(tmp_path, monkeypatch, "fresh")
     with pytest.raises(ValueError, match="digest mismatch"):
         SWEEP_CACHE.pull(timeout=30)
-    assert KeyedCache("sweep", DiskBackend(root)).get(keys[0]) is None
-    assert not root.exists() or not list(root.glob("*.json"))
+    assert KeyedCache("sweep", SWEEP_CACHE.disk()).get(keys[0]) is None
+    assert not root.exists() or not SWEEP_CACHE.disk().files()

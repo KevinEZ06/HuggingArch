@@ -16,7 +16,6 @@ from backend.inference.sweep_grid import (
     ROUTINE_OUTPUT_TOKENS,
     ROUTINE_SEQ_LENS,
     SCALING_BATCH_GRID,
-    SCALING_PANEL_BATCH_GRID,
     SPEC_PRESETS,
 )
 
@@ -46,7 +45,7 @@ def _batch_grid(ts: str) -> list[dict]:
 
 
 def test_web_sweep_grid_matches_backend():
-    """`web/src/compare.ts` feeds both the Scaling panel and Compare."""
+    """`web/src/compare.ts` feeds the direct row sweep and Compare."""
     ts = (_WEB / "compare.ts").read_text()
     assert _int_array(ts, "SWEEP_SEQ_LENS") == GALLERY_SEQ_LENS
     assert _batch_grid(ts) == SCALING_BATCH_GRID
@@ -54,17 +53,11 @@ def test_web_sweep_grid_matches_backend():
     assert out and int(out.group(1)) == ROUTINE_OUTPUT_TOKENS
 
 
-def test_the_panels_context_batch_grid_is_the_rungs_it_draws():
-    """The Scaling panel's Context × Batch body asks the cloud's own ladder,
-    in both languages by one rule."""
-    ts = (_WEB / "compare.ts").read_text()
-    # The panel asks the full grid (`docs/sweep_card_class.md` §2.B): the
-    # trim to a few rungs was a cost decision the class machinery dissolved.
-    assert [bp["key"] for bp in SCALING_PANEL_BATCH_GRID] == [
+def test_the_public_row_grid_is_the_rungs_it_draws():
+    """The direct row sweep asks the cloud's own ladder by one rule."""
+    assert [bp["key"] for bp in SCALING_BATCH_GRID] == [
         "b1", "b8", "b16", "b32", "b64", "b128", "b256", "b512",
         "b1024", "max"]
-    # The TS mirror asks the full grid too (no filter).
-    assert "SCALING_PANEL_BATCH_GRID: SweepBatchPoint[] = SWEEP_BATCH_GRID" in ts
 
 
 def test_serving_prefill_stays_at_one_request():

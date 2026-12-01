@@ -43,6 +43,14 @@ const RETRY_BUDGET_MS: Record<string, number> = {
   measurements_unavailable: UNAVAILABLE_WAIT_MS,
 };
 
+/** The statuses the edge (Cloudflare, the tunnel in front of the server)
+ *  answers when it could not get an answer from the server at all — not the
+ *  server's verdict on the request, so the request is sent again, within the
+ *  same budget as a server that says it cannot run it right now. A long
+ *  still-computing poll would otherwise end on the first such blip. */
+const EDGE_GATEWAY_STATUSES = new Set([502, 504, 520, 521, 522, 523, 524]);
+const EDGE_RETRY_MS = 3000;
+
 function waitMs(ms: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -82,6 +90,9 @@ export function stillComputingNote(info: StillComputing): string {
 /** A 503 the server asks to have sent again: after how long, within what
  *  budget, and (still computing) how far the work got. */
 async function retryable(response: Response): Promise<{ reason: string; retryMs: number; budgetMs: number; info: StillComputing } | null> {
+  if (EDGE_GATEWAY_STATUSES.has(response.status)) {
+    return { reason: "edge_unavailable", retryMs: EDGE_RETRY_MS, budgetMs: UNAVAILABLE_WAIT_MS, info: {} };
+  }
   if (response.status !== 503) return null;
   try {
     const body: unknown = await response.clone().json();

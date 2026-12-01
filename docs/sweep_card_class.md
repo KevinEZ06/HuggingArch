@@ -1,9 +1,9 @@
 # The sweep's cells go through the card class
 
-**Status: implemented, pending dual review.** The code and its oracle are
-the design below. It rides the engine version this branch already broke:
-one re-warm amortizes it with the all-model sweeps, the walk-family
-retention and the point-rows line.
+**Status: implemented; the panel request is now model-level.** The code and
+its oracle are the design below, with the final request shape stated by
+[`scaling_model_level.md`](scaling_model_level.md): one parallel POST per
+model, its max rows sliced locally, and no per-selection batch POST to warm.
 
 R1 was reviewed by two parties (archived under
 `/scratch1/ha_reviews_archive/point_row_templates/`): the design review
@@ -16,8 +16,8 @@ resolver to own the rung rule); A's exceptions (comm/fabric is priced
 by contract, `pipeline_time` at pp>1 is a priced sum); the anchor
 interlock (A's class-shared overlay anchors at the rung, so C lands
 first); and D, redrawn: the parallel cloud is the whole decode ladder
-to degree 256, not the max slice, so the projection expands what the
-batch warm covers instead of assuming it.
+to degree 256, not the max slice, so the model-level answer expands what
+it covers instead of assuming a narrower request.
 
 The one sentence: **the sweep's estimate machinery runs once per card
 CLASS per point, with each SKU's numbers substituted in — the Gallery's
@@ -143,13 +143,12 @@ diff the whole record — row set, order, dtypes and values (§1.5's
 comparison discipline), structural fields equal, priced columns
 unequal — run per corpus model before A ships.
 
-**B. The batch grid resolves per class, on the rungs — and grows to
-the cloud's own ladder.** A context's cell set for a class is the
+**B. The public batch grid resolves per class, on the rungs.** A context's cell set for a class is the
 power-of-two keys up to the class's widest SKU (the union: a rung a
 narrower sibling cannot serve prices and refuses on its substitution —
-a real refusal, not a missing point). `SCALING_PANEL_BATCH_GRID`
-returns to the full declared grid — and beyond `{b1, b16, b64, max}`:
-the batch warm covers `SCALING_DECODE_LADDER`'s rungs
+a real refusal, not a missing point). `SCALING_BATCH_GRID`
+is the full declared grid — and beyond `{b1, b16, b64, max}`:
+the model-level answer covers `SCALING_DECODE_LADDER`'s rungs
 (1, 8, 16, 32, 64, 128, 256, 512, 1024) and degrees to
 `SWEEP_MAX_GPUS` (256), because D's cloud is drawn from exactly those
 (`parallel_sweep.py:602-620`, `:826-850`). The trim to two points was
@@ -157,16 +156,14 @@ a cost decision — each rung ×15 SKUs — that A dissolves (a rung is one
 class-shared machinery pass); the ladder costs what two points used
 to.
 
-**D. The parallel sweep retires as a computation, not as an endpoint.** R1
-drew this as the max-rung slice; the
-technical review's probe measured the truth: the parallel cloud
-carries **the whole decode ladder per layout** (100 points where the
-max slice has 1) and degrees to 256 where the batch warm stopped at
-128 — so D is an expansion before it is a retirement:
+**D. The parallel sweep is the model-level endpoint.** R1 drew this as the
+max-rung slice; the technical review's probe measured the truth: the parallel
+cloud carries **the whole decode ladder per layout** (100 points where the max
+slice has 1) and degrees to 256:
 
-* The batch warm (B) covers the ladder and the degrees the cloud
+* The model-level answer (B) covers the ladder and the degrees the cloud
   draws; the class machinery is what makes that affordable.
-* The endpoint stays because it is the panel's response shape; its cells
+* The endpoint is the panel's one response shape; its cells
   are projected from the canonical walk records (`sharedSolPool`), and the
   request-keyed entry only stores the rendered SOL answer. It is a cache of
   a view, not a second datum.
@@ -181,24 +178,20 @@ max slice has 1) and degrees to 256 where the batch warm stopped at
   cells are independent, a finished cell can be assembled into a narrowed
   plan, and the full answer is stored only after every cell and the one
   measured fold.
-* The batch jobs warm the panel's Context × Batch caches first. That is a
-  warm-order optimisation, not a correctness dependency of the projection:
-  both halves read the same class walks and canonical laws.
+* Its `by_mode` points carry the cell's max `sol` row, so KV storage is a
+  local slice. There is no Context × Batch cache to warm.
 
-It was kept as an acceleration, not a datum: one POST that submits
-the whole config cloud to the pool (a submitter, not a job — its
-cells occupy the pool, `warm.py:306`), so a live panel load could
-compute the cloud in parallel. With the cells warm, the reason is
-gone; what remains of "parallel acceleration" is the pool the batch
-warm already runs in.
+The warm runs one model-level POST as one pool job. The pool is the
+parallelisation vehicle; the request is no longer multiplied by the panel's
+selection state.
 
 ## 3. What it buys, arithmetically
 
 Fifteen SKUs on five classes: the fold is **3×**, cutting about
 **two-thirds** of the sweep phase's machinery (the walk, analyze and
 family layers are untouched — per (model, config), shared across cards
-already). The batch warm's grid grows (the ladder, degrees to 256) inside
-the same fold, and a parallel request's cells project rather than walk.
+already). The model-level answer's grid (the ladder, degrees to 256) grows
+inside the same fold, and its cells project rather than walk.
 
 ## 4. What it does not touch
 
@@ -206,8 +199,8 @@ the same fold, and a parallel request's cells project rather than walk.
   as C states, the cloud assembles as D states).
 * The walk, the cells, the families, `WALK_CELLS` — the retention line
   already landed.
-* The batch and parallel request-keyed caches — each stores a rendered
-  response; neither stores a second walk or a second point datum.
+* The model-level answer cache — a rendered response, never a second walk or
+  a second point datum. `/inference/estimate-sweep` remains Compare's API.
 * kernel_bench's `FRONTIER_TRACKS` sweeps the same grids
   (`sweep_grid.py:285-290`); C's resolver reaches them as it reaches
   every other `max` shape — one rule, all consumers, and their
@@ -249,10 +242,7 @@ the same fold, and a parallel request's cells project rather than walk.
 
 ## 6. Order of landing
 
-**C → A → B → D.** C first because the class walk's points resolve onto
-one rung rule. A is the refactor (priced columns move to read time; the
-probe is its gate). B grows the batch warm's grid to the cloud's own
-ladder and degrees. D makes the parallel request a projection off the
-canonical walks while preserving progress and partial answers. Each step's
-oracle is the documented diff; the warm that already must re-run carries
-all four.
+**C → A → B → D.** The historical order landed as described; the final
+request shape is the model-level one in `scaling_model_level.md`. Each
+step's oracle is the documented diff; the warm that already must re-run
+carries them.

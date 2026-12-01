@@ -1,7 +1,7 @@
 """Fill the gallery and Scaling-panel caches from a separate process.
 
-Same stores the `/gallery/models`, `/gallery/frontier`, `/inference/estimate-sweep`,
-and `/inference/estimate-parallel-sweep` endpoints read (`KeyedCache` in
+Same stores the `/gallery/models`, `/gallery/frontier` and
+`/inference/estimate-parallel-sweep` endpoints read (`KeyedCache` in
 `backend.measure.cache`, memory → disk → remote) — this is not a second cache. The server does not warm itself: a warm inside the
 web process competes with user requests for the GIL and the sweep pool.
 Run this next to the server instead (the local `ha` supervisor starts it
@@ -10,7 +10,7 @@ once the server reports healthy), or once per engine/spec at image build:
     python -m backend.warm_caches              # Gallery + Scaling, full public grids
     python -m backend.warm_caches --gallery    # every Gallery GPU only
     python -m backend.warm_caches --gpu H200   # facts + that Gallery GPU
-    python -m backend.warm_caches --sweeps     # Scaling only (parallel + batch)
+    python -m backend.warm_caches --sweeps     # Scaling only (model-level)
     python -m backend.warm_caches --landing    # homepage view only
     python -m backend.warm_caches --landing --sweeps
 
@@ -48,11 +48,7 @@ from typing import Any, Callable
 from backend.fingerprint import engine_version
 from backend.measure.cache import WRITE_BEHIND
 from backend.measure.timing import log_timing
-from backend.api._models import (
-    BatchPoint,
-    InferenceEstimateSweepRequest,
-    InferenceParallelSweepRequest,
-)
+from backend.api._models import InferenceParallelSweepRequest
 from backend.arch.snapshots import iter_snapshot_ids
 from backend.api.gallery_overview import (
     _GALLERY_CACHE_DIR,
@@ -63,7 +59,6 @@ from backend.api.gallery_frontier import (
 )
 from backend.api.sweep_runtime import (
     _SWEEP_CACHE_DIR,
-    compute_estimate_sweep_cached,
     compute_parallel_sweep_cached,
     poolOnly,
     sharedSolPool,
@@ -83,8 +78,6 @@ from backend.inference.sweep_grid import (
     GALLERY_LANDING_GPU,
     GALLERY_SEQ_LENS,
     ROUTINE_OUTPUT_TOKENS,
-    SCALING_PANEL_BATCH_GRID,
-    SCALING_DEGREES,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,16 +126,16 @@ def _gpu_list(
 # ---------------------------------------------------------------------------
 
 
-# The Scaling panel's POSTs, mirrored field-for-field so a warmed entry lands
+# The Scaling panel's model-level POST, mirrored field-for-field so a warmed entry lands
 # on the EXACT cache key production traffic reads. Sources:
-#   web/src/pages/ScalingPanel.tsx  — fetch bodies (parallel / batch)
+#   web/src/pages/ScalingPanel.tsx  — the one model-level parallel fetch body
 #   web/src/pages/Inference.tsx     — seeded state defaults (0.9 / "envelope")
 # Precision is not mirrored: the panel's default is as shipped, and the
 # sweep key holds a precision profile by its key (`sweep_cache_key`), so a
 # request naming as shipped and one naming nothing share one entry.
 _SCALING_FRAC = 0.9                  # Inference.tsx useState(0.9)
 _SCALING_SELECTION_MODE = "envelope"  # Inference.tsx useState("envelope")
-# Both Scaling POSTs send Plan's output length (one per panel): the request
+# The Scaling panel's model-level SOL POST sends Plan's output length: the request
 # length `in + out` sizes the KV, so it is a keyed field. Its default is the
 # routine grid's, which is also the canonical serving records' — another
 # output length is not projected and walks its own cells.
@@ -164,7 +157,8 @@ def _scaling_models(models: list[str] | None) -> list[str]:
     return [DEFAULT_INFER_MODEL] + [m for m in every if m != DEFAULT_INFER_MODEL]
 
 
-def default_scaling_sweep_request(model_id: str):
+def default_scaling_sweep_request(model_id: str,
+                                  gpu_skus: list[str] | None = None):
     """The exact `InferenceParallelSweepRequest` a first visitor to the Scaling
     panel produces for a model — so warm writes the key the endpoint reads.
     One request serves every context the panel draws: the sweep prices the
@@ -180,25 +174,8 @@ def default_scaling_sweep_request(model_id: str):
         gpu_memory_fraction=_SCALING_FRAC,
         avg_output_tokens=_PLAN_OUTPUT_TOKENS,
         selection_mode=_SCALING_SELECTION_MODE,
-        gpu_skus=None,
+        gpu_skus=list(gpu_skus) if gpu_skus is not None else None,
         batch=None,  # each config's max
-        sol_only=True,  # the panel's first POST; its measured one is live
-    )
-
-
-def default_scaling_batch_request(
-    model_id: str, gpu: str, mode: str, degree: int,
-):
-    """Context × Batch POST: seq × batch_grid at one (GPU, parallel, degree)."""
-    return InferenceEstimateSweepRequest(
-        model_id=model_id,
-        gpu_sku=gpu,
-        seq_lens=list(GALLERY_SEQ_LENS),
-        batch_grid=[BatchPoint(**bp) for bp in SCALING_PANEL_BATCH_GRID],
-        avg_output_tokens=_PLAN_OUTPUT_TOKENS,
-        parallel_preset={"mode": mode, "degree": degree},
-        gpu_memory_fraction=_SCALING_FRAC,
-        selection_mode=_SCALING_SELECTION_MODE,
         sol_only=True,  # the panel's first POST; its measured one is live
     )
 
@@ -206,29 +183,24 @@ def default_scaling_batch_request(
 def scaling_jobs(
     models: list[str] | None = None,
     gpus: list[str] | None = None,
-    modes: list[str] | None = None,
-    degrees: list[int] | None = None,
 ) -> list[tuple[str, str, object]]:
-    """Every Scaling-panel POST as shipped: parallel (one per model, every
-    context inside) plus Context × Batch (model × gpu × mode × degree). KV storage reads the batch
-    payload, so it is not a separate job.
+    """Every Scaling-panel POST as shipped: one model-level parallel POST per
+    model. The panel's GPU, parallel and GPU-count selectors slice that answer
+    locally; a Context × Batch selection no longer names a request to warm.
 
-    `kind` is `parallel` / `batch`. GPU default is the parallel-chart series
-    (`DEFAULT_SWEEP_GPUS`); pass `--all-gpus` / `--gpu` to expand.
+    `kind` is always `parallel`. `gpus=None` is the panel's body (the server's
+    curated default series); an explicit list narrows both the answer and the
+    walk classes it needs.
     """
     mids = _scaling_models(models)
-    sku = gpus or default_sweep_gpus()
-    par = modes or list(ALL_MODES)
-    deg = degrees or list(SCALING_DEGREES)
-    jobs: list[tuple[str, str, object]] = []
-    for mid in mids:
-        jobs.append(("parallel", mid, default_scaling_sweep_request(mid)))
-        jobs.extend(
-            ("batch", f"{mid} · {gpu} · {mode}@{n}",
-             default_scaling_batch_request(mid, gpu, mode, n))
-            for gpu in sku for mode in par for n in deg
-        )
-    return jobs
+    # `gpus=None` leaves `gpu_skus` unset, which is the panel's body. The
+    # server then prices `default_sweep_gpus()` — the default framework's
+    # own cards, not the whole sheet. The sheet spans two devices, and
+    # walking vLLM onto an Ascend card is `FrameworkNotOnDevice`. An
+    # explicit list narrows both this answer and the walks beside it
+    # (`scaling_walk_cards`).
+    return [("parallel", mid, default_scaling_sweep_request(mid, gpu_skus=gpus))
+            for mid in mids]
 
 
 def scaling_walk_cards(gpus: list[str] | None) -> list[str]:
@@ -236,6 +208,36 @@ def scaling_walk_cards(gpus: list[str] | None) -> list[str]:
     order: the card each class's canonical walk is asked on."""
     series = list(gpus or default_sweep_gpus())
     return list(dict.fromkeys(class_cards(gpu, series)[0] for gpu in series))
+
+
+def _run_sweep_job(index: int, kind: str, label: str, req: Any
+                   ) -> tuple[bool, str, float]:
+    """Run one whole sweep POST in a pool worker.
+
+    The offline warm is not serving requests, so a POST can be the pool's
+    unit. This keeps the parent process off the GIL while a worker derives
+    the request's version and reads its projections.
+    """
+    started = time.perf_counter()
+    succeeded = True
+    error = ""
+
+    async def run() -> None:
+        nonlocal succeeded, error
+        try:
+            await compute_parallel_sweep_cached(req)
+        except Exception as exc:  # one POST never aborts the warm
+            succeeded = False
+            error = str(exc)
+
+    asyncio.run(run())
+    elapsed = time.perf_counter() - started
+    log_timing(
+        "sweep", kind=kind, label=label,
+        model=getattr(req, "model_id", None),
+        gpu=getattr(req, "gpu_sku", None), index=index,
+        elapsed_s=elapsed, succeeded=succeeded)
+    return succeeded, error, elapsed
 
 
 async def ensureSharedWalks(models: list[str] | None,
@@ -282,50 +284,29 @@ async def ensureSharedWalks(models: list[str] | None,
 async def warm_sweeps(
     models: list[str] | None = None,
     gpus: list[str] | None = None,
-    modes: list[str] | None = None,
-    degrees: list[int] | None = None,
     job_concurrency: int | None = None,
     walks: int | None = None,
 ) -> int:
-    """Fill the sweep cache (`_SWEEP`: memory→disk→Supabase) for every Scaling
-    panel POST (parallel + Context × Batch + KV) through the SAME
-    key/compute/store path the endpoints read: each sweep's SOL answer, plus
-    the canonical layout laws that let every default cell project without a
-    walk. A measured POST computes its breakdown and measures live, then makes
-    the lookup and fold.
-    Per-job failures are isolated;
-    one bad model never aborts the run. Returns the count of jobs that stored
-    successfully. `walks` is the count of canonical walks a caller already
+    """Fill the sweep cache through the same model-level POST the Scaling
+    panel sends: one answer per model, every card/mode/degree/context inside,
+    its max rows included for the panel's local KV slice.
+
+    The canonical walks are the facts; this answer is the rendered view. A
+    measured POST still computes live and never enters the shared tier.
+    Per-model failures are isolated. `walks` is the count a caller already
     ensured (`warm_by_class`); None ensures them here first."""
     if walks is None:
         walks = await ensureSharedWalks(models, gpus)
     if poolOnly:
         print("SOL answer cache disabled: canonical walks kept only", flush=True)
         return int(walks > 0)
-    jobs = scaling_jobs(models, gpus, modes, degrees)
-    # Batch cells first, parallel cells last: the parallel sweep's cells
-    # ARE the batch cells at the max rung, viewed per model — running
-    # them after the batch jobs means the pool's cell results are warm
-    # and the parallel jobs read them instead of re-computing. The
-    # overlay cache (one walk per class) makes both halves cheaper
-    # still; together this is the parallel sweep's retirement as a
-    # computation, its response assembled from cells the batch warm
-    # already produced (`docs/sweep_card_class.md` §2.D).
-    jobs = ([j for j in jobs if j[0] == "batch"]
-            + [j for j in jobs if j[0] == "parallel"])
-    n_par = sum(1 for k, _, _ in jobs if k == "parallel")
-    n_batch = sum(1 for k, _, _ in jobs if k == "batch")
+    jobs = scaling_jobs(models, gpus)
+    indexed = list(enumerate(jobs, 1))
     print(f"sweep engine version: {engine_version()}", flush=True)
-    print(
-        f"warming {len(jobs)} sweeps "
-        f"({n_par} parallel + {n_batch} batch)",
-        flush=True,
-    )
-    # A sweep POST is a submitter, not one pool job: its cells occupy the pool.
-    # Awaiting a POST before handing the pool the next leaves every worker idle
-    # as soon as that POST has one long-tail cell.  Keep a bounded window of
-    # POSTs in flight; their cells still share this process's one pool and its
-    # per-loop slot budget, so this adds work without adding workers.
+    print(f"warming {len(jobs)} model-level sweeps", flush=True)
+    # The no-pool fallback keeps a bounded window of model-level answer jobs in
+    # flight. The pool-enabled path below submits each answer as one pool job,
+    # so the parent only schedules and reports progress.
     window = asyncio.Semaphore(
         max(1, job_concurrency or pool.worker_count()))
     progress = asyncio.Lock()
@@ -336,10 +317,7 @@ async def warm_sweeps(
             print(f"[{index}/{len(jobs)}] {kind} {label}", flush=True)
             started = time.perf_counter()
             try:
-                if kind == "parallel":
-                    await compute_parallel_sweep_cached(req)
-                else:
-                    await compute_estimate_sweep_cached(req)
+                await compute_parallel_sweep_cached(req)
                 succeeded = True
             except Exception as e:  # isolate: one model never aborts warm
                 print(f"  fail {kind} {label}: {e}", flush=True)
@@ -358,10 +336,37 @@ async def warm_sweeps(
                 print(f"progress {state['done']}/{len(jobs)}", flush=True)
         return succeeded
 
-    await asyncio.gather(*[
-        asyncio.create_task(run_job(index, kind, label, req))
-        for index, (kind, label, req) in enumerate(jobs, 1)
-    ])
+    async def run_pool_job(index: int, kind: str, label: str,
+                           req: Any) -> None:
+        """One POST as a pool job, with the same live progress contract."""
+        try:
+            future = pool.submit(_run_sweep_job, index, kind, label, req)
+            succeeded, error, _elapsed = await asyncio.wrap_future(future)
+        except Exception as exc:
+            succeeded = False
+            error = str(exc)
+        if not succeeded:
+            print(f"  fail {kind} {label}: {error}", flush=True)
+        async with progress:
+            state["done"] += 1
+            state["ok"] += int(succeeded)
+            if (state["done"] % 10 == 0
+                    or state["done"] == len(jobs)):
+                print(f"progress {state['done']}/{len(jobs)}", flush=True)
+
+    if pool.jobs_enabled():
+        # One model-level POST is one pool job: its worker owns the answer's
+        # projections and writes the shared cache, while the parent only
+        # schedules and reports progress.
+        await asyncio.gather(*[
+            asyncio.create_task(run_pool_job(index, *job))
+            for index, job in indexed
+        ])
+    else:
+        await asyncio.gather(*[
+            asyncio.create_task(run_job(index, kind, label, req))
+            for index, (kind, label, req) in indexed
+        ])
     ok = state["ok"]
     print(f"warmed {ok}/{len(jobs)} sweeps", flush=True)
     return ok
@@ -403,16 +408,9 @@ class WarmProcess:
         if self.nice > current:
             os.nice(self.nice - current)  # pool workers inherit it
         # Read by `pool._max_workers` when the pool is first built,
-        # which happens after this point (first sweep cell).
+        # which happens after this point (first warm job).
         os.environ["HA_SWEEP_POOL_WORKERS"] = str(self.workers)
-        # A warm touches every model in one set of workers. Replace a worker
-        # after a bounded number of jobs so its process-local registries --
-        # class overlays, walk cells, compiled laws -- cannot accumulate into
-        # the cgroup's memory ceiling. 16 jobs is enough to amortize spawn
-        # while keeping ten workers well below the 120 GiB budget.
-        os.environ.setdefault(
-            "HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "16")
-        # Every heavy job — each gallery model, each sweep cell — runs in
+        # Every heavy job — each gallery model, each model-level answer — runs in
         # the pool, as in the server. The pool is budgeted beside the API's
         # in one container (fly.toml).
         if self.workers >= 1:
@@ -548,12 +546,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--sweeps", action="store_true",
-        help="Warm every Scaling-panel POST (parallel ctx dropdown and "
-             "Context × Batch GPU/parallel/degree; KV storage shares the batch "
-             "payload) into the sweep cache (memory→disk→Supabase). GPU list "
-             "defaults to the parallel-chart series; --gpu / --all-gpus expand "
-             "it. Alone it replaces the gallery warm; with --landing it runs "
-             "after it.",
+        help="Warm every Scaling-panel POST — one model-level parallel sweep "
+             "per model — into the sweep cache (memory→disk→Supabase). GPU "
+             "list defaults to the panel's curated series. --gpu narrows the "
+             "answer and its walks; --all-gpus ensures every spec-table walk "
+             "class while keeping the panel's default answer. Alone it "
+             "replaces the gallery warm; with --landing it runs after it.",
     )
     parser.add_argument(
         "--model", action="append", dest="models", metavar="MODEL_ID",
@@ -606,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
             gpus=args.gpus, all_gpus=args.all_gpus,
             default=default_sweep_gpus,
         )
+        # The panel sends no gpu_skus; only an explicit --gpu narrows the
+        # model-level answer. --all-gpus is the default series, already None.
+        request_gpus = list(args.gpus) if args.gpus else None
         walks = None  # the Scaling walks, once a class chain ensured them
         if args.landing and warmGallery:
             print("warming the homepage default view", flush=True)
@@ -627,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
             if warmScaling:
                 walks = ensured
         if warmScaling and not asyncio.run(warm_sweeps(
-                models=args.models, gpus=sweep_gpus, walks=walks)):
+                models=args.models, gpus=request_gpus, walks=walks)):
             rc = 1
     log_timing("warm_end", elapsed_s=time.perf_counter() - started)
     return rc

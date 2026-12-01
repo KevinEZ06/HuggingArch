@@ -1,4 +1,4 @@
-"""Publish a warm machine's finished Scaling sweep answers as an indexed
+"""Publish a warm machine's finished model-level Scaling answers as an indexed
 artifact (`backend.sweep_cache_artifact`); the unfinished ``steps/`` stay.
 """
 from __future__ import annotations

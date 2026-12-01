@@ -605,6 +605,8 @@ class JsonCacheArtifact:
     the shareable entries; anything else under it is machine-local and
     never ships. ``machine_local`` names tiers whose entries a newly
     installed artifact clears (they were derived from what it replaces).
+    ``entry_filter`` may narrow a tier's files by the value each entry
+    holds; a file it refuses never enters the archive.
     The directory and its tiers are declared here once: the runtime cache
     builds its disk backends with `disk()`, and the artifact reads each
     tier's files and values through the same backend — an archive member
@@ -618,6 +620,7 @@ class JsonCacheArtifact:
     pin_env: str
     entries: tuple[CacheTier, ...] = (CacheTier(),)
     machine_local: tuple[CacheTier, ...] = ()
+    entry_filter: Callable[[Any], bool] | None = None
 
     @property
     def volume_dirs(self) -> tuple[str, ...]:
@@ -641,10 +644,17 @@ class JsonCacheArtifact:
 
     def _tier_files(self, root: Path) -> list[tuple[CacheTier, Path]]:
         """Each shareable entry under ``root`` with its tier, in archive
-        order."""
+        order, narrowed by this artifact's entry contract."""
+        def shareable(tier: CacheTier, path: Path) -> bool:
+            if self.entry_filter is None:
+                return True
+            value = tier.disk(root).decode(path.read_bytes())
+            return self.entry_filter(
+                value.get("value") if isinstance(value, dict) else value)
+
         return sorted(
             ((tier, path) for tier in self.entries
-             for path in tier.disk(root).files()),
+             for path in tier.disk(root).files() if shareable(tier, path)),
             key=lambda item: item[1].relative_to(root).as_posix())
 
     def files(self, root: Path) -> list[Path]:

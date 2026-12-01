@@ -213,7 +213,7 @@ def test_a_prestarted_worker_drops_the_loader_it_parsed_on_a_refine(
     generation, and that first job drops the parsed loader."""
     monkeypatch.setattr(_sweep_pool, "_in_worker", False)
     monkeypatch.setattr(_sweep_pool, "_die_with_parent", lambda: None)
-    _sweep_pool._init_worker((), (), 7)
+    _sweep_pool._init_worker((), (), (), 7)
     _sweep_pool._run_job(7, int, (), {})
     assert dropped == []
     _sweep_pool._run_job(8, int, (), {})

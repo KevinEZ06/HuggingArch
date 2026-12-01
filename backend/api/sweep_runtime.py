@@ -1,6 +1,6 @@
 """Cached sweep compute, below the HTTP route module.
 
-The Scaling-panel warm job and the `/inference/estimate-sweep` /
+The Scaling-panel model-level warm job and the `/inference/estimate-sweep` /
 `/inference/estimate-parallel-sweep` handlers must write and read the SAME
 `KeyedCache`. The route module imports FastAPI `app`, so putting this
 compute there forced `warm` to lazy-import the route (and hide the
@@ -16,7 +16,7 @@ import dataclasses
 from functools import lru_cache
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, FrozenSet, Iterator, List, Mapping,
-                    Optional, Tuple, get_args)
+                    Optional, Sequence, Tuple, get_args)
 
 from fastapi.responses import Response
 
@@ -97,18 +97,19 @@ def resolved_spec_for(model_id: str) -> Any:
 
 # Declared once with the artifact that bootstraps it at container start.
 _SWEEP_CACHE_DIR = SWEEP_CACHE.directory()
-# All disk tiers under the sweep cache directory share its one budget: finished
-# answers and shared projections keep the larger shares, unfinished steps the
-# smaller. The directory is the disk the operator sizes.
+# All disk tiers under the sweep cache directory share its one budget. The
+# model-level answers keep the largest share; projections are a local
+# acceleration and unfinished steps are local progress, so each keeps less.
 _SWEEP_DISK_BYTES = sweep_disk_bytes()
 _SWEEP = KeyedCache(
     "sweep",
     TieredBackend(
         MemoryBackend(max_entries=256),
-        # Featured models × DEFAULT_SWEEP_GPUS × 4 modes × 8 degrees is ~800
-        # files; --all-gpus × the same grid is a few thousand.
-        SWEEP_CACHE.disk(max_files=8000,
-                         max_bytes=_SWEEP_DISK_BYTES * 3 // 8),
+        # Direct row answers share this runtime tier, but the compressed
+        # model-level answer is the artifact's unit; a selection never names
+        # another published file.
+        SWEEP_CACHE.disk(max_files=256,
+                         max_bytes=_SWEEP_DISK_BYTES // 2),
     ),
     single_flight=True,
 )
@@ -124,8 +125,8 @@ _SWEEP_STEP = KeyedCache(
     "sweep-step",
     TieredBackend(
         MemoryBackend(max_entries=512),
-        DiskBackend(_SWEEP_CACHE_DIR / "steps", max_files=16000,
-                    max_bytes=_SWEEP_DISK_BYTES // 4),
+        DiskBackend(_SWEEP_CACHE_DIR / "steps", max_files=4096,
+                    max_bytes=_SWEEP_DISK_BYTES // 8),
     ),
 )
 
@@ -169,12 +170,12 @@ def _model_result_version(model_id: str, generation: int,
                           config_key: str) -> Optional[str]:
     """The model's `result_version`, memoised for one spec generation.
 
-    A Scaling warm asks for the same model once per GPU × mode × degree.
-    Resolving the spec is cheap, but deriving `result_version` walks the
-    model's whole program; doing that 540 times per model made the response
-    layer the warm's dominant cost. The cache is keyed by the loader's
-    generation, the one existing owner of a spec edit, so a refine still
-    moves every key.
+    A Scaling warm asks for the same model once per model-level answer, and a
+    Compare row can ask for it many times. Resolving the spec is cheap, but
+    deriving `result_version` walks the model's whole program; doing that once
+    per row made the response layer the warm's dominant cost. The cache is
+    keyed by the loader's generation, the one existing owner of a spec edit,
+    so a refine still moves every key.
     """
     resolved = resolved_spec_for(model_id)
     return None if resolved is None else result_version(resolved)
@@ -347,6 +348,7 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
 
     out: dict[int, Any] = {}
     cells = plan.cells() if callable(plan.cells) else plan.cells
+
     for index, cell in enumerate(cells):
         if sweep.kind == "sweep":
             modelWalk = classWalk(plan.gpu_sku)
@@ -410,10 +412,18 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
             item, recordDigest = record
             law = item["walk"]
             if "refused" in law:
-                projected = {"refused": law["refused"]}
-                continue
+                absent = {"refused": "layout", "reason": law["refused"]}
+                cards = {sku: [absent] * len(firstRequest.contexts)
+                         for sku in skus}
             if "error" in law:
-                projected = {"error": law["error"]}
+                absent = {"refused": "error", "reason": law["error"]}
+                cards = {sku: [absent] * len(firstRequest.contexts)
+                         for sku in skus}
+            if "refused" in law or "error" in law:
+                group = {"cards": cards}
+                projected = _mergeClassCards(projected, group)
+                if projected is None:
+                    break
                 continue
             cards = {}
             failed = False
@@ -433,7 +443,7 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                                 law, ladderRequest, publicEnvelope=True,
                                 recordDigest=recordDigest),
                             strict=True):
-                        served = projectedRow[0]
+                        served = served_sweep_point(projectedRow[0])
                         byBatch = dict(zip(ladderRequest.decode_batches,
                                            projectedRow, strict=True))
                         beyond = bool(served["beyond_max_context"])
@@ -465,13 +475,8 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                 projected = None
                 break
             group = {"cards": cards}
+            projected = _mergeClassCards(projected, group)
             if projected is None:
-                projected = group
-            elif "cards" in projected and "cards" in group:
-                projected = {**projected, "cards": {
-                    **projected["cards"], **group["cards"]}}
-            elif projected != group:
-                projected = None
                 break
         if projected is not None:
             out[index] = projected
@@ -502,7 +507,11 @@ _ESTIMATE_SWEEP_PAYLOAD = "estimate-sweep-v7"
 #: chart point names its context and carries no decode fields), every mode's
 #: ladder starts at one GPU, and a context past the model's published length
 #: keeps its cloud points, flagged.
-_PARALLEL_SWEEP_PAYLOAD = "parallel-sweep-v3"
+#: v5: each `by_mode` point also carries the cell's max `sol` row, normalized
+#: through the serving-point owner. That is the model-level answer the panel
+#: slices locally; the per-selection row POST is no longer a warm
+#: artefact.
+_PARALLEL_SWEEP_PAYLOAD = "parallel-sweep-v5"
 
 
 def served_sweep_point(result: Any) -> Any:
@@ -541,8 +550,64 @@ def _parallel_cells(plan: ParallelSweepPlan) -> list:
     return list(plan.cells)
 
 
+def _absentCards(law: Mapping[str, Any], skus: Sequence[str],
+                 contexts: int) -> dict[str, list[dict]]:
+    """A class whose walk refused, as the direct sweep shapes it: one absence
+    per context on each card, so another class's cards still merge."""
+    refusal = "error" if "error" in law else "layout"
+    reason = law.get("error") if refusal == "error" else law.get("refused")
+    absent = {"refused": refusal, "reason": str(reason)}
+    return {sku: [absent] * contexts for sku in skus}
+
+
+def _mergeClassCards(projected: Any, group: Mapping[str, Any]) -> Any:
+    """Merge one class's cards into a cell's answer, or None on a shape the
+    sweep cannot assemble."""
+    if projected is None:
+        return dict(group)
+    if "cards" in projected and "cards" in group:
+        return {**projected, "cards": {
+            **projected["cards"], **group["cards"]}}
+    return projected if projected == group else None
+
+
+def _attachParallelMaxRows(plan: Any, results: list, out: dict) -> None:
+    """Carry each parallel cell's max `sol` row on its model-level point.
+
+    This is response shaping in the API layer: the inference plan keeps its
+    engine-stable answer, while the panel's KV section can slice one (mode,
+    GPU, degree, context) locally. The row is the object the cell produced —
+    after any measured fold — and is never re-derived here.
+    """
+    by_mode = out.get("by_mode")
+    if not isinstance(by_mode, dict):
+        return
+
+    points: dict[tuple[str, str, int, int], dict] = {}
+    for mode, blob in by_mode.items():
+        for series in (blob or {}).get("series") or ():
+            gpu = series.get("gpu_sku")
+            for point in series.get("points") or ():
+                context = point.get("context")
+                if gpu is not None and context is not None:
+                    points[(str(mode), str(gpu), int(point["x"]),
+                            int(context))] = point
+
+    for cell, result in zip(plan.cells, results, strict=True):
+        cards = result.get("cards") or {} if isinstance(result, dict) else {}
+        for mode in cell.modes:
+            for gpu, entries in cards.items():
+                for context, entry in zip(plan.contexts, entries, strict=True):
+                    point = points.get((str(mode), str(gpu), int(cell.x),
+                                        int(context)))
+                    if point is not None and "sol" in entry:
+                        point["sol"] = entry["sol"]
+
+
 def _parallel_assemble(plan: ParallelSweepPlan, results: list) -> dict:
-    return plan.assemble(results)
+    out = plan.assemble(results)
+    _attachParallelMaxRows(plan, results, out)
+    return out
 
 
 def _estimate_plan(req: InferenceEstimateSweepRequest) -> CapacitySweepPlan:
@@ -1007,9 +1072,8 @@ async def compare_frontier_response(req: CompareFrontierRequest) -> dict:
 
 
 async def compute_estimate_sweep_cached(req: InferenceEstimateSweepRequest) -> dict:
-    """The seq/batch sweep's payload (the warm job's entry): the Context ×
-    Batch and KV-storage POSTs the Scaling panel sends, each cell projected
-    where it ran (`served_sweep_point`)."""
+    """The direct row sweep's payload: the explicit Compare/API request the
+    caller posted, each cell projected where it ran (`served_sweep_point`)."""
     return await _sweep_within_deadline(_ESTIMATE, req, False)
 
 

@@ -72,9 +72,13 @@ def _child_env(mode: str) -> dict[str, str]:
     return env
 
 
-def _run(command: list[str], *, mode: str) -> None:
+def _run(command: list[str], *, mode: str,
+         env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(command), flush=True)
-    subprocess.run(command, cwd=ROOT, env=_child_env(mode), check=True)
+    child = _child_env(mode)
+    if env is not None:
+        child.update(env)
+    subprocess.run(command, cwd=ROOT, env=child, check=True)
 
 
 def _cache_dir(env_name: str, default: str) -> pathlib.Path:
@@ -85,16 +89,23 @@ def prepare(workers: int) -> None:
     """Warm and publish SOL, Gallery and Scaling from this exact checkout."""
     mode = _load_release_env()
     home = pathlib.Path.home() / ".cache" / "huggingarch"
+    # The workstation's home cache is NFS; a full Scaling warm writes one
+    # model-level answer per model plus its local projections, and that I/O
+    # still dominates on NFS.
+    # Warm into the box's local overlay, then publish that directory.
+    local_sweep = pathlib.Path("/tmp/huggingarch-release-sweep")
+    local_sweep.mkdir(parents=True, exist_ok=True)
     sol = _cache_dir("HA_SOL_POOL_DIR", str(home / "sol-pool"))
     gallery = _cache_dir("HA_GALLERY_CACHE_DIR", str(home / "gallery"))
-    sweep = _cache_dir("HA_SWEEP_CACHE_DIR", str(home / "sweep"))
+    sweep = local_sweep
 
     # Partial pre-scaling bundles are immutable; grow them before the warm
     # asks for the layouts it projects from.
     _run([sys.executable, "tools/migrate_scaling_walks.py",
           "--workers", str(workers)], mode=mode)
     _run([sys.executable, "-m", "backend.warm_caches",
-          "--workers", str(workers)], mode=mode)
+          "--workers", str(workers), "--nice", "0"], mode=mode,
+         env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
     _run([sys.executable, "scripts/publish_sol_pool.py",
           "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_gallery_cache.py",

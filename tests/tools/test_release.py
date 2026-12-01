@@ -39,9 +39,10 @@ def test_an_unknown_trace_mode_is_refused_before_warm_or_publish(tmp_path):
 def test_prepare_grows_partial_walks_before_the_warm(monkeypatch):
     calls = []
     monkeypatch.setattr(release, "_load_release_env", lambda: "global")
-    monkeypatch.setattr(
-        release, "_run", lambda command, mode: calls.append((command, mode))
-    )
+    def fake_run(command, mode, env=None):
+        calls.append((command, mode, env))
+
+    monkeypatch.setattr(release, "_run", fake_run)
     monkeypatch.setattr(release, "verify", lambda: None)
 
     release.prepare(7)
@@ -49,4 +50,9 @@ def test_prepare_grows_partial_walks_before_the_warm(monkeypatch):
     first, second = calls[:2]
     assert first[0][1:4] == ["tools/migrate_scaling_walks.py", "--workers", "7"]
     assert second[0][1:3] == ["-m", "backend.warm_caches"]
+    assert "--batch-only" not in second[0]
+    assert "--nice" in second[0] and "0" in second[0]
+    assert calls[1][2] == {
+        "HA_SWEEP_CACHE_DIR": "/tmp/huggingarch-release-sweep"
+    }
     assert first[1] == second[1] == "global"

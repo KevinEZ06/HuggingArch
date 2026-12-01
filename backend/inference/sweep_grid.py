@@ -108,12 +108,10 @@ GPU_COUNT_GRID: Tuple[int, ...] = tuple(
     if (1 << shift) <= SWEEP_MAX_GPUS
 )
 
-# GPU-count ladder the Scaling panel's Context × Batch / KV dropdowns offer,
-# shipped the same way (`/inference/defaults`).
-# The batch warm's degree coverage: the parallel cloud enumerates to
-# SWEEP_MAX_GPUS, and the batch cells the cloud projects over must span
-# the same range (`docs/sweep_card_class.md` §2.B — the grid grew with
-# the class machinery, which made each rung one class-shared pass).
+# GPU-count ladder the Scaling panel's KV dropdown offers, shipped the same
+# way (`/inference/defaults`). The model-level parallel cloud enumerates to
+# SWEEP_MAX_GPUS, and the cells it projects over must span the same range
+# (`docs/sweep_card_class.md` §2.B).
 SCALING_DEGREES: List[int] = [
     degree for degree in GPU_COUNT_GRID if degree <= SWEEP_MAX_GPUS
 ]
@@ -154,12 +152,6 @@ SCALING_BATCH_GRID: List[Dict[str, Any]] = [
       for batch in SCALING_DECODE_LADDER),
     {"key": "max", "prefill_batch_size": 1, "decode_batch_size": None},
 ]
-
-# The panel's Context × Batch body asks that whole grid: the trim to a few
-# rungs was a cost decision the class machinery dissolved, and the batch
-# answer is the same cloud the parallel sweep draws (`docs/sweep_card_class.
-# md` §2.B).
-SCALING_PANEL_BATCH_GRID: List[Dict[str, Any]] = list(SCALING_BATCH_GRID)
 
 # The frontier's speculative-decoding view, for a model with an MTP draft
 # (`speculative_draft.SpeculativeDraft`): the draft lengths K its entry is
@@ -276,8 +268,8 @@ class TrackSpec:
                              f"{list(self.ep_load_factors)!r}")
 
 
-#: The routine surface (the Scaling panel's Context × Batch, its export,
-#: `hbench sweep`): every batch point of both phases, no prefix cache, and
+#: The routine surface (the direct row sweep, its export, `hbench sweep`):
+#: every batch point of both phases, no prefix cache, and
 #: decode at every speculative preset the panel offers.
 ROUTINE_TRACKS: Tuple[TrackSpec, ...] = (
     TrackSpec("prefill", "prefill", tuple(bp["key"] for bp in ROUTINE_BATCH_GRID)),

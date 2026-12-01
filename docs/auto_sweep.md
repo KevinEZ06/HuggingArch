@@ -3,9 +3,10 @@
 This document describes how HuggingArch answers one estimate question at many
 points — many batches, contexts, cards and parallel layouts — without walking
 the model once per point, and how the measured (Kernel Bench) side of such a
-sweep is read. It covers the Scaling panel's two sweeps (Context × Batch and
-the parallel-degree sweep), the Compare page, the Gallery decode frontier, and
-the single estimate, which is a sweep of one point.
+sweep is read. It covers the Scaling panel's one model-level sweep, the
+Compare page, the Gallery decode frontier, and the single estimate, which is a
+sweep of one point. That model-level contract is
+[`scaling_model_level.md`](scaling_model_level.md).
 
 Related documents: [`measured_calibration.md`](measured_calibration.md)
 (where measured rows live, how a lookup is served, §4–§7, and how a measured
@@ -124,13 +125,17 @@ A re-read row carries no measurement identity (`signature`, `shape_json`,
 `dtype_env_json`); those fields are absent, not `None`, until the sweep keys
 the row at its point (§5.1).
 
-### 3.2 Context × Batch: one cell
+### 3.2 Direct row sweep: one cell
 
 `capacity.CapacitySweepPlan` describes a (context × batch) sweep. Its contexts
 are prompt lengths with their cached prefixes (`s_prefixes`) and verify widths
 (`s_verifies`); its batch points are `(key, prefill_batch, decode_batch)`
 triples. The whole sweep is **one cell** (`CapacitySweepPlan.cells`): context
 and batch are both point coordinates.
+
+This is the direct row API behind `/inference/estimate-sweep` — the explicit
+request Compare posts. It is no longer the Scaling panel's request or a warm
+artifact.
 
 `capacity._sweep_cell` walks once — at the first context, batch 1 — and reads
 every (context, batch) point off that walk. Which walk a context reads is one
@@ -226,7 +231,8 @@ to a relative 1e-12 (substitution sums in another order than a walk) — with a
 corpus-snapshot deployment, a direct estimate at a point, and an in-process
 Kernel Bench stand-in (`FixtureBench`) that counts lookups.
 `tests/backend/inference/test_sweep_parity.py` holds the sweeps to it: every
-card of the parallel sweep, every (context, batch) point of Context × Batch,
+card of the parallel sweep, every (context, batch) point of the direct row
+sweep,
 every per-op row's law columns, the measured fields and coverage, and the
 number of walks and lookups. For a model whose fused graph depends on the
 card, the per-op row set is compared across the whole Scaling series, not
@@ -352,7 +358,7 @@ A sweep makes **one** Kernel Bench lookup for the union of every point's keys:
 
 The selection strategy and any kernel pin come from the request at fold time,
 not from the cell, so one set of measures serves every selection mode. The
-Context × Batch sweep makes its lookup in the process that assembles it, the
+direct row sweep makes its lookup in the process that assembles it, the
 parallel sweep in `ParallelSweepPlan.assemble`, the single estimate in
 `finish_estimates`.
 
@@ -824,7 +830,7 @@ stores and serves nothing (`ensure_spec_generation`).
 
 ### 7.4 Resumable steps
 
-A cell's steps (a Context × Batch context, a layout's cards) are kept as each
+A cell's steps (a direct row context, a layout's cards) are kept as each
 finishes in a local step cache (`_Partials`, `_SWEEP_STEP`), keyed on the
 sweep's theory identity, the cell and the step. A sweep cancelled because no
 request waits for it any more leaves those steps, and the next request for the
@@ -832,15 +838,15 @@ same sweep resumes rather than starts over. Steps are kept only when the mode
 looks measurements up (so the steps carry their rows' keys) and never enter
 the shared remote tier.
 
-### 7.5 Two answers per Scaling body
+### 7.5 The model-level SOL answer and its live measured answer
 
-A Scaling sweep body has two answers, and they are two requests
-(`SweepRequest.sol_only`):
+The Scaling panel's model-level body has two answers, and they are two
+requests (`SweepRequest.sol_only`):
 
 - its **SOL answer** reads no measurement and is a function of the body
-  alone. The panel asks for it first and draws it. It is cached on the server
-  (§7.1) and in the tab (`web/src/sweepCache.ts`, memory only, keyed on path
-  and body);
+  alone. The panel asks for it first and draws it. It is the one answer the
+  Scaling warm fills and `sweep-cache-v2` publishes, and it is also cached in
+  the tab (`web/src/sweepCache.ts`, memory only, keyed on path and body);
 - its **measured answer**, asked only while Measured is ticked and the mode
   reads measurements, is what Kernel Bench holds now. It is asked of the
   server every time and never held in the tab, and it is drawn over the SOL
@@ -849,12 +855,14 @@ A Scaling sweep body has two answers, and they are two requests
 Which bodies have a measured answer at all follows what is drawn from them.
 The Scaling panel ticks Measured for the PARALLEL sweep, whose cloud carries
 the prefill the fold writes; its views then read that answer's cloud and draw
-the measured rates sitting on those same points (one view request, not two).
-The Context × Batch sweep draws KV storage alone — a capacity fact with no
-step time — so the panel never asks it for a measured answer. A cloud's
-decode rungs key no measurement at all (`parallel_sweep._decode_ladder`), so
-decode stays SOL on every road, and the view says so by publishing only the
-tracks its cloud carries (`frontier._view_payload`).
+the measured rates sitting on those same points (one stateless view request,
+not a second datum). KV storage is a local slice of the full-context SOL
+answer — a capacity fact with no step time — so the panel never asks a
+measured answer for it and never lets the narrower measured response replace
+that SOL answer. A
+cloud's decode rungs key no measurement at all (`parallel_sweep.
+_decode_ladder`), so decode stays SOL on every road, and the view says so by
+publishing only the tracks its cloud carries (`frontier._view_payload`).
 
 Plan and Compare ask for measured answers directly. One cache implementation
 owns every request entry and in-flight join (`measure/cache.KeyedCache`); no
@@ -912,9 +920,9 @@ measured views are folded live and are deliberately excluded.
 deterministic artifact clears stale machine-local measured views before
 merging its entries; runtime warm can then add more entries beside them.
 
-The Scaling sweep's finished answers are the same kind of layer
+The Scaling sweep's model-level answers are the same kind of layer
 (`HA_SWEEP_CACHE_DIR`, `backend.sweep_cache_artifact`,
-`sweep-cache-v1/<engine>/index.json`); the unfinished `steps/` beside them
+`sweep-cache-v2/<engine>/index.json`); the unfinished `steps/` beside them
 never ship. Both result-cache artifacts carry the code traces their entries
 name, installed into `HA_CODE_TRACE_DIR` on the volume: an entry is served
 only while its trace can be read. Publishing uses Supabase's resumable
@@ -962,12 +970,11 @@ the lake serves runs the landing warm, then the full
 (`HA_RUNTIME_WARM=off` skips both). Fly bounds an HTTP health-check grace at
 one minute, so the API opens first; the landing warm still runs before the
 full grid and folds the current measurement overlay onto the shared H100
-entries. The full warm materializes the public
-Scaling request matrix (`warm.scaling_jobs`: per featured model one parallel
-sweep over all modes and every shared context, and Context × Batch over
-cards × modes × degrees) from the canonical laws, and folds the Gallery's measured tracks
-under the lake's real scope. The server process never warms itself: a warm
-inside it would compete with user requests for the GIL and the sweep pool.
+entries. The full warm materializes one model-level Scaling answer per model
+(`warm.scaling_jobs`) from the canonical laws, and folds the Gallery's
+measured tracks under the lake's real scope. The server process never warms
+itself: a warm inside it would compete with user requests for the GIL and the
+sweep pool.
 
 ## 9. Code reference
 

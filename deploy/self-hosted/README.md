@@ -102,7 +102,9 @@ in the secrets, and `NO_PROXY` for extra names on the compose network.
 `deploy.sh` then loads `proxy.compose.yml`, which hands them to the image
 build and to the app and tunnel, with loopback and the compose services'
 names added to `NO_PROXY`; the deployer lets the proxy's address and port
-through ahead of the drops. Base-image pulls are the Docker daemon's own and
+through ahead of the drops. The deployer's own GitHub calls (`ls-remote`,
+the gate query, clone and fetch) take the proxy too, and go direct when it
+fails, so a dead proxy does not hide new commits. Base-image pulls are the Docker daemon's own and
 follow its proxy settings, not these.
 
 ## Running beside Fly

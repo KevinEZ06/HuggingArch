@@ -135,10 +135,36 @@ def test_cgroup_cpu_quota_caps_the_pool(tmp_path, monkeypatch):
     assert _sweep_pool._max_workers() == 10
 
 
-def test_worker_recycling_is_opt_in_and_refuses_bad_values(monkeypatch):
-    monkeypatch.delenv("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", raising=False)
-    assert _sweep_pool._max_tasks_per_child() is None
-    monkeypatch.setenv("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "16")
-    assert _sweep_pool._max_tasks_per_child() == 16
-    monkeypatch.setenv("HA_SWEEP_POOL_MAX_TASKS_PER_CHILD", "0")
-    assert _sweep_pool._max_tasks_per_child() is None
+def test_a_worker_cleanup_hook_runs_after_each_recorded_job(monkeypatch):
+    """A cleanup hook is worker-local and runs after the job, not before it:
+    the offline warm uses it to drop model-sized derivation registries before
+    the next model, without making cleanup failure the job's failure."""
+    calls = []
+    monkeypatch.setattr(_sweep_pool, "_worker_cleanup",
+                        (lambda: calls.append("cleanup"),))
+    monkeypatch.setattr(
+        _sweep_pool, "run_recorded",
+        lambda _inherited, fn, *args, **kwargs: (fn(*args, **kwargs), None))
+
+    assert _sweep_pool._run_recorded_with_cleanup(None, abs, -2)[0] == 2
+    assert calls == ["cleanup"]
+
+
+def test_the_offline_cleanup_hook_is_not_the_request_path(monkeypatch):
+    """Only `run_off_process` installs the cleanup hook; the server keeps its
+    worker memoisation."""
+    import backend.api.offload as offload
+
+    configured = {}
+
+    def fake_configure(**kwargs):
+        configured.clear()
+        configured.update(kwargs)
+
+    monkeypatch.setattr(offload.pool, "configure_workers", fake_configure)
+    offload.serve_requests_off_process(deadline_s=None)
+    assert configured["cleanup"] == ()
+    offload.run_off_process()
+    assert configured["cleanup"] == (offload.clear_offline_worker_caches,)
+    offload.stop_serving()
+    assert configured["cleanup"] == ()

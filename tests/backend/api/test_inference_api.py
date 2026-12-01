@@ -164,6 +164,35 @@ class TestDefaultsEndpoint:
         assert body["by_mode"]["dp_ep"]["series"] == []
         assert body["by_mode"]["tp_tp"]["series"]
 
+    def test_parallel_sweep_max_rows_equal_the_batch_max_row(self):
+        """The model-level answer's max `sol` row is the same public point the
+        direct Context × Batch endpoint serves for that (GPU, mode, degree):
+        the panel's local KV slice changes no number."""
+        from fastapi.testclient import TestClient
+
+        from backend.api import app
+
+        client = TestClient(app)
+        common = {
+            "model_id": "meta-llama/Llama-3.2-1B", "gpu_sku": "B300",
+            "selection_mode": "theoretical_only", "avg_output_tokens": 64,
+        }
+        par = client.post("/inference/estimate-parallel-sweep", json={
+            **common, "modes": ["tp_tp"], "contexts": [1024],
+            "gpu_skus": ["B300"]})
+        assert par.status_code == 200, par.text
+        points = (par.json()["by_mode"]["tp_tp"]["series"][0]["points"])
+        point = next(p for p in points if p["x"] == 2)
+        batch = client.post("/inference/estimate-sweep", json={
+            **common, "seq_lens": [1024],
+            "batch_grid": [
+                {"key": "b1", "prefill_batch_size": 1, "decode_batch_size": 1},
+                {"key": "max", "prefill_batch_size": 1, "decode_batch_size": None},
+            ],
+            "parallel_preset": {"mode": "tp_tp", "degree": 2}})
+        assert batch.status_code == 200, batch.text
+        assert point["sol"] == batch.json()["results_by_batch"]["max"][0]
+
 
     def test_compare_fronts_read_each_rows_sweep(self):
         """`/inference/estimate-sweep/frontier`: every point is the row's own
