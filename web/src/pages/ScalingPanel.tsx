@@ -7,7 +7,7 @@ import { ComputeProgress } from "../ProgressBar";
 import { fetchSweepCached, isTheory, readSweepCache, solOnly } from "../sweepCache";
 import { binaryUnit, fmtCompact, fmtSeqLabel, formatGiB } from "../format";
 import { legendRows, useWidth } from "../charts/useWidth";
-import { DEFAULT_PREFILL_CHUNK_SIZE, SPEC_PRESETS, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
+import { DEFAULT_PREFILL_CHUNK_SIZE, SPEC_ACCEPTANCE_DEFAULT, SPEC_ACCEPTANCE_RATES, SPEC_DRAFT_TOKENS, specRequestFields, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
 import { precisionBody } from "../precision";
 import {
   PAR_SWEEP_MODES,
@@ -2206,15 +2206,15 @@ export function ScalingPanel(props: {
   // Measurements are keyed to the context they ran at, so the measured answer
   // is asked for ONE context: the held one, where exactly one is held.
   const measuredCtx = heldCtxs?.length === 1 ? heldCtxs[0] : null;
-  // Speculative decoding for the panel's one model-level sweep: a preset's K
-  // drafts verified per step
-  // at acceptance α. "none" sends neither field, so the default bodies (and
-  // their warm cache keys) are plain decode. `countDraft` adds the draft's
-  // own forwards, priced off the model's MTP stack (`speculative_draft`);
-  // off, the step is the verify alone — a drafter that runs no forward on the
-  // GPU (n-gram / prompt lookup), the one form a model with no MTP stack has.
-  const [specMode, setSpecMode] = useState("none");
-  const [countDraft, setCountDraft] = useState(false);
+  // Speculative decoding for the panel's one model-level sweep, the Gallery's
+  // one form and axes: an EAGLE draft off the model's MTP stack runs K
+  // one-token forwards, the target verifies K + 1 positions, and a step keeps
+  // 1 + α·K tokens. Off sends no field, so the default bodies (and their warm
+  // cache keys) are plain decode. A model with no MTP stack has no draft to
+  // run, and the toggle says why.
+  const [specOn, setSpecOn] = useState(false);
+  const [specK, setSpecK] = useState(SPEC_DRAFT_TOKENS[0]);
+  const [specAlpha, setSpecAlpha] = useState(SPEC_ACCEPTANCE_DEFAULT);
   const [draftAvail, setDraftAvail] = useState<{ key: string; available: boolean; reason: string | null } | null>(null);
   const [showParMeas, setShowParMeas] = useState(false);
   const [parStatus, setParStatus] = useState<SweepStatus | null>(computingStatus(CLOUD_WORK));
@@ -2246,17 +2246,16 @@ export function ScalingPanel(props: {
   // holds theory sweeps only (`sweepCache`): a measured sweep is always asked
   // of the server, so an upload elsewhere is never served from old curves.
   const calibrateMine = props.calibration?.state === "on";
-  const spec = SPEC_PRESETS[specMode] ?? SPEC_PRESETS.none;
-  // Whether this model can count a draft at the preset's K: the refusal the
-  // estimate would raise (`/inference/speculative-draft`), asked per model and K.
+  // Whether this model can run a draft at K: the refusal the estimate would
+  // raise (`/inference/speculative-draft`), asked per model and K.
   useEffect(() => {
     const id = props.modelId.trim();
-    if (!id || spec.K <= 0) return;
+    if (!id) return;
     const ctrl = new AbortController();
-    const key = `${id}|${spec.K}`;
+    const key = `${id}|${specK}`;
     fetchJson<{ available?: boolean; unavailable_reason?: string | null }>(
       `/inference/speculative-draft?model_id=${encodeURIComponent(id)}`
-        + `&speculative_draft_tokens=${encodeURIComponent(String(spec.K))}`,
+        + `&speculative_draft_tokens=${encodeURIComponent(String(specK))}`,
       { signal: ctrl.signal },
     )
       .then((j) => setDraftAvail({ key, available: !!j.available, reason: j.unavailable_reason || null }))
@@ -2265,19 +2264,20 @@ export function ScalingPanel(props: {
         setDraftAvail({ key, available: false, reason: e instanceof Error ? e.message : String(e) });
       });
     return () => ctrl.abort();
-  }, [props.modelId, spec.K]);
+  }, [props.modelId, specK]);
   // The answer for this model and K; null while it is asked (an answer for
   // another model or K is no answer here).
-  const draft = draftAvail?.key === `${props.modelId.trim()}|${spec.K}` ? draftAvail : null;
+  const draft = draftAvail?.key === `${props.modelId.trim()}|${specK}` ? draftAvail : null;
   // The speculative fields every sweep body carries; none under plain decode.
-  const specBody = useMemo(() => (spec.K > 0 ? {
-    speculative_draft_tokens: spec.K,
-    acceptance_rate: spec.alpha,
-    ...(countDraft && draft?.available ? { speculative_draft: "recursive" } : {}),
-  } : {}), [spec.K, spec.alpha, countDraft, draft]);
-  // Asked to count the draft before this model's answer is known: the sweeps
-  // wait, rather than post a verify-only sweep first and the drafted one after.
-  const draftHold = spec.K > 0 && countDraft && !draft ? "Checking whether this model has a draft graph…" : "";
+  // Keyed on whether it runs, not on the answer object: the answer lands on
+  // every model load, and a plain body must not change identity (and re-post
+  // the sweep) when it does.
+  const specLive = specOn && !!draft?.available;
+  const specBody = useMemo(() => (specLive ? specRequestFields(specK, specAlpha) : {}),
+    [specLive, specK, specAlpha]);
+  // Speculation asked for before this model's answer is known: the sweeps
+  // wait, rather than post a plain sweep first and the speculative one after.
+  const draftHold = specOn && !draft ? "Checking whether this model has a draft graph…" : "";
   // What holds the panel's one sweep, and which kind of hold it is: an invalid
   // ρ needs the reader (a verdict), a lookup is on its way (a wait). Said
   // once, on the panel's one status line.
@@ -2474,34 +2474,43 @@ export function ScalingPanel(props: {
       <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
         <h2 className="text-lg font-semibold text-gray-900">Scaling</h2>
         <div className="flex items-center gap-3 flex-wrap">
-          <OnePick
-            id="infer-scaling-spec"
-            label="Spec decode"
-            title="Decode, every sweep below: the target verifies K draft tokens in one forward over K + 1 positions and keeps 1 + α·K tokens per step."
-            value={specMode}
-            onChange={(e) => setSpecMode(e.target.value)}
+          <label
+            className={`inline-flex items-center gap-1.5 text-xs ${draft?.available ? "text-gray-600" : "text-gray-400"}`}
+            title={draft?.available
+              ? "Decode, every sweep below: an EAGLE draft (this model's MTP stack) runs K one-token forwards, the target verifies K + 1 positions in one forward, and each step keeps 1 + α·K tokens per request."
+              : `Unavailable: ${draft?.reason ?? "checking whether this model has a draft graph…"}`}
           >
-            {Object.entries(SPEC_PRESETS).filter(([v]) => v !== "custom").map(([v, p]) => (
-              <option key={v} value={v}>{p.label}</option>
-            ))}
-          </OnePick>
-          {spec.K > 0 ? (
-            <label
-              className={`inline-flex items-center gap-1.5 text-xs ${draft?.available ? "text-gray-500" : "text-gray-400"}`}
-              title={draft?.available
-                ? "On: each step also runs the K draft forwards of the model's MTP stack (one token each). Off: the verify alone — a drafter that runs no forward on the GPU (n-gram / prompt lookup)."
-                : `Only the verify is counted: ${draft?.reason ?? "checking whether this model has a draft graph…"}`}
-            >
-              <input
-                id="infer-scaling-spec-draft"
-                type="checkbox"
-                className="accent-amber-500"
-                disabled={!draft?.available}
-                checked={!!draft?.available && countDraft}
-                onChange={(e) => setCountDraft(e.target.checked)}
-              />
-              Count draft cost (MTP stack)
-            </label>
+            <input
+              id="infer-scaling-spec-on"
+              type="checkbox"
+              className="accent-amber-500"
+              disabled={!draft?.available}
+              checked={!!draft?.available && specOn}
+              onChange={(e) => setSpecOn(e.target.checked)}
+            />
+            Spec decode (EAGLE)
+          </label>
+          {specOn && draft?.available ? (
+            <>
+              <OnePick
+                id="infer-scaling-spec-k"
+                label="Draft tokens K"
+                title="Draft tokens per step (K): the draft's forwards, and the verify's width K + 1."
+                value={specK}
+                onChange={(e) => setSpecK(Number(e.target.value))}
+              >
+                {SPEC_DRAFT_TOKENS.map((k) => <option key={k} value={k}>{k}</option>)}
+              </OnePick>
+              <OnePick
+                id="infer-scaling-spec-alpha"
+                label="Acceptance α"
+                title="The mean fraction of the K drafts the verify keeps. It moves only the tokens a step keeps (1 + α·K), not the step's time."
+                value={specAlpha}
+                onChange={(e) => setSpecAlpha(Number(e.target.value))}
+              >
+                {SPEC_ACCEPTANCE_RATES.map((a) => <option key={a} value={a}>{a}</option>)}
+              </OnePick>
+            </>
           ) : null}
         </div>
       </div>

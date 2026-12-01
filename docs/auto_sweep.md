@@ -493,11 +493,9 @@ head, router and grouped-GEMM shapes: at context 4096 and batch 8, 18 of its
 
 #### Ownership and the serving-law record
 
-- `SpeculativeDraft` owns the step composition (stacks, style, forwards,
-  tokens per forward). A parallel draft changes `tokens_per_forward` and
-  therefore its row keys; it goes through the same `point_keys` boundary. The
-  first implementation only publishes the recursive MTP style the Gallery
-  currently requests.
+- `SpeculativeDraft` owns the step composition (stacks, forwards, tokens per
+  forward). The draft has one form, EAGLE's: K forwards of one token each, so
+  its row keys are the same at every K.
 - `point_keys` remains the only key producer for verify rows, draft rows and
   the Kernel Bench plan. There is no “speculative key” helper and no consumer
   that rewrites a plain shape for K.
@@ -512,7 +510,7 @@ head, router and grouped-GEMM shapes: at context 4096 and batch 8, 18 of its
   adds a `PointMeasure` variant when its formula or launch weights differ.
   Recursive draft keys are shared across K, so the table does not copy the key
   table once per K.
-- The producer derives K=0 and every `FRONTIER_DRAFT_TOKENS` view from the
+- The producer derives K=0 and every `SPEC_DRAFT_TOKENS` view from the
   same live walks: backbone rows are read at `s_verify=K+1`, recursive draft
   rows at `s_query=1`, and `point_measures` writes the K-weighted formula.
   Acceptance rate and the two floors do not change keys and do not create

@@ -53,7 +53,7 @@ no entry; another view reads the points and their named records
 
 Each point's step is cached as a function of the two floors (`FloorForm`,
 the projection's own form of the law: `sol_law._FloorTerms`), and for a
-model with an MTP draft at every K of `FRONTIER_DRAFT_TOKENS` too —
+model with an MTP draft at every K of `SPEC_DRAFT_TOKENS` too —
 projected once when the entry is built (the warm builds it), one
 speculative law per layout with every K read off it by substitution. So
 the entry is keyed on the walk alone (`entry_key`): a view's floors, K and
@@ -126,9 +126,9 @@ from backend.inference.parallel_sweep import (
 from backend.inference.frontier import (POINT_DIMS, frontier_view,
                                        pareto_front as _pareto_front)
 from backend.inference.sweep_grid import (
-    FRONTIER_ACCEPTANCE_DEFAULT,
+    SPEC_ACCEPTANCE_DEFAULT,
     FRONTIER_BATCH_GRID,
-    FRONTIER_DRAFT_TOKENS,
+    SPEC_DRAFT_TOKENS,
     FRONTIER_MAX_GPUS,
     GALLERY_OUTPUT_TOKENS,
     GALLERY_SEQ_LENS,
@@ -192,10 +192,10 @@ class FrontierView(NamedTuple):
     comm_latency_us: float = COMM_LATENCY_US_DEFAULT
     launch_floor_us: float = LAUNCH_FLOOR_US_DEFAULT
     #: Speculative decoding with the model's MTP draft: K drafted tokens
-    #: per step (0 is plain decode; one of `FRONTIER_DRAFT_TOKENS`) kept at
+    #: per step (0 is plain decode; one of `SPEC_DRAFT_TOKENS`) kept at
     #: `acceptance_rate`. Read off the entry like the floors.
     draft_tokens: int = 0
-    acceptance_rate: float = FRONTIER_ACCEPTANCE_DEFAULT
+    acceptance_rate: float = SPEC_ACCEPTANCE_DEFAULT
 
     def walk_parts(self) -> List[Any]:
         """What a model's cached entry is priced under: not the floors —
@@ -340,7 +340,7 @@ def _layout_law(item: Tuple[str, List[str], float, dict, dict]) -> dict:
             spec = request.model_copy(update={
                 "speculative_draft_tokens": 1,
                 "speculative_draft": "recursive",
-                "acceptance_rate": FRONTIER_ACCEPTANCE_DEFAULT,
+                "acceptance_rate": SPEC_ACCEPTANCE_DEFAULT,
                 "selection_mode": "theoretical_only",
             })
             record = servingLawRecord(
@@ -418,7 +418,7 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                     outputTokens=GALLERY_OUTPUT_TOKENS, prefillBatches=1,
                     prefixCached=0, verifyWidth=draft_tokens + 1,
                     draftTokens=draft_tokens,
-                    acceptanceRate=FRONTIER_ACCEPTANCE_DEFAULT,
+                    acceptanceRate=SPEC_ACCEPTANCE_DEFAULT,
                     comm_latency_us=view.comm_latency_us,
                     launch_floor_us=view.launch_floor_us,
                     servedOnly=True, floorForms=True)
@@ -463,7 +463,7 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
         # A layout no card serves has no point a draft could extend; its K
         # projections are absent, not errors, and are not priced at all.
         if walked.get("speculative") and theory:
-            draftRecords = {str(k): walked for k in FRONTIER_DRAFT_TOKENS}
+            draftRecords = {str(k): walked for k in SPEC_DRAFT_TOKENS}
         else:
             draftRecords = {}
         for textK, draftRecord in draftRecords.items():

@@ -691,7 +691,7 @@ def phase_frame(inputs: PhaseInputs, *, phase: str, cache_len: float,
     }
     if draft_spec is not None:
         d = draft_spec
-        note_detail += (f" Draft counted: {d.style.value}, {d.forwards} MTP "
+        note_detail += (f" Draft counted: {d.forwards} MTP "
                         f"forward(s) × {d.tokens_per_forward} tok/seq.")
         flops_formula = {
             "symbolic": flops_formula["symbolic"]

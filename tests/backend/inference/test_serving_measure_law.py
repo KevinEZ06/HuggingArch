@@ -24,7 +24,7 @@ from backend.inference.parallel_config import ParallelConfig
 from backend.inference.parallel_sweep import class_cards
 from backend.inference.sweep_grid import (
     FRONTIER_BATCH_GRID,
-    FRONTIER_DRAFT_TOKENS,
+    SPEC_DRAFT_TOKENS,
     GALLERY_SEQ_LENS,
 )
 from backend.inference.serving_view import servingLawPointView
@@ -224,7 +224,7 @@ def test_a_stored_k1_measure_is_the_direct_speculative_walk():
     table = record["phases"]["decode"]["measurePoints"]
     assert table["schema"] == "measure-points-v8"
     ks = {int(point["draftTokens"]) for point in table["points"]}
-    assert ks == {0, *FRONTIER_DRAFT_TOKENS}
+    assert ks == {0, *SPEC_DRAFT_TOKENS}
     stored = servingMeasurePoint(
         record, card=Card.of("H100-SXM"), context=1024, batch=1,
         draft_tokens=1)
@@ -330,12 +330,12 @@ def test_stored_measure_points_are_point_keys_after_json():
                 if draftCeiling > 0:
                     expected |= {
                         (int(fact["context"]), int(item["decode_batch_size"]), k)
-                        for k in FRONTIER_DRAFT_TOKENS
+                        for k in SPEC_DRAFT_TOKENS
                         for item in FRONTIER_BATCH_GRID
                         if item["decode_batch_size"] is not None
                         and int(item["decode_batch_size"]) <= draftCeiling
                     } | {(int(fact["context"]), max_batch_rung(draftCeiling), k)
-                         for k in FRONTIER_DRAFT_TOKENS}
+                         for k in SPEC_DRAFT_TOKENS}
             missing = expected - publicPoints
             assert not missing, (model, fact["gpu_sku"], fact["context"],
                                  sorted(missing))

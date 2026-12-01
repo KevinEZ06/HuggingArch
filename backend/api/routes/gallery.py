@@ -18,8 +18,8 @@ from backend.api.gallery_frontier import (FrontierView, build_frontier,
 from backend.inference.defaults import (COMM_LATENCY_US_DEFAULT,
                                         GPU_MEMORY_FRACTION_DEFAULT,
                                         LAUNCH_FLOOR_US_DEFAULT)
-from backend.inference.sweep_grid import (FRONTIER_ACCEPTANCE_DEFAULT,
-                                          FRONTIER_DRAFT_TOKENS, GALLERY_GPUS,
+from backend.inference.sweep_grid import (SPEC_ACCEPTANCE_DEFAULT,
+                                          SPEC_DRAFT_TOKENS, GALLERY_GPUS,
                                           GALLERY_LANDING_GPU, GALLERY_SEQ_LENS)
 from .._app import app
 from backend.measure.scope import make_key
@@ -61,7 +61,7 @@ async def gallery_frontier(
         launch_floor_us: float = Query(LAUNCH_FLOOR_US_DEFAULT, ge=0.0,
                                        le=1000.0),
         draft_tokens: int = 0,
-        acceptance_rate: float = Query(FRONTIER_ACCEPTANCE_DEFAULT, gt=0.0,
+        acceptance_rate: float = Query(SPEC_ACCEPTANCE_DEFAULT, gt=0.0,
                                        le=1.0),
         priority: str = "",
         have_tag: int = 0,
@@ -75,7 +75,7 @@ async def gallery_frontier(
     (`defaults`), as the estimate takes them. Each model's frontier is
     cached on its spec and this view (`FrontierView`); the warm fills the
     defaults' (``python -m backend.warm_caches``). `draft_tokens` K > 0 (one
-    of `FRONTIER_DRAFT_TOKENS`) reads the speculative view of the same
+    of `SPEC_DRAFT_TOKENS`) reads the speculative view of the same
     entry: the MTP draft's K tokens kept at `acceptance_rate`; a model with
     no MTP draft draws nothing there and says why.
 
@@ -89,9 +89,9 @@ async def gallery_frontier(
         raise HTTPException(
             400, f"the gallery frontier covers {', '.join(GALLERY_GPUS)}; "
                  f"got {gpu_sku!r}")
-    if draft_tokens and draft_tokens not in FRONTIER_DRAFT_TOKENS:
+    if draft_tokens and draft_tokens not in SPEC_DRAFT_TOKENS:
         raise HTTPException(
-            400, f"draft_tokens is 0 or one of {list(FRONTIER_DRAFT_TOKENS)}, "
+            400, f"draft_tokens is 0 or one of {list(SPEC_DRAFT_TOKENS)}, "
                  f"got {draft_tokens}")
     view = FrontierView(gpu_sku, float(gpu_memory_fraction),
                         float(comm_latency_us), float(launch_floor_us),

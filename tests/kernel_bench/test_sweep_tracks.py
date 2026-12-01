@@ -548,12 +548,12 @@ MIMO = "XiaomiMiMo/MiMo-7B-RL"     # dense, with an MTP stack
 SPEC_SEQS = [1024, 16384]
 
 
-@pytest.mark.regression          # four Scaling sweeps and a routine plan
+@pytest.mark.regression          # five Scaling sweeps and a routine plan
 class TestThePlanCoversScalingSpeculation(unittest.TestCase):
-    """Every speculative preset the Scaling panel offers asks for decode
-    keys at its verify width (K + 1). The routine plan, built from
-    `ROUTINE_TRACKS` alone (no width handed in by the caller), plans every
-    one of them."""
+    """Every draft length K the Scaling panel offers asks for decode keys
+    at its verify width (K + 1), and for the EAGLE draft's one-token
+    forwards. The routine plan, built from `ROUTINE_TRACKS` alone (no width
+    handed in by the caller), plans every one of them."""
 
     @classmethod
     def setUpClass(cls):
@@ -562,24 +562,27 @@ class TestThePlanCoversScalingSpeculation(unittest.TestCase):
         from backend.inference.capacity import sweep_points
         from backend.inference.parallel_config import ParallelConfig
         from backend.inference.sweep_grid import (
-            ROUTINE_BATCH_GRID, ROUTINE_OUTPUT_TOKENS, SPEC_PRESETS,
+            ROUTINE_BATCH_GRID, ROUTINE_OUTPUT_TOKENS,
+            SPEC_ACCEPTANCE_DEFAULT, SPEC_DRAFT_TOKENS,
         )
         from backend.measure.auto_sweep import PointMeasure
         from kernel_bench.sweep import build_sweep_jobs
         cls.demand: Dict[str, Set[Tuple[str, ...]]] = {}
-        for name, preset in SPEC_PRESETS.items():
+        for k in (0, *SPEC_DRAFT_TOKENS):
             req = InferenceEstimateSweepRequest(
                 model_id=MIMO, gpu_sku=CARD, parallel={},
                 gpu_memory_fraction=0.9,
                 avg_output_tokens=ROUTINE_OUTPUT_TOKENS, seq_lens=SPEC_SEQS,
                 batch_grid=[BatchPoint(**bp) for bp in ROUTINE_BATCH_GRID],
-                speculative_draft_tokens=int(preset["K"]),
-                acceptance_rate=float(preset["alpha"]), selection_mode="latest")
+                speculative_draft_tokens=k,
+                acceptance_rate=SPEC_ACCEPTANCE_DEFAULT if k else 1.0,
+                speculative_draft="recursive" if k else None,
+                selection_mode="latest")
             env = resolve_estimate_environment(req)
             plan, walked = sweep_points(
                 seq_lens=SPEC_SEQS,
                 batch_grid=[bp.model_dump() for bp in req.batch_grid], **env)
-            keys = cls.demand.setdefault(name, set())
+            keys = cls.demand.setdefault(k, set())
             for pts in plan.shape(walked).values():
                 for pt in pts:
                     m = ((pt or {}).get("measures") or {}).get("decode")
@@ -595,21 +598,20 @@ class TestThePlanCoversScalingSpeculation(unittest.TestCase):
             resolved=resolve_snapshot(MIMO))
         cls.supply = {_key(j) for j in jobs}
 
-    def test_every_preset_is_planned(self):
-        from backend.inference.sweep_grid import SPEC_PRESETS
-        for name in SPEC_PRESETS:
-            with self.subTest(preset=name):
-                self.assertTrue(self.demand[name])
-                self.assertEqual(sorted(self.demand[name] - self.supply), [])
+    def test_every_draft_length_is_planned(self):
+        for k, demand in self.demand.items():
+            with self.subTest(draft_tokens=k):
+                self.assertTrue(demand)
+                self.assertEqual(sorted(demand - self.supply), [])
 
-    def test_the_presets_ask_for_different_widths(self):
-        """The presets are not one key set restated: each widens the query
-        block (s_query = K + 1) of the attention it verifies with."""
-        from backend.inference.sweep_grid import SPEC_PRESETS
-        for name, preset in SPEC_PRESETS.items():
-            widths = {json.loads(k[1])["s_query"] for k in self.demand[name]
-                      if k[0] == "gqa_attention"}
-            self.assertEqual(widths, {int(preset["K"]) + 1}, name)
+    def test_the_draft_lengths_ask_for_different_widths(self):
+        """The draft lengths are not one key set restated: each widens the
+        query block (s_query = K + 1) of the attention it verifies with; the
+        EAGLE draft's forwards add one-token queries beside it."""
+        for k, demand in self.demand.items():
+            widths = {json.loads(key[1])["s_query"] for key in demand
+                      if key[0] == "gqa_attention"}
+            self.assertEqual(widths, {1, k + 1}, k)
 
 
 if __name__ == "__main__":

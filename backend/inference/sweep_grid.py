@@ -53,25 +53,25 @@ ROUTINE_OUTPUT_TOKENS: int = 256
 # preparation cheap.
 GALLERY_OUTPUT_TOKENS: int = 256
 
-# Speculative-decoding presets: K draft tokens per step at acceptance rate α.
-# The target verifies K + 1 positions (`phases.Speculation`); K = 0 is plain
-# autoregressive decode. The one declaration: the Scaling tracks plan these,
-# `/inference/defaults` serves them as `spec_decode_presets`, and
-# web/src/compare.ts `SPEC_PRESETS` mirrors them (with the UI labels), pinned
-# by tests/backend/inference/test_sweep_grid.py; its `custom` entry is the
-# seed of a free-form input, not a preset.
-# The acceptance rates are literature estimates, not measurements of any
-# particular checkpoint — they shape a first-order decode speedup:
-#   mtp    — DeepSeek-V3's native multi-token-prediction head (one MTP
-#            layer ⇒ K=1; acceptance ≈ 0.85 per the v3 tech report).
-#   medusa — Medusa(-2) heads, K=4; published acceptance ≈ 0.6.
-#   eagle  — EAGLE, K=5; published acceptance ≈ 0.7.
-SPEC_PRESETS: Dict[str, Dict[str, float]] = {
-    "none": {"K": 0, "alpha": 1.0},
-    "mtp": {"K": 1, "alpha": 0.85},
-    "medusa": {"K": 4, "alpha": 0.6},
-    "eagle": {"K": 5, "alpha": 0.7},
-}
+# Speculative decoding, the one form every page and track prices: an
+# EAGLE-style draft (`speculative_draft.SpeculativeDraft` — the model's own MTP
+# stack, K forwards of one token each; vLLM's MTP proposer runs the same way,
+# and EAGLE serves one head or several by the same recursion) proposes K
+# tokens, and the target verifies them in one forward over K + 1 positions
+# (`phases.Speculation`); K = 0 is plain autoregressive decode.
+# `SPEC_DRAFT_TOKENS` are the K the Gallery and the Scaling panel offer — K + 1
+# a power of two, so the verify spans 2, 4, 8, 16 positions — and the decode
+# track Kernel Bench measures; the Inference page takes any K. Every K of one
+# entry is the same walk, the width a symbol of it, read off by substitution
+# (`capacity.CapacitySweepPlan`'s `s_verifies`). Acceptance moves only the
+# tokens a step keeps, so any rate reads the same entry: `SPEC_ACCEPTANCE_RATES`
+# are the rates the two pages offer, 0.8 the default — DeepSeek-V3 reports
+# 85–90% for its first MTP token, and later draft positions accept less.
+# web/src/gallery/axes.json carries them to the web (`gallery_axes`), so no
+# page restates them.
+SPEC_DRAFT_TOKENS: Tuple[int, ...] = (1, 3, 7, 15)
+SPEC_ACCEPTANCE_RATES: Tuple[float, ...] = (0.6, 0.7, 0.8, 0.9)
+SPEC_ACCEPTANCE_DEFAULT: float = 0.8
 
 # Per-phase batch grid. "max" is a sentinel the capacity layer binds: prefill
 # -1 → the prefill cap, decode None → the KV-bound max_batch.
@@ -152,22 +152,6 @@ SCALING_BATCH_GRID: List[Dict[str, Any]] = [
       for batch in SCALING_DECODE_LADDER),
     {"key": "max", "prefill_batch_size": 1, "decode_batch_size": None},
 ]
-
-# The frontier's speculative-decoding view, for a model with an MTP draft
-# (`speculative_draft.SpeculativeDraft`): the draft lengths K its entry is
-# priced at when it is built (each a verify of K + 1 positions plus K
-# one-token draft forwards; one sweep of the layout over every K's verify
-# width, one walk — every speculative width is the same walk, the width a
-# symbol of it — and each K's points read off it by substitution,
-# `capacity.CapacitySweepPlan`'s `s_verifies`) — K + 1 a power of two, so
-# the verify spans 2, 4, 8, 16 positions — and the acceptance rates
-# the page offers — acceptance moves only the tokens a step keeps
-# (`phases.Speculation`), so any rate reads the same entry. 0.8 is the
-# default: DeepSeek-V3 reports 85–90% for its first MTP token, and later
-# draft positions accept less.
-FRONTIER_DRAFT_TOKENS: Tuple[int, ...] = (1, 3, 7, 15)
-FRONTIER_ACCEPTANCE_RATES: Tuple[float, ...] = (0.6, 0.7, 0.8, 0.9)
-FRONTIER_ACCEPTANCE_DEFAULT: float = 0.8
 
 
 def batch_point(key: str) -> Dict[str, Any]:
@@ -274,7 +258,7 @@ class TrackSpec:
 ROUTINE_TRACKS: Tuple[TrackSpec, ...] = (
     TrackSpec("prefill", "prefill", tuple(bp["key"] for bp in ROUTINE_BATCH_GRID)),
     TrackSpec("decode", "decode", tuple(bp["key"] for bp in ROUTINE_BATCH_GRID),
-              draft_tokens=tuple(sorted({int(p["K"]) for p in SPEC_PRESETS.values()}))),
+              draft_tokens=(0, *SPEC_DRAFT_TOKENS)),
 )
 
 #: The gallery decode Pareto: every per-GPU decode batch of

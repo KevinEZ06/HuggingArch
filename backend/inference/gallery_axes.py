@@ -12,9 +12,9 @@ from typing import Any, Dict, List
 
 from backend.inference.sweep_grid import (
     AUDIT_PARALLEL,
-    FRONTIER_ACCEPTANCE_DEFAULT,
-    FRONTIER_ACCEPTANCE_RATES,
-    FRONTIER_DRAFT_TOKENS,
+    SPEC_ACCEPTANCE_DEFAULT,
+    SPEC_ACCEPTANCE_RATES,
+    SPEC_DRAFT_TOKENS,
     GALLERY_GPUS,
     GALLERY_LANDING_GPU,
     GALLERY_PARALLEL_PRESETS,
@@ -43,9 +43,9 @@ def axes_payload() -> Dict[str, Any]:
     return {
         "landing_gpu": GALLERY_LANDING_GPU,
         "gpus": list(GALLERY_GPUS),
-        "draft_tokens": list(FRONTIER_DRAFT_TOKENS),
-        "acceptance_rates": list(FRONTIER_ACCEPTANCE_RATES),
-        "acceptance_default": FRONTIER_ACCEPTANCE_DEFAULT,
+        "draft_tokens": list(SPEC_DRAFT_TOKENS),
+        "acceptance_rates": list(SPEC_ACCEPTANCE_RATES),
+        "acceptance_default": SPEC_ACCEPTANCE_DEFAULT,
         "parallel_presets": presets,
         "audit_parallel": dict(AUDIT_PARALLEL),
     }

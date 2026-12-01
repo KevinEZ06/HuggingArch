@@ -27,9 +27,9 @@ import pytest
 
 from backend.arch.eval.precision import presets as precision_presets
 from backend.inference.defaults import COMM_LATENCY_US_DEFAULT, LAUNCH_FLOOR_US_DEFAULT
-from backend.inference.sweep_grid import (FRONTIER_ACCEPTANCE_DEFAULT,
-                                          FRONTIER_ACCEPTANCE_RATES,
-                                          FRONTIER_DRAFT_TOKENS, SCALING_CONTEXTS,
+from backend.inference.sweep_grid import (SPEC_ACCEPTANCE_DEFAULT,
+                                          SPEC_ACCEPTANCE_RATES,
+                                          SPEC_DRAFT_TOKENS, SCALING_CONTEXTS,
                                           SCALING_DEGREES)
 from tests.frontend.test_playground_frontend import (
     _DIST, _ensure_built, _serve_dist, AGENTS)
@@ -490,7 +490,7 @@ class Session:
             "/inference/legal-cp": {"legal_cp_degrees": [1, 2, 4, 8, 16, 32, 64, 128]},
             "/inference/speculative-draft": {
                 "available": True, "unavailable_reason": None,
-                "draft_stacks": ["mtp"], "styles": ["recursive", "parallel"]},
+                "draft_stacks": ["mtp"]},
             "/inference/estimate": estimate,
             "/inference/parallel-shape": {"cluster_size": 8, "per_stage_size": 8, "errors": []},
             # The deployment a link that states none opens at: one GPU, as
@@ -694,82 +694,90 @@ def test_inference_cp_reset_to_one_is_announced_with_the_reason(browser_base):
     s.assert_clean()
 
 
-def test_inference_draft_cost_is_unavailable_with_the_reason(browser_base):
-    """A model with no draft graph: "Count draft cost" is disabled and says
-    why in the backend's words."""
+def test_inference_speculation_is_unavailable_with_the_reason(browser_base):
+    """A model with no draft graph: the speculative toggle is disabled and
+    says why in the backend's words."""
     reason = ("this model declares no MTP stack (`aux_kind: mtp`), so there "
               "is no draft graph to price")
     browser, base = browser_base
     s = Session(browser, base, overrides={
         "/inference/speculative-draft": {
             "available": False, "unavailable_reason": reason,
-            "draft_stacks": [], "styles": ["recursive", "parallel"]}})
+            "draft_stacks": []}})
     s.goto("/inference.html")
     assert s.wait_for(lambda: s.count("/inference/speculative-draft") >= 1)
-    s.page.wait_for_selector("#infer-spec-draft-reason", state="attached", timeout=15000)
-    assert s.page.eval_on_selector("#infer-spec-draft-on", "el => el.disabled") is True
-    shown = s.page.eval_on_selector("#infer-spec-draft-reason", "el => el.textContent")
+    s.page.wait_for_selector("#infer-spec-reason", state="attached", timeout=15000)
+    assert s.page.eval_on_selector("#infer-spec-on", "el => el.disabled") is True
+    shown = s.page.eval_on_selector("#infer-spec-reason", "el => el.textContent")
     assert reason in shown
     s.assert_clean()
 
 
-def test_inference_draft_cost_reaches_estimate_and_shows_its_term(browser_base):
-    """Ticking "Count draft cost" and picking DFlash sends the style with the
-    estimate; the decode tab shows the draft's own term from the response."""
+def test_inference_speculation_reaches_estimate_and_shows_the_draft(browser_base):
+    """Speculative decoding is the one EAGLE form: turning it on sends K, α
+    and the draft with the estimate; the decode tab shows the draft's own
+    term from the response."""
     estimate = _fixture("estimate_deepseek_v3_b200.json")
     decode = estimate["phases"]["decode"]
     draft_rows = estimate["per_op_timing_decode"][:3]
     draft = {
-        "style": "parallel", "stacks": ["mtp"], "draft_tokens": 3, "forwards": 1,
-        "tokens_per_forward": 3, "flops_per_step": 1e9, "total_bytes": 1e8,
+        "stacks": ["mtp"], "draft_tokens": 3, "forwards": 3,
+        "tokens_per_forward": 1, "flops_per_step": 1e9, "total_bytes": 1e8,
         "t_sol_s": 0.001, "t_measured_s": 0.001, "t_sol_share": 0.042,
-        "formula": {"symbolic": "1 draft forward × K tokens/seq through the MTP stack",
-                    "substituted": "1 × 1.000e-03 s = 1.000e-03 s"},
+        "formula": {"symbolic": "K draft forwards × 1 token/seq, each through the MTP stack",
+                    "substituted": "3 × 3.333e-04 s = 1.000e-03 s"},
     }
     estimate = {**estimate, "per_op_timing_draft": draft_rows,
                 "phases": {**estimate["phases"],
                            "decode": {**decode, "speculative_draft": draft}}}
     browser, base = browser_base
     s = Session(browser, base, overrides={"/inference/estimate": estimate})
-    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&spec_mode=custom&spec_drafts=3")
-    assert s.wait_for(lambda: s.count("/inference/speculative-draft") >= 1)
-    assert s.requests["/inference/speculative-draft"][-1]["query"]["speculative_draft_tokens"] == "3"
+    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&spec_drafts=3")
+    # The Scaling panel asks too, at its own K: the plan card's ask is the one at 3.
+    assert s.wait_for(lambda: any(
+        r["query"].get("speculative_draft_tokens") == "3"
+        for r in s.requests.get("/inference/speculative-draft", [])))
     s.page.click("summary:has-text('Workload')")
-    s.page.wait_for_selector("#infer-spec-draft-on:not([disabled])", timeout=15000)
-    s.page.check("#infer-spec-draft-on")
-    s.page.select_option("#infer-spec-draft-style", "parallel")
-    before = s.count("/inference/estimate")
-    s.page.click("[data-action=run-estimate]")
-    assert s.wait_for(lambda: s.count("/inference/estimate") > before)
-    assert s.requests["/inference/estimate"][-1]["body"]["speculative_draft"] == "parallel"
-    assert s.requests["/inference/estimate"][-1]["body"]["speculative_draft_tokens"] == 3
-    s.page.wait_for_selector("#infer-phase-draft", timeout=15000)
-    row = s.page.text_content("#infer-phase-draft")
-    assert "parallel draft" in row and "1 × 3 tok/seq" in row and "4.2% of step" in row
-    assert s.page.locator("#infer-phase-draft-breakdown").count() == 1
-    s.assert_clean()
-
-
-def test_inference_old_window_links_load_in_their_saved_meaning(browser_base):
-    """A link saved when K was the verify window (`spec_k`, draft tokens + 1)
-    prices the step it did: `spec_k=4` loads as 3 draft tokens, and the next
-    write replaces the retired key with `spec_drafts`. A preset is named, not
-    numbered: the MTP preset drafts one token."""
-    browser, base = browser_base
-    s = Session(browser, base)
-    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&spec_mode=custom&spec_k=4")
-    assert s.wait_for(lambda: s.count("/inference/speculative-draft") >= 1)
-    assert s.requests["/inference/speculative-draft"][-1]["query"]["speculative_draft_tokens"] == "3"
-    s.page.click("summary:has-text('Workload')")
-    assert s.page.input_value("#infer-spec-K") == "3"
-    assert s.wait_for(lambda: "spec_drafts=3" in s.page.evaluate("location.hash"))
-    assert "spec_k=" not in s.page.evaluate("location.hash")
-    s.page.select_option("#infer-spec-mode", "mtp")
+    s.page.wait_for_selector("#infer-spec-on:not([disabled])", timeout=15000)
+    s.page.check("#infer-spec-on")
+    s.page.fill("#infer-spec-alpha", "0.7")
     before = s.count("/inference/estimate")
     s.page.click("[data-action=run-estimate]")
     assert s.wait_for(lambda: s.count("/inference/estimate") > before)
     body = s.requests["/inference/estimate"][-1]["body"]
-    assert body["speculative_draft_tokens"] == 1 and body["acceptance_rate"] == 0.85, body
+    assert body["speculative_draft"] == "recursive", body
+    assert body["speculative_draft_tokens"] == 3 and body["acceptance_rate"] == 0.7, body
+    s.page.wait_for_selector("#infer-phase-draft", timeout=15000)
+    row = s.page.text_content("#infer-phase-draft")
+    assert "EAGLE" in row and "3 × 1 tok/seq" in row and "4.2% of step" in row
+    assert s.page.locator("#infer-phase-draft-breakdown").count() == 1
+    s.assert_clean()
+
+
+def test_inference_old_links_load_in_their_saved_meaning(browser_base):
+    """A link saved when K was the verify window (`spec_k`, draft tokens + 1)
+    prices the step it did: `spec_k=4` loads as 3 draft tokens, and the next
+    write replaces the retired key with `spec_drafts`. A retired preset name
+    (`spec_mode=medusa`) is the one form, on, at the K and α saved beside it."""
+    browser, base = browser_base
+    s = Session(browser, base)
+    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&spec_mode=medusa&spec_k=4&spec_alpha=0.6")
+    # The Scaling panel asks too, at its own K: the plan card's ask is the one at 3.
+    assert s.wait_for(lambda: any(
+        r["query"].get("speculative_draft_tokens") == "3"
+        for r in s.requests.get("/inference/speculative-draft", [])))
+    s.page.click("summary:has-text('Workload')")
+    s.page.wait_for_selector("#infer-spec-K", timeout=15000)
+    assert s.page.input_value("#infer-spec-K") == "3"
+    assert s.wait_for(lambda: "spec_drafts=3" in s.page.evaluate("location.hash"))
+    assert "spec_k=" not in s.page.evaluate("location.hash")
+    assert "spec_mode=eagle" in s.page.evaluate("location.hash")
+    before = s.count("/inference/estimate")
+    s.page.click("[data-action=run-estimate]")
+    assert s.wait_for(lambda: s.count("/inference/estimate") > before)
+    body = s.requests["/inference/estimate"][-1]["body"]
+    assert body["speculative_draft_tokens"] == 3 and body["acceptance_rate"] == 0.6, body
+    assert body["speculative_draft"] == "recursive", body
     assert "speculative_window" not in body
     s.assert_clean()
 
@@ -1872,23 +1880,23 @@ def test_gallery_speculative_switch_reasks_the_frontier_under_its_draft(browser_
     s.page.check("#g-spec-on")
     assert s.wait_for(lambda: s.count("/gallery/frontier") > before)
     q = s.requests["/gallery/frontier"][-1]["query"]
-    assert int(q["draft_tokens"]) == FRONTIER_DRAFT_TOKENS[0]
-    assert float(q["acceptance_rate"]) == FRONTIER_ACCEPTANCE_DEFAULT
+    assert int(q["draft_tokens"]) == SPEC_DRAFT_TOKENS[0]
+    assert float(q["acceptance_rate"]) == SPEC_ACCEPTANCE_DEFAULT
     s.page.wait_for_selector("#g-front-no-draft", timeout=15000)
     assert "DeepSeek-V3.2" in s.page.inner_text("#g-front-no-draft")
     errors = s.page.inner_text("#g-front-draft-errors")
     assert "TP8" in errors and "verify refused" in errors
     assert "RDMA hop latency" in s.page.inner_text("#g-front-footnote")
     before = s.count("/gallery/frontier")
-    s.page.select_option("#g-spec-k", str(FRONTIER_DRAFT_TOKENS[-1]))
+    s.page.select_option("#g-spec-k", str(SPEC_DRAFT_TOKENS[-1]))
     assert s.wait_for(lambda: s.count("/gallery/frontier") > before)
     assert int(s.requests["/gallery/frontier"][-1]["query"]["draft_tokens"]) == (
-        FRONTIER_DRAFT_TOKENS[-1])
+        SPEC_DRAFT_TOKENS[-1])
     before = s.count("/gallery/frontier")
-    s.page.select_option("#g-spec-alpha", str(FRONTIER_ACCEPTANCE_RATES[0]))
+    s.page.select_option("#g-spec-alpha", str(SPEC_ACCEPTANCE_RATES[0]))
     assert s.wait_for(lambda: s.count("/gallery/frontier") > before)
     assert float(s.requests["/gallery/frontier"][-1]["query"]["acceptance_rate"]) == (
-        FRONTIER_ACCEPTANCE_RATES[0])
+        SPEC_ACCEPTANCE_RATES[0])
     before = s.count("/gallery/frontier")
     s.page.uncheck("#g-spec-on")
     assert s.wait_for(lambda: s.count("/gallery/frontier") > before)

@@ -464,8 +464,9 @@ class CapacityKnobs:
     #: as the symbol `rho`; 1 is balanced routing, and the response says
     #: it is an assumption (`assumptions.deployment_assumptions`).
     ep_load_factor: float = 1.0
-    #: Count the speculative draft's forwards in the decode step, in this
-    #: style (`speculative_draft.DraftStyle`); None prices the verify alone.
+    #: Count the speculative draft's forwards in the decode step: "recursive"
+    #: is the one draft form (`speculative_draft.SpeculativeDraft`, EAGLE's
+    #: K one-token forwards); None prices the verify alone.
     speculative_draft: Optional[str] = None
     include_aux_weights: bool = False
     #: Keep the weights the spec declares a framework can hold in host
@@ -1578,7 +1579,7 @@ def _capacity_preparation(
     # beside the backbone's: the request's cache scope.
     draft = (
         SpeculativeDraft.of(
-            analysis.program, style=knobs.speculative_draft,
+            analysis.program,
             draft_tokens=Speculation.verifying(knobs.s_verify).draft_tokens)
         if knobs.speculative_draft else None)
     cache_scope = (analysis.program.included_stack_names() if draft is None

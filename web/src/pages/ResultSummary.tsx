@@ -216,7 +216,6 @@ export type CommPhase = {
 };
 
 export type SpeculativeDraftTerm = {
-  style: "recursive" | "parallel";
   stacks: string[];
   draft_tokens: number;
   forwards: number;

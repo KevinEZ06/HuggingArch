@@ -51,7 +51,7 @@ from .serving_view import servingCapacityView
 from backend.code_trace.memo import memoize
 from .sweep_grid import (
     FRONTIER_BATCH_GRID,
-    FRONTIER_DRAFT_TOKENS,
+    SPEC_DRAFT_TOKENS,
     GALLERY_SEQ_LENS,
 )
 from .batch_sweep import point_measures
@@ -840,7 +840,7 @@ def _measurePointTables(pending: Any, preparation: Any,
                    if key != "speculative_draft"}
     if speculative and "speculative_draft" not in draft_phase:
         raise ValueError("the walked decode phase does not state its draft")
-    ks = (0, *FRONTIER_DRAFT_TOKENS) if speculative else (0,)
+    ks = (0, *SPEC_DRAFT_TOKENS) if speculative else (0,)
     for context in contexts:
         for k in ks:
             facts = {(str(fact["gpu_sku"]), int(fact["context"])): fact

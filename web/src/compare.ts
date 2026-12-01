@@ -1,5 +1,6 @@
 /** Sweep/compare hash. Keys match url-state.js (`sub`/`m`/`s`), not DOM ids. */
 
+import axes from "./gallery/axes.json";
 import type { Parallel } from "./parallel";
 import { withoutRetiredPrecision } from "./precision";
 import type { Estimate, PhaseMetrics } from "./pages/ResultSummary";
@@ -181,7 +182,7 @@ export const SWEEP_SECTION_KEYS = {
     "prefix_cached_tokens",
     "prefill_chunk_size",
     "speculative_mode", "speculative_draft_tokens", "acceptance_rate",
-    "speculative_draft", "include_aux_weights", "host_offload",
+    "include_aux_weights", "host_offload",
   ],
 } as const;
 
@@ -259,19 +260,25 @@ export const SWEEP_OUTPUT_TOKENS = 256;
 /** vLLM V1 / SGLang default chunked-prefill token budget. 0 = unchunked. */
 export const DEFAULT_PREFILL_CHUNK_SIZE = 8192;
 
-/** Speculative-decoding presets: K drafted tokens per step and acceptance
- *  rate α. The target verifies K + 1 positions (the last accepted token plus
- *  the drafts); K = 0 is plain autoregressive decode. Mirrors
- *  `backend.inference.sweep_grid.SPEC_PRESETS` (the presets Kernel Bench
- *  plans), pinned by tests/backend/inference/test_sweep_grid.py; `custom`
- *  seeds the free-form input and is no preset. */
-export const SPEC_PRESETS: Record<string, { K: number; alpha: number; label: string }> = {
-  none: { K: 0, alpha: 1, label: "None (plain AR)" },
-  mtp: { K: 1, alpha: 0.85, label: "MTP (K=1 draft token, α=0.85)" },
-  medusa: { K: 4, alpha: 0.6, label: "Medusa (K=4 draft tokens, α=0.6)" },
-  eagle: { K: 5, alpha: 0.7, label: "EAGLE (K=5 draft tokens, α=0.7)" },
-  custom: { K: 4, alpha: 0.65, label: "Custom…" },
-};
+/** Speculative decoding has one form: an EAGLE-style draft (the model's own
+ *  MTP stack, K forwards of one token each) proposes K tokens and the target
+ *  verifies them in one forward over K + 1 positions, keeping 1 + α·K tokens
+ *  per step. The K and α the Gallery and the Scaling panel offer are
+ *  `backend.inference.sweep_grid`'s, carried here by the generated axes; the
+ *  Inference page takes any K and α. */
+export const SPEC_DRAFT_TOKENS: readonly number[] = axes.draft_tokens;
+export const SPEC_ACCEPTANCE_RATES: readonly number[] = axes.acceptance_rates;
+export const SPEC_ACCEPTANCE_DEFAULT: number = axes.acceptance_default;
+
+/** The speculative fields of a request: K drafts at acceptance α with the
+ *  draft's forwards counted, or nothing — plain decode — at K = 0. */
+export function specRequestFields(k: number, alpha: number): Pick<
+  EstimateCfgFields, "speculative_draft_tokens" | "acceptance_rate" | "speculative_draft"
+> {
+  return k > 0
+    ? { speculative_draft_tokens: k, acceptance_rate: alpha, speculative_draft: "recursive" }
+    : {};
+}
 
 /** The /inference/estimate request fields a deployment config determines. */
 export type EstimateCfgFields = {
@@ -288,18 +295,11 @@ export type EstimateCfgFields = {
   prefill_chunk_size?: number;
   speculative_draft_tokens?: number;
   acceptance_rate?: number;
-  speculative_draft?: SpecDraftStyle;
+  /** Counts the draft's forwards: the one draft form, EAGLE's. */
+  speculative_draft?: "recursive";
   include_aux_weights?: boolean;
   host_offload?: boolean;
 };
-
-/** How the draft produces its tokens when its cost is counted: EAGLE-style
- *  recursive single-token forwards, or one DFlash-style parallel forward. */
-export type SpecDraftStyle = "recursive" | "parallel";
-
-export function specDraftStyle(v: unknown): SpecDraftStyle | undefined {
-  return v === "recursive" || v === "parallel" ? v : undefined;
-}
 
 export type SweepRequestBody = EstimateCfgFields & {
   model_id: string;
@@ -499,16 +499,14 @@ export function estimateCfgFields(cfg: SweepCfg): EstimateCfgFields {
   if (prefix !== undefined) body.prefix_cached_tokens = prefix;
   const chunk = numFieldVal(cfg.prefill_chunk_size);
   if (chunk !== undefined) body.prefill_chunk_size = chunk;
+  // Speculative decoding is on unless the mode says "none" (an older link's
+  // preset name — mtp / medusa / eagle / custom — is the one form, and it
+  // carries its K and α beside it).
   const specMode = strField(cfg.speculative_mode);
-  if (specMode) {
-    const preset = SPEC_PRESETS[specMode] || SPEC_PRESETS.none;
-    const k = specMode === "custom" ? numFieldVal(cfg.speculative_draft_tokens) : preset.K;
-    const alpha = specMode === "custom" ? numFieldVal(cfg.acceptance_rate) : preset.alpha;
-    if (k !== undefined) body.speculative_draft_tokens = k;
-    if (alpha !== undefined) body.acceptance_rate = alpha;
+  const k = numFieldVal(cfg.speculative_draft_tokens);
+  if (specMode && specMode !== "none" && k !== undefined) {
+    Object.assign(body, specRequestFields(k, numFieldVal(cfg.acceptance_rate) ?? SPEC_ACCEPTANCE_DEFAULT));
   }
-  const draft = specDraftStyle(cfg.speculative_draft);
-  if (draft) body.speculative_draft = draft;
   if (typeof cfg.include_aux_weights === "boolean") {
     body.include_aux_weights = cfg.include_aux_weights;
   }

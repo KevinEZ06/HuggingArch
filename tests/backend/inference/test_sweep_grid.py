@@ -15,8 +15,9 @@ from backend.inference.sweep_grid import (
     GALLERY_SEQ_LENS,
     ROUTINE_OUTPUT_TOKENS,
     ROUTINE_SEQ_LENS,
+    ROUTINE_TRACKS,
     SCALING_BATCH_GRID,
-    SPEC_PRESETS,
+    SPEC_DRAFT_TOKENS,
 )
 
 _WEB = pathlib.Path(__file__).resolve().parents[3] / "web" / "src"
@@ -68,22 +69,16 @@ def test_serving_prefill_stays_at_one_request():
         1, 8, 16, 32, 64, 128, 256, 512, 1024, None]
 
 
-def _spec_presets(ts: str) -> dict:
-    block = re.search(r"SPEC_PRESETS\b[^=]*=\s*\{(.*?)\n\};", ts, re.S)
-    assert block, "SPEC_PRESETS not found"
-    return {name: {"K": int(k), "alpha": float(a)} for name, k, a in re.findall(
-        r"(\w+):\s*\{\s*K:\s*(\d+),\s*alpha:\s*([\d.]+)", block.group(1))}
-
-
-def test_web_spec_presets_match_backend():
-    """The Scaling panel's speculative presets are the ones the Kernel Bench
-    routine tracks plan (`ROUTINE_TRACKS`' decode draft lengths). `custom`
-    is the seed of the free-form input on the Inference page, not a preset."""
+def test_one_speculative_declaration():
+    """Speculative decoding has one declaration: the K the Kernel Bench
+    routine decode track measures are plain decode and the K the Scaling
+    panel and the Gallery offer, and the web reads those K and α from the
+    generated axes (`gallery_axes`), not from a table of its own."""
+    decode = next(t for t in ROUTINE_TRACKS if t.phase == "decode")
+    assert tuple(decode.draft_tokens) == (0, *SPEC_DRAFT_TOKENS)
     ts = (_WEB / "compare.ts").read_text()
-    presets = _spec_presets(ts)
-    assert "custom" in presets
-    del presets["custom"]
-    assert presets == SPEC_PRESETS
+    assert re.search(r'from "\./gallery/axes\.json"', ts)
+    assert not re.search(r"\bK:\s*\d", ts), "a speculative K table in compare.ts"
 
 
 def test_react_gallery_axes_json_matches_sweep_grid():

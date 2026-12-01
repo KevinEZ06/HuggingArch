@@ -399,7 +399,8 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
     """A compare row that received the template by "push" posts the same
     deployment fields as the single-model estimate of that config: both go
     through `estimateCfgFields`, and every pushed key reaches the body
-    (speculative preset → speculative_draft_tokens/acceptance_rate,
+    (speculative decoding → speculative_draft_tokens/acceptance_rate and
+    the EAGLE draft,
     cp_scheme). Neither carries a precision field: the backend refuses the
     retired ones, and Compare prices every model as shipped. A shared config saved when K was the verify window
     (`speculative_K`) hydrates as `speculative_draft_tokens` = window − 1."""
@@ -438,7 +439,7 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
     runner = tmp_path / "run.mjs"
     runner.write_text(
         "import { applyTemplateSection, encodeSweep, estimateCfgFields, hydrateSweep,\n"
-        "         sweepRequestBodies, SPEC_PRESETS, SWEEP_SECTION_KEYS } from './compare.mjs';\n"
+        "         sweepRequestBodies, SWEEP_SECTION_KEYS } from './compare.mjs';\n"
         f"const template = {json.dumps(template)};\n"
         "let rows = [{model_id:'a/A', cfg:null}, {model_id:'b/B', cfg:{gpu_sku:'GPU-Z'}}];\n"
         "for (const section of Object.keys(SWEEP_SECTION_KEYS)) {\n"
@@ -447,9 +448,13 @@ def test_react_sweep_pushed_row_posts_the_single_model_body(tmp_path):
         "const built = sweepRequestBodies(rows);\n"
         "if (built.error) throw new Error(built.error);\n"
         "const single = estimateCfgFields(template);\n"
-        "const eagle = SPEC_PRESETS.eagle;\n"
-        "if (single.speculative_draft_tokens !== eagle.K || single.acceptance_rate !== eagle.alpha) {\n"
-        "  throw new Error('speculative preset not materialised: ' + JSON.stringify(single));\n"
+        "if (single.speculative_draft_tokens !== 4 || single.acceptance_rate !== 0.65\n"
+        "    || single.speculative_draft !== 'recursive') {\n"
+        "  throw new Error('speculative decoding not materialised: ' + JSON.stringify(single));\n"
+        "}\n"
+        "const plain = estimateCfgFields({...template, speculative_mode: 'none'});\n"
+        "if ('speculative_draft_tokens' in plain || 'speculative_draft' in plain) {\n"
+        "  throw new Error('plain decode posted a draft: ' + JSON.stringify(plain));\n"
         "}\n"
         "const legacy = encodeSweep([{model_id:'a/A', cfg:{speculative_mode:'custom', speculative_K:4}},\n"
         "                            {model_id:'b/B', cfg:null}], {speculative_mode:'custom', speculative_K:1});\n"

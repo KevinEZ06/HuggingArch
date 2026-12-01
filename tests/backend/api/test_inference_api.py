@@ -85,7 +85,6 @@ class TestDefaultsEndpoint:
             AUDIT_PARALLEL,
             SCALING_CONTEXTS,
             SCALING_DEGREES,
-            SPEC_PRESETS,
         )
 
         body = TestClient(app).get("/inference/defaults").json()
@@ -93,9 +92,6 @@ class TestDefaultsEndpoint:
         assert body["scaling_contexts"] == SCALING_CONTEXTS
         assert body["scaling_degrees"] == SCALING_DEGREES
         assert body["gpu_memory_fraction"] == d.GPU_MEMORY_FRACTION_DEFAULT
-        # One speculative-preset table: the endpoint serves the presets the
-        # Scaling tracks plan and web/src/compare.ts mirrors.
-        assert body["spec_decode_presets"] == SPEC_PRESETS
         # The opening deployment is the backend's answer per model and card
         # (`/inference/default-deployment`), not a table the page applies.
         assert "moe_dp_ep_degree" not in body

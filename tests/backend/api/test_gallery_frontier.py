@@ -22,7 +22,7 @@ from backend.inference.parallel_config import ParallelConfig
 from backend.inference.row_roofline import FloorForm, FloorTerm
 from backend.inference.sweep_grid import (
     FRONTIER_BATCH_GRID,
-    FRONTIER_DRAFT_TOKENS,
+    SPEC_DRAFT_TOKENS,
     GALLERY_SEQ_LENS,
 )
 
@@ -626,17 +626,17 @@ def test_incomplete_measured_coverage_does_not_publish_tok_s(monkeypatch):
 
 
 def test_every_k_is_one_projection_of_every_context(monkeypatch):
-    """Each K of `FRONTIER_DRAFT_TOKENS` is a projection of the same serving
+    """Each K of `SPEC_DRAFT_TOKENS` is a projection of the same serving
     law at its own verify width — one law, every K read off it."""
     calls: list = []
     record = _projecting_record(monkeypatch, calls)
     res = f._restamp_layout(record, "B200", ParallelConfig(tp_attention=2))
-    assert [c["draft_tokens"] for c in calls] == [0, *FRONTIER_DRAFT_TOKENS]
+    assert [c["draft_tokens"] for c in calls] == [0, *SPEC_DRAFT_TOKENS]
     assert all(c["contexts"] == list(GALLERY_SEQ_LENS) for c in calls)
     assert res["draft_errors"] == []
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
     assert sorted(point["draft"]) == sorted(
-        str(k) for k in FRONTIER_DRAFT_TOKENS)
+        str(k) for k in SPEC_DRAFT_TOKENS)
 
 
 def test_a_layout_no_card_serves_projects_no_draft(monkeypatch):
@@ -723,10 +723,10 @@ def test_a_failed_speculative_projection_is_every_ks_published_error(monkeypatch
     res = f._restamp_layout(record, "B200", cfg)
     assert res["theory"]
     assert [(e["layout"], e["draft_tokens"], e["error"]) for e in res["draft_errors"]] == [
-        ("TP2", k, "verify refused") for k in FRONTIER_DRAFT_TOKENS]
+        ("TP2", k, "verify refused") for k in SPEC_DRAFT_TOKENS]
     entry = f._fold("test/Model", [cfg], [res])
     entry["draft_unavailable"] = None
-    k = FRONTIER_DRAFT_TOKENS[1]
+    k = SPEC_DRAFT_TOKENS[1]
     out = f._read_entry(entry, f.FrontierView("B200", draft_tokens=k))
     assert out["draft_errors"] == [
         {"layout": "TP2", "draft_tokens": k, "error": "verify refused"}]
@@ -737,17 +737,17 @@ def test_a_failed_speculative_projection_is_every_ks_published_error(monkeypatch
 
 def test_one_k_that_fails_is_that_ks_error(monkeypatch):
     """A K whose law does not price is that K's error; the other K's draw."""
-    bad = FRONTIER_DRAFT_TOKENS[-1]
+    bad = SPEC_DRAFT_TOKENS[-1]
     calls: list = []
     record = _projecting_record(
         monkeypatch, calls, fail=ValueError("verify width refused"), fail_k=bad)
     res = f._restamp_layout(record, "B200", ParallelConfig(tp_attention=2))
-    assert [c["draft_tokens"] for c in calls] == [0, *FRONTIER_DRAFT_TOKENS]
+    assert [c["draft_tokens"] for c in calls] == [0, *SPEC_DRAFT_TOKENS]
     assert [(e["draft_tokens"], e["error"]) for e in res["draft_errors"]] == [
         (bad, "verify width refused")]
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
     assert sorted(point["draft"]) == sorted(
-        str(k) for k in FRONTIER_DRAFT_TOKENS if k != bad)
+        str(k) for k in SPEC_DRAFT_TOKENS if k != bad)
 
 
 def _kept(monkeypatch, tmp_path, *, state="reads"):
@@ -800,7 +800,7 @@ def _built_entry(monkeypatch, cards=("B200",), calls=None):
         return {
             "theory": [
                 _timed_item(str(seq), measure_record="test-record",
-                           drafts={k: 0.012 for k in FRONTIER_DRAFT_TOKENS})
+                           drafts={k: 0.012 for k in SPEC_DRAFT_TOKENS})
                 for seq in GALLERY_SEQ_LENS
             ],
             "draft_errors": [],

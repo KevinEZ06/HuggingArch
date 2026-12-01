@@ -33,12 +33,12 @@ from backend.inference.capacity import (
     finish_estimates,
 )
 from backend.inference.analysable import layersplit_refusal
-from backend.inference.speculative_draft import DraftStyle, SpeculativeDraft
+from backend.inference.speculative_draft import SpeculativeDraft
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.disagg import disagg_handoff
 from backend.inference.sweep_grid import (
     AUDIT_PARALLEL, ROUTINE_OUTPUT_TOKENS, ROUTINE_TRACKS, SCALING_CONTEXTS,
-    SCALING_DEGREES, SPEC_PRESETS,
+    SCALING_DEGREES,
 )
 from backend.inference.defaults import (
     COMM_LATENCY_US_DEFAULT,
@@ -212,9 +212,9 @@ async def inference_gpus():
 @app.get("/inference/defaults")
 async def inference_defaults():
     """Product defaults the inference pickers seed from — one declaration
-    in `backend/inference/defaults.py` (+ `sweep_grid.AUDIT_PARALLEL`, the
-    speculative presets and the Scaling panel's context / GPU-count grid), so no frontend copy can
-    drift."""
+    in `backend/inference/defaults.py` (+ `sweep_grid.AUDIT_PARALLEL` and
+    the Scaling panel's context / GPU-count grid), so no frontend copy can
+    drift. The speculative axes reach the web through `gallery_axes`."""
     return {
         "audit_parallel": AUDIT_PARALLEL,
         "scaling_contexts": SCALING_CONTEXTS,
@@ -222,7 +222,6 @@ async def inference_defaults():
         "gpu_memory_fraction": GPU_MEMORY_FRACTION_DEFAULT,
         "comm_latency_us": COMM_LATENCY_US_DEFAULT,
         "launch_floor_us": LAUNCH_FLOOR_US_DEFAULT,
-        "spec_decode_presets": SPEC_PRESETS,
     }
 
 
@@ -796,7 +795,6 @@ def _speculative_draft(model_id: str,
         "available": reason is None,
         "unavailable_reason": reason,
         "draft_stacks": list(SpeculativeDraft.stacks_of(program)),
-        "styles": [s.value for s in DraftStyle],
     }
 
 

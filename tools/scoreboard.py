@@ -234,7 +234,6 @@ NAME_LIST_EXEMPT: Dict[Tuple[str, str], str] = {
     ("backend/arch/spec_parsing.py", "RETIRED_KV_REPLACEMENTS"): "retired KV key -> current authoring path; loader and validate findings share it",
     ("backend/arch/spec_parsing.py", "_RETIRED_IDENTITY_KEYS"): "retired authoring keys the loader refuses, naming the replacement",
     ("backend/arch/spec_parsing.py", "_BLOCK_GRAPH_SOURCE_KEYS"): "the authoring read set; an unknown key is refused at load with the allowed set named",
-    ("backend/inference/sweep_grid.py", "SPEC_PRESETS"): "the speculative presets' one declaration; the Scaling tracks, /inference/defaults (pinned by test_inference_api) and web/src/compare.ts (pinned by test_sweep_grid) read it",
     ("kernel_bench/refs.py", "_BUILDER_PARAMS"): "the input-builder signature contract; register_ref refuses a builder whose parameters differ",
     ("backend/arch/dtypes.py", "DTYPES"): "the canonical dtype table — the declaration itself, which every dtype projection reads",
     ("backend/inference/benchmarks.py", "IDENTITY_COLUMNS"): "the corpus CSV schema; rows are validated against it on read and write",

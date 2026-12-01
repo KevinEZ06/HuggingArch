@@ -306,7 +306,7 @@ class _Forward:
     forward over K + 1 positions and, when the deployment drafts with the
     model's own graph, the draft's forwards — and a recursive draft forward
     is one token per sequence whatever K the step verifies
-    (`SpeculativeDraft.forward_width`). So a cell's forwards are not all
+    (`SpeculativeDraft.tokens_per_forward`). So a cell's forwards are not all
     read at the step's point: each is read at its own, which is why a
     forward carries where to ask for it rather than leaving its reader to
     assume the step's point answers every walk in the step. (The estimate
@@ -325,13 +325,12 @@ class _Forward:
 
     def point(self, step: PlanPoint) -> PlanPoint:
         """The point this forward runs at when the step runs at `step`: the
-        step's own, except that a draft forward runs over the tokens its
-        style drafts per forward and not the step's verify width (the step
-        verifies K + 1 positions; K is `s_verify - 1`)."""
+        step's own, except that a draft forward runs over the tokens the
+        draft runs per forward and not the step's verify width (the step
+        verifies K + 1 positions)."""
         if self.draft is None:
             return step
-        return replace(step, s_verify=self.draft.forward_width(
-            step.s_verify - 1))
+        return replace(step, s_verify=self.draft.tokens_per_forward)
 
 
 def _prefill_chunk_provenance(endpoint_index: int, chunk: Any) -> Dict[str, Any]:
@@ -612,11 +611,9 @@ def _build_jobs_over_points(
         # draft's own statement, not a reading of the width: a step verifies
         # K + 1 positions against whatever proposed them, and a model with no
         # draft graph proposes with none of its own (`drafted_by` answers
-        # None — K = 0 included). The style is the default serving path's,
-        # vLLM's MTP proposer, which is recursive; a request that names
-        # another one is the estimate's to refuse, not a condition key here.
+        # None — K = 0 included).
         draft = SpeculativeDraft.drafted_by(
-            program, style="recursive", draft_tokens=point.s_verify - 1)
+            program, draft_tokens=point.s_verify - 1)
 
         def at_stage(stage: Optional[int]) -> _Forward:
             return _Forward(analyze(

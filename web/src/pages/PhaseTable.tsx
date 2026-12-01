@@ -589,12 +589,11 @@ function FusionSavings({ delta }: { delta?: FusionDelta }) {
 /** The draft's own term of the decode step, as the backend priced it: its
  *  time, which every total above already includes, and its share of the step. */
 function DraftRow({ draft }: { draft: SpeculativeDraftTerm }) {
-  const style = draft.style === "recursive" ? "recursive draft" : "parallel draft";
   const share = draft.t_sol_share == null ? "" : ` · ${(draft.t_sol_share * 100).toFixed(1)}% of step`;
   return (
     <tr className={tbl.row} data-metric="" id="infer-phase-draft">
       <td className={`${tbl.wrapCell} text-gray-600`}>
-        Speculative draft ({style}: {draft.forwards} × {draft.tokens_per_forward} tok/seq) — included above
+        Speculative draft (EAGLE: {draft.forwards} × {draft.tokens_per_forward} tok/seq) — included above
       </td>
       <td
         className={`${tbl.cell} text-right font-mono tabular-nums text-purple-700`}

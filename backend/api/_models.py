@@ -320,10 +320,9 @@ class InferenceEstimateRequest(PrecisionRequest):
     acceptance_rate: float = Field(1.0, gt=0.0, le=1.0)
     # Count the draft's own forwards in the decode step, priced off the
     # model's MTP stack (`inference/speculative_draft.py`). None = the verify
-    # forward alone. "recursive" (EAGLE): K one-token forwards;
-    # "parallel" (DFlash): one forward over K tokens. A model with no
-    # MTP stack is refused with the reason.
-    speculative_draft: Optional[Literal["recursive", "parallel"]] = None
+    # forward alone. "recursive" is the one draft form, EAGLE's: K one-token
+    # forwards. A model with no MTP stack is refused with the reason.
+    speculative_draft: Optional[Literal["recursive"]] = None
     # Aux module weight accounting. The language model's aux groups (MTP,
     # tagged `aux_kind` in the spec) are dropped from per_op_timing
     # FLOPs by default (text-only serving anchor). This toggle aligns
