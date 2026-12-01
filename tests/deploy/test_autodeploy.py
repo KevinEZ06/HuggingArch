@@ -31,14 +31,11 @@ class World:
         self.iptables: list[list[str]] = []
         self.now, self.api_calls = 0.0, 0
         self.git_env: list[dict] = []
-        self.proxy_down = False
 
     def run(self, cmd, **kw):
         ok = subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and {"ls-remote", "clone", "fetch"} & set(cmd):
             self.git_env.append(kw.get("env") or {})
-            if self.proxy_down and (kw.get("env") or {}).get("HTTPS_PROXY"):
-                raise subprocess.CalledProcessError(128, cmd, stderr="proxy refused")
         if cmd[:2] == ["git", "ls-remote"]:
             ok.stdout = f"{self.head}\trefs/heads/main\n"
         elif cmd[0] == "git" and "checkout" in cmd:
@@ -73,8 +70,6 @@ class World:
     def api(self, url, token, proxy=None):
         self.api_calls += 1
         self.api_proxy = proxy
-        if self.proxy_down and proxy:
-            raise autodeploy.urllib.error.URLError("proxy refused")
         sha = url.split("/commits/")[1].split("/")[0]
         gate = self.gates.get(sha)
         if gate is None:
@@ -94,7 +89,8 @@ def deployer(world, tmp_path):
     secrets.write_text("HA_PUBLIC_URL='https://example.test'\n")
     (tmp_path / "work").mkdir()
     env = {"HA_REPO_URL": "https://github.com/o/r.git", "HA_GATE_CHECK": "release-gate",
-           "HA_ENV_FILE": str(secrets), "HA_WORK": str(tmp_path / "work")}
+           "HA_ENV_FILE": str(secrets), "HA_WORK": str(tmp_path / "work"),
+           "HA_EGRESS_PORT": "3128"}
     return autodeploy.Deployer(env, run=world.run, api=world.api, clock=lambda: world.now)
 
 
@@ -188,39 +184,48 @@ def test_a_pending_gate_is_asked_about_at_most_once_per_poll_interval(world, dep
     assert world.api_calls == 2
 
 
-def test_the_containers_proxy_is_the_one_private_destination_let_through(world, deployer, tmp_path):
-    secrets = tmp_path / "prod.env"
-    secrets.write_text(secrets.read_text() + "HTTP_PROXY=http://192.168.5.2:7897\n"
-                       "HTTPS_PROXY='http://192.168.5.2:7897'\n")
-    deployer.ensure_egress()
-    chain = world.chains["HA-EGRESS"]
-    allow = "-A HA-EGRESS -d 192.168.5.2/32 -p tcp -m tcp --dport 7897 -j RETURN"
-    assert chain.count(allow) == 1                              # one proxy, named twice
-    assert chain.index(allow) < chain.index("-A HA-EGRESS -d 192.168.0.0/16 -j DROP")
-    world.iptables.clear()
-    deployer.ensure_egress()                                    # listed form matches: no rebuild
-    assert not [a for a in world.iptables if a[0] in ("-F", "-N", "-A", "-I")]
-    secrets.write_text("HTTPS_PROXY=http://proxy.lan:7897\n")   # iptables -d would resolve it once
-    with pytest.raises(ValueError, match="ipv4"):
-        deployer.ensure_egress()
-
-
-def test_no_proxy_means_no_allowance(world, deployer):
+def test_the_hosts_proxy_is_not_a_destination_containers_may_reach(world, deployer, tmp_path):
+    """Containers go out through the route, which runs on the VM's own
+    network; the host's proxy stays behind the private-range drops."""
+    (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\n")
     deployer.ensure_egress()
     assert not [r for r in world.chains["HA-EGRESS"] if "--dport" in r]
+    assert "-A HA-EGRESS -d 192.168.0.0/16 -j DROP" in world.chains["HA-EGRESS"]
 
 
-def test_the_proxy_reaches_the_build_and_every_running_container():
-    """proxy.compose.yml hands the same variables to the app's build and to
-    each service docker-compose.yml runs."""
-    proxy = yaml.safe_load((HOST / "proxy.compose.yml").read_text())
+def _route_vars(environment: dict) -> dict:
+    return {k: v for k, v in environment.items() if k.lower().endswith("_proxy")}
+
+
+def test_the_build_and_the_app_go_out_through_the_route():
+    """docker-compose.yml points the app's build and the app at the route, on
+    the VM's gateway at the port the deployer project declares. (The tunnel's
+    edge connection takes no HTTP proxy.)"""
     base = yaml.safe_load((HOST / "docker-compose.yml").read_text())
-    names = set(proxy["x-proxy"])
-    assert {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} <= names
-    assert set(proxy["services"]["app"]["build"]["args"]) == names
-    assert set(proxy["services"]) == set(base["services"])
-    for service in proxy["services"].values():
-        assert set(service["environment"]) == names
+    port = yaml.safe_load((HOST / "deployer.compose.yml").read_text())[
+        "x-host"]["HA_EGRESS_PORT"]
+    route = "http://host.docker.internal:${HA_EGRESS_PORT"
+    users = {"build": base["services"]["app"]["build"], "app": base["services"]["app"]}
+    for name, user in users.items():
+        env = user["args"] if name == "build" else user["environment"]
+        proxies = _route_vars(env)
+        assert set(proxies) == {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                                "NO_PROXY", "no_proxy"}, name
+        for key, value in proxies.items():
+            assert value.startswith("${HA_NO_PROXY" if "no_" in key.lower() else route), \
+                (name, key, value)
+        assert user["extra_hosts"] == ["host.docker.internal:host-gateway"], name
+    assert port.isdigit()
+
+
+def test_the_route_outlives_the_app_stack_and_shares_the_deployers_port():
+    compose = yaml.safe_load((HOST / "deployer.compose.yml").read_text())
+    egress, deployer = compose["services"]["egress"], compose["services"]["deployer"]
+    assert egress["command"] == ["egress"]
+    assert egress["network_mode"] == deployer["network_mode"] == "host"
+    assert egress["environment"]["HA_EGRESS_PORT"] == deployer["environment"]["HA_EGRESS_PORT"]
+    assert egress["restart"] == "unless-stopped"
+    assert "egress" in deployer["depends_on"]
 
 
 def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp_path):
@@ -231,7 +236,7 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     (stub / "docker").write_text(
         "#!/bin/sh\n"
         'case "$*" in *"config --services"*) printf "app\\ntunnel\\n"; exit 0;; esac\n'
-        'echo "$NO_PROXY|$HTTPS_PROXY|$*" >> "$RECORD"; exit 1\n')
+        'echo "$HA_NO_PROXY|$*" >> "$RECORD"; exit 1\n')
     (stub / "docker").chmod(0o755)
     secrets = tmp_path / "prod.env"
     secrets.write_text("HTTP_PROXY=http://192.168.5.2:7897\nNO_PROXY=beszel\n")
@@ -239,57 +244,22 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
         "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
         "RECORD": str(record)}, capture_output=True, check=False)   # the stub fails the build
-    no_proxy, https_proxy, args = record.read_text().splitlines()[0].split("|")
+    no_proxy, args = record.read_text().splitlines()[0].split("|")
     assert no_proxy.split(",") == ["localhost", "127.0.0.1", "::1", "app", "tunnel", "beszel"]
-    assert https_proxy == "http://192.168.5.2:7897"
-    assert "proxy.compose.yml" in args
+    assert "build app" in args
 
 
-def test_the_deployer_reaches_github_through_the_hosts_proxy(world, deployer, tmp_path):
-    """Where the host's only reliable route out is its proxy, the deployer's
-    own git and API calls take it too — a direct ls-remote stalled for
-    minutes on the first trial."""
+def test_the_deployer_reaches_github_through_the_route(world, deployer, tmp_path):
+    """git and the gate query take the route whatever the secrets name: the
+    route, not the deployer, decides between the host's proxy and direct."""
     (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\nNO_PROXY=beszel\n")
     world.gates[A] = ("completed", "success")
     assert deployer.step() == "deployed"
-    assert world.api_proxy == "http://192.168.5.2:7897"
+    assert world.api_proxy == "http://127.0.0.1:3128"
     assert len(world.git_env) == 3                              # ls-remote, clone, fetch
     for env in world.git_env:
-        assert env.get("HTTPS_PROXY") == "http://192.168.5.2:7897"
-        assert env.get("NO_PROXY") == "localhost,127.0.0.1,::1,beszel"
-
-
-def test_without_a_proxy_the_deployer_goes_direct(world, deployer, monkeypatch):
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    world.gates[A] = ("completed", "success")
-    deployer.step()
-    assert world.api_proxy is None
-    assert len(world.git_env) == 3
-    assert not [e for e in world.git_env if "HTTPS_PROXY" in e]
-
-
-def test_a_dead_proxy_falls_back_to_github_direct(world, deployer, tmp_path, monkeypatch,
-                                                  capsys):
-    """With the host's proxy down the deployer still sees main and its gate:
-    each GitHub call is tried through the proxy, then once direct."""
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\n")
-    world.proxy_down = True
-    world.gates[A] = ("completed", "success")
-    assert deployer.step() == "deployed"
-    assert world.deployed == [A]
-    assert world.api_proxy is None                              # the gate answered direct
-    proxied = [bool(e.get("HTTPS_PROXY")) for e in world.git_env]
-    assert proxied == [True, False] * 3                         # ls-remote, clone, fetch
-    world.head = B
-    deployer.step()
-    assert capsys.readouterr().out.count("going direct") == 1   # logged once, not per pass
-    world.proxy_down = False
-    world.gates[B] = ("completed", "success")
-    world.now += deployer.gate_poll                             # B's gate was pending
-    assert deployer.step() == "deployed"
-    assert world.api_proxy == "http://192.168.5.2:7897"         # back on the proxy
-    assert "the proxy works again" in capsys.readouterr().out
+        assert env.get("HTTPS_PROXY") == "http://127.0.0.1:3128"
+        assert env.get("NO_PROXY") == "localhost,127.0.0.1,::1"
 
 
 def test_the_deployer_runs_under_an_init_that_reaps_orphans():

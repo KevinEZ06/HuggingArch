@@ -83,7 +83,8 @@ def verify_supabase_jwt(token: str) -> dict:
     """Decode + validate a Supabase session JWT. Dispatches by algorithm:
       • HS256                → use SUPABASE_JWT_SECRET (legacy path)
       • ES256 / RS256        → fetch public key from JWKS (modern path)
-    Raises HTTPException(401) on any signature / expiry / claim mismatch.
+    Raises HTTPException(401) on any signature / expiry / claim mismatch,
+    502 when the JWKS cannot be fetched.
     """
     try:
         header = jwt.get_unverified_header(token)
@@ -106,8 +107,15 @@ def verify_supabase_jwt(token: str) -> dict:
         if alg in _ASYMMETRIC_ALGS:
             try:
                 signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
-            except Exception as e:
-                raise HTTPException(status_code=401, detail=f"JWKS fetch failed: {e}") from e
+            except (jwt.PyJWKClientConnectionError, jwt.PyJWKSetError, ValueError, OSError) as e:
+                # The keys could not be fetched or read: nothing is known
+                # about the token, so this is the server's outage, not a bad
+                # token. 502 like every GoTrue outage (routes/auth_session.py).
+                raise HTTPException(
+                    status_code=502, detail=f"Auth provider unreachable: {e}",
+                ) from e
+            except jwt.PyJWKClientError as e:
+                raise HTTPException(status_code=401, detail=f"Unknown signing key: {e}") from e
             return jwt.decode(
                 token, signing_key.key, algorithms=list(_ASYMMETRIC_ALGS), **common_kwargs,
             )

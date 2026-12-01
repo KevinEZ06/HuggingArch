@@ -19,7 +19,7 @@ What is where:
 | Secrets | the `huggingarch-secrets` volume in the VM (template `env.example`) |
 | Build + restart + content smoke | `deploy.sh` |
 | Pull, gate check, deploy; container egress rules | `deployer/` (`deployer.compose.yml`) |
-| Proxy for a host that needs one (only with `HTTP(S)_PROXY` set) | `proxy.compose.yml` |
+| The route out every container, the build and the deployer use | `deployer/` (`egress` service) |
 | Release gate | `.github/workflows/deploy.yml`, check run `release-gate` |
 
 ## How a commit ships
@@ -96,16 +96,36 @@ start (a VM restart empties iptables and restarts the deployer with it) and
 again before every deploy; `EGRESS NOT APPLIED` in its log means they are
 missing. IPv4 only.
 
-**Behind a proxy.** Where the containers reach the internet only through a
-proxy, set the standard `HTTP_PROXY` / `HTTPS_PROXY` (`http://<ipv4>:<port>`)
-in the secrets, and `NO_PROXY` for extra names on the compose network.
-`deploy.sh` then loads `proxy.compose.yml`, which hands them to the image
-build and to the app and tunnel, with loopback and the compose services'
-names added to `NO_PROXY`; the deployer lets the proxy's address and port
-through ahead of the drops. The deployer's own GitHub calls (`ls-remote`,
-the gate query, clone and fetch) take the proxy too, and go direct when it
-fails, so a dead proxy does not hide new commits. Base-image pulls are the Docker daemon's own and
-follow its proxy settings, not these.
+**The route out.** How the VM reaches the internet is decided in one place.
+The `egress` service (`autodeploy egress`, in the deployer's project so it
+outlives every roll of the app) is an HTTP proxy on the VM's own network,
+port `HA_EGRESS_PORT`, listening on loopback and docker0 only. The app and
+its image build (`host.docker.internal`) and the deployer (loopback) are
+pointed at it, with loopback and the compose services' names in `NO_PROXY`
+(plus the secrets' `NO_PROXY` names). Where the host has a proxy, set the
+standard `HTTP_PROXY` / `HTTPS_PROXY` (`http://<host>:<port>`) in the
+secrets: the route sends each connection through it, and direct when it is
+unreachable, silent or misnamed (then direct for 30 s before trying again),
+so a dead proxy takes down only what the internet does not serve without it.
+A route change is logged once: `docker logs -f huggingarch-deployer-egress-1`.
+
+The route carries traffic to the internet only: it runs past the egress
+rules, so it refuses any destination that resolves to a non-global address
+itself (403). Containers never reach the host's proxy directly.
+
+Not through the route: the tunnel's edge connection (cloudflared takes no
+HTTP proxy), clients that ignore the proxy variables (they go direct; the
+egress rules still keep them off the LAN), and base-image pulls, which
+follow the Docker daemon's own proxy settings.
+
+**Updating the route or the deployer.** The app stack needs the route's
+port from the deployer, so update the deployer project first:
+```bash
+docker compose -f deploy/self-hosted/deployer.compose.yml up -d --build egress
+curl -sx http://127.0.0.1:3128 https://api.github.com/zen   # inside the VM
+docker compose -f deploy/self-hosted/deployer.compose.yml up -d deployer
+docker exec huggingarch-deployer-deployer-1 autodeploy deploy
+```
 
 ## Running beside Fly
 

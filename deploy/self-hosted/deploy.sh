@@ -17,20 +17,12 @@ export HA_GIT_SHA="$(git rev-parse HEAD)"
 # A value of the secrets file (KEY=value, optionally quoted), empty when unset.
 secret() { sed -n "s/^$1=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}\$/\1/p" "$HA_ENV_FILE" | tail -n 1; }
 compose=(docker compose -f "$here/docker-compose.yml")
-# A host whose containers reach the internet through a proxy sets the standard
-# HTTP_PROXY / HTTPS_PROXY (and NO_PROXY for extra direct names) in its
-# secrets. The build and the running containers get them from
-# proxy.compose.yml; NO_PROXY gains loopback and the compose services' own
-# names; the deployer lets the proxy's address through the egress rules.
-# Unset: neither file nor variables are involved.
-HTTP_PROXY="$(secret HTTP_PROXY)"; HTTPS_PROXY="$(secret HTTPS_PROXY)"
-if [ -n "$HTTP_PROXY$HTTPS_PROXY" ]; then
-  export HTTP_PROXY="${HTTP_PROXY:-$HTTPS_PROXY}" HTTPS_PROXY="${HTTPS_PROXY:-$HTTP_PROXY}"
-  services="$("${compose[@]}" --env-file "$HA_ENV_FILE" config --services | paste -sd, -)"
-  extra="$(secret NO_PROXY)"
-  export NO_PROXY="localhost,127.0.0.1,::1,$services${extra:+,$extra}"
-  compose+=(-f "$here/proxy.compose.yml")
-fi
+# Every service and the build reach the internet through the route
+# (HA_EGRESS_PORT, from the deployer); NO_PROXY keeps loopback, the compose
+# services' own names and the secrets' extra NO_PROXY names direct.
+services="$(HA_NO_PROXY=- "${compose[@]}" --env-file "$HA_ENV_FILE" config --services | paste -sd, -)"
+extra="$(secret NO_PROXY)"
+export HA_NO_PROXY="localhost,127.0.0.1,::1,$services${extra:+,$extra}"
 compose+=(--env-file "$HA_ENV_FILE")
 "${compose[@]}" build app
 "${compose[@]}" up -d

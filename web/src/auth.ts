@@ -294,12 +294,19 @@ export async function signUpWithPassword(email: string, password: string, userna
 
 /** Implicit-flow hash from OAuth / magic-link / recovery. Hands the tokens
  *  to the backend for cookies, then scrubs the URL. */
-export async function consumeAuthHash(): Promise<{ session: boolean; type: string | null }> {
+/** Why an exchange failed: the server's `detail` and its status (0 when the
+ *  request never got an answer). On a failed exchange the link's tokens stay
+ *  in the URL, so a server-side failure can be retried. */
+export type ExchangeFailure = { status: number; detail: string };
+
+export async function consumeAuthHash(): Promise<{
+  session: boolean; type: string | null; failure: ExchangeFailure | null;
+}> {
   const raw = (window.location.hash || "").replace(/^#\/?/, "");
   const p = new URLSearchParams(raw);
   const type = p.get("type");
   const access_token = p.get("access_token");
-  if (!access_token) return { session: false, type };
+  if (!access_token) return { session: false, type, failure: null };
   const r = await fetch("/api/auth/exchange", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...SESSION_HEADER },
@@ -313,8 +320,12 @@ export async function consumeAuthHash(): Promise<{ session: boolean; type: strin
   // failed exchange would otherwise destroy their only copy.
   if (r?.ok) {
     history.replaceState(null, "", window.location.pathname + window.location.search);
+    return { session: true, type, failure: null };
   }
-  return { session: !!r?.ok, type };
+  const failure = r
+    ? { status: r.status, detail: (await readDetail(r, `HTTP ${r.status}`)).message }
+    : { status: 0, detail: "the server could not be reached" };
+  return { session: false, type, failure };
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {

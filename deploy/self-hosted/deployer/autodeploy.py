@@ -6,6 +6,11 @@ the internet, never the LAN or the VM's host (`Egress`). The rules live in the
 VM's iptables, which only a VM restart empties — and the deployer restarts
 with the VM.
 
+The host's one route out is `autodeploy egress`, its own service beside the
+deployer (`Route`): every container, the image build and the deployer itself
+reach the internet through it, and it decides per connection whether that is
+the host's proxy or direct. No client decides it on its own.
+
 Every `HA_INTERVAL_S` seconds (default 30):
 
   1. `git ls-remote` names the branch's head (no API quota spent);
@@ -23,6 +28,7 @@ so no credential anywhere can make it run anything but a gated main commit.
     autodeploy deploy   deploy the head now, even one already deployed or
                         failed (after a secrets change, a lake refresh), once
                         its gate passed
+    autodeploy egress   the route out (the egress service's command)
 
 A pending gate is asked about at most every HA_GATE_POLL_S seconds (default
 120: 30 requests an hour, inside GitHub's anonymous quota of 60).
@@ -30,29 +36,29 @@ A pending gate is asked about at most every HA_GATE_POLL_S seconds (default
 Environment: HA_REPO_URL, HA_BRANCH, HA_GATE_CHECK, HA_ENV_FILE (the host's
 secrets; this reads HA_DEPLOY_GITHUB_TOKEN, an optional read-only token for
 the API quota, HA_PUBLIC_URL, the public smoke's base URL, and the standard
-HTTP_PROXY / HTTPS_PROXY when the containers reach the internet through a
-proxy; the deployer's own GitHub calls try it first and go direct when it
-fails), HA_WORK (/work), HA_INTERVAL_S, HA_GATE_POLL_S.
+HTTP_PROXY / HTTPS_PROXY naming the host's proxy, which only the route uses),
+HA_EGRESS_PORT (the route's port on the VM), HA_WORK (/work), HA_INTERVAL_S,
+HA_GATE_POLL_S.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from ipaddress import IPv4Address
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Callable
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
-#: The proxy variables the containers are given (deploy.sh), in both spellings.
-PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-#: What a call that could not get through raises (a dead proxy, a stalled route).
+#: What a call that could not get through raises (a stalled route).
 UNREACHABLE = (subprocess.CalledProcessError, subprocess.TimeoutExpired,
                urllib.error.URLError, OSError)
 
@@ -86,12 +92,229 @@ def github_json(url: str, token: str | None, proxy: str | None = None) -> dict:
         return json.load(r)
 
 
+def route_env(port: str | int, host: str = "127.0.0.1") -> dict[str, str]:
+    """The proxy variables that send a client through the route, in both
+    spellings; loopback stays direct."""
+    url = f"http://{host}:{port}"
+    no_proxy = "localhost,127.0.0.1,::1"
+    return {"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
+            "NO_PROXY": no_proxy, "no_proxy": no_proxy}
+
+
+def interface_ipv4(name: str) -> str | None:
+    """An interface's IPv4 address (Linux SIOCGIFADDR), None without one."""
+    import fcntl
+    import socket
+    import struct
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            packed = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
+        except OSError:
+            return None
+    return socket.inet_ntoa(packed[20:24])
+
+
+class Refused(Exception):
+    """A destination the route does not carry traffic to."""
+
+
+class Route:
+    """The host's one route out: a forwarding HTTP proxy every container, the
+    image build and the deployer are told to use. Each connection goes
+    through the host's proxy (the secrets' HTTPS_PROXY / HTTP_PROXY) when they
+    name one, and direct when that proxy is unusable — unreachable, silent,
+    or named wrongly — so a dead proxy does not take down what the internet
+    serves without it (Supabase, GitHub). After that, the route goes direct
+    for RETRY_S before trying the proxy again, so a dead proxy costs one
+    failed attempt per period, not one per request; each change of route is
+    logged once. A proxy that answers but refuses a tunnel is alive: that
+    one connection goes direct.
+
+    It carries traffic to the internet only. The route runs on the VM's own
+    network, past the egress rules that keep containers off the LAN, so it
+    enforces the same thing itself: a destination that resolves to any
+    non-global address (private, loopback, link-local, CGNAT, ULA) is
+    refused, and a direct connection goes to the address that was checked.
+    Plain HTTP falls back only when the proxy cannot be connected — a request
+    already handed over cannot be taken back."""
+
+    RETRY_S = 30.0
+    CONNECT_TIMEOUT_S = 5.0
+    REPLY_TIMEOUT_S = 15.0
+    IDLE_TIMEOUT_S = 900.0
+
+    def __init__(self, env_file: Path, clock: Callable = time.monotonic,
+                 internet_only: bool = True):
+        self.env_file, self.clock, self.internet_only = env_file, clock, internet_only
+        self._direct_until: float | None = None      # set while the proxy is down
+
+    def upstream(self) -> tuple[str, int] | None:
+        """The host's proxy, read per connection: a secrets change needs no
+        restart. Raises when it is named but unusable."""
+        secrets = read_env_file(self.env_file)
+        proxy = secrets.get("HTTPS_PROXY") or secrets.get("HTTP_PROXY")
+        if not proxy:
+            return None
+        parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+        if parts.scheme != "http" or not parts.hostname:
+            raise ValueError(f"the host's proxy must be http://<host>:<port>, got {proxy!r}")
+        return parts.hostname, parts.port or 80
+
+    async def resolve(self, host: str, port: int) -> str:
+        """The address to connect to; Refused unless every address the name
+        resolves to is on the internet."""
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), self.CONNECT_TIMEOUT_S)
+        addresses = [info[4][0] for info in infos]
+        if self.internet_only:
+            for address in addresses:
+                ip = ip_address(address.split("%", 1)[0])
+                ip = getattr(ip, "ipv4_mapped", None) or ip
+                if not ip.is_global:
+                    raise Refused(f"{host} is not on the internet ({ip})")
+        return addresses[0]
+
+    def _proxy(self) -> tuple[str, int] | None:
+        """The proxy to try for this connection, None to go direct."""
+        if self._direct_until is not None and self.clock() < self._direct_until:
+            return None
+        try:
+            return self.upstream()
+        except (OSError, ValueError) as e:
+            self._down(e)
+            return None
+
+    def _down(self, error: BaseException) -> None:
+        if self._direct_until is None:
+            log(f"the host's proxy is unusable ({type(error).__name__}: {error}); "
+                f"going direct, retrying it every {self.RETRY_S:g}s")
+        self._direct_until = self.clock() + self.RETRY_S
+
+    def _up(self) -> None:
+        if self._direct_until is not None:
+            log("the host's proxy works again")
+        self._direct_until = None
+
+    async def _open(self, host: str, port: int):
+        return await asyncio.wait_for(asyncio.open_connection(host, port),
+                                      self.CONNECT_TIMEOUT_S)
+
+    async def _direct(self, host: str, port: int):
+        return await self._open(await self.resolve(host, port), port)
+
+    async def tunnel(self, host: str, port: int):
+        """(reader, writer) to host:port for CONNECT."""
+        await self.resolve(host, port)                  # refused before any route
+        proxy = self._proxy()
+        if proxy is not None:
+            target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            remote = None
+            try:
+                remote = await self._open(*proxy)
+                remote[1].write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+                reply = await asyncio.wait_for(remote[0].readuntil(b"\r\n\r\n"),
+                                               self.REPLY_TIMEOUT_S)
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+                    asyncio.LimitOverrunError) as e:
+                self._down(e)
+            else:
+                self._up()
+                if reply.split(b" ", 2)[1:2] == [b"200"]:
+                    return remote
+            if remote is not None:
+                remote[1].close()
+        return await self._direct(host, port)
+
+    async def forward(self, head: bytes, method: str, target: str, version: str):
+        """(reader, writer) carrying a plain-HTTP request (absolute form)."""
+        url = urlsplit(target)
+        if url.scheme != "http" or not url.hostname:
+            raise ValueError(f"not an absolute http URL: {target!r}")
+        port = url.port or 80
+        await self.resolve(url.hostname, port)
+        proxy = self._proxy()
+        if proxy is not None:
+            try:
+                reader, writer = await self._open(*proxy)
+            except (OSError, asyncio.TimeoutError) as e:
+                self._down(e)
+            else:
+                self._up()
+                writer.write(head)
+                return reader, writer
+        path = (url.path or "/") + (f"?{url.query}" if url.query else "")
+        hop = (b"proxy-", b"connection:", b"keep-alive:", b"te:", b"upgrade:", b"trailer:")
+        headers = [h for h in head.split(b"\r\n")[1:] if h and not h.lower().startswith(hop)]
+        reader, writer = await self._direct(url.hostname, port)
+        writer.write(b"\r\n".join([f"{method} {path} {version}".encode(), *headers,
+                                   b"Connection: close", b"", b""]))
+        return reader, writer
+
+    @classmethod
+    async def _pump(cls, source, sink) -> None:
+        try:
+            while data := await asyncio.wait_for(source.read(1 << 16), cls.IDLE_TIMEOUT_S):
+                sink.write(data)
+                await sink.drain()
+            if sink.can_write_eof():
+                sink.write_eof()
+        except (OSError, RuntimeError, asyncio.TimeoutError):
+            sink.close()
+
+    async def serve(self, reader, writer) -> None:
+        remote = None
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), self.REPLY_TIMEOUT_S)
+            method, target, version = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
+            if method == "CONNECT":
+                host, _, port = target.rpartition(":")
+                remote = await self.tunnel(host.strip("[]"), int(port))
+                writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                remote = await self.forward(head, method, target, version)
+        except Exception as e:                          # each connection fails alone
+            status = "403 Forbidden" if isinstance(e, Refused) else "502 Bad Gateway"
+            if not writer.is_closing():
+                writer.write(f"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n"
+                             f"Connection: close\r\n\r\nroute out: {type(e).__name__}: {e}\n"
+                             .encode())
+            writer.close()
+            return
+        try:
+            await asyncio.gather(self._pump(reader, remote[1]), self._pump(remote[0], writer))
+        finally:
+            remote[1].close()
+            writer.close()
+
+    async def run(self, port: int) -> None:
+        """Listens on loopback (the deployer) and docker0's address, which is
+        what host.docker.internal names in a container — never on every
+        address, which would make it a proxy for whatever reaches the VM."""
+        hosts = ["127.0.0.1"]
+        gateway = interface_ipv4("docker0")
+        if gateway:
+            hosts.append(gateway)
+        else:
+            log("NO docker0 ADDRESS: containers cannot reach the route; loopback only")
+        server = await asyncio.start_server(self.serve, hosts, port)
+        try:
+            upstream = self.upstream()
+        except (OSError, ValueError) as e:
+            upstream = f"unusable ({e}), direct"
+        log(f"route out on {', '.join(hosts)}:{port}; the host's proxy: "
+            f"{'%s:%d' % upstream if isinstance(upstream, tuple) else upstream or 'none, direct'}")
+        async with server:
+            await server.serve_forever()
+
+
 class Egress:
     """The VM's DOCKER-USER chain jumps to HA-EGRESS, which drops container
     traffic to private, link-local and CGNAT ranges (the LAN, the VM's host
     gateway) and lets container-to-container and internet traffic through.
-    A proxy the containers are told to use (HTTP_PROXY / HTTPS_PROXY) is
-    let through ahead of the drops — that address and port, nothing else."""
+    The host's proxy is not let through: containers reach the internet via
+    the route (`Route`), which runs on the VM's own network, not a bridge,
+    and refuses these destinations itself."""
 
     CHAIN = "HA-EGRESS"
     PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -107,32 +330,15 @@ class Egress:
                 return binary
         return None
 
-    @staticmethod
-    def destination(proxy: str) -> tuple[str, int]:
-        """A proxy URL's (IPv4, port). A name is refused: iptables would
-        resolve it once, at insert time."""
-        parts = urlsplit(proxy if "://" in proxy else f"http://{proxy}")
-        try:
-            host = str(IPv4Address(parts.hostname or ""))
-            port = parts.port or {"http": 80, "https": 443}[parts.scheme]
-        except (ValueError, KeyError) as e:
-            raise ValueError(f"a proxy for the egress rules must be http(s)://<ipv4>:<port>, "
-                             f"got {proxy!r}") from e
-        return host, port
-
-    def rules(self, proxies: tuple[str, ...] = ()) -> list[list[str]]:
-        allowed = [["-A", self.CHAIN, "-d", f"{host}/32", "-p", "tcp", "-m", "tcp",
-                    "--dport", str(port), "-j", "RETURN"]
-                   for host, port in sorted({self.destination(p) for p in proxies})]
+    def rules(self) -> list[list[str]]:
         return ([["-A", self.CHAIN, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED",
                   "-j", "RETURN"],
                  ["-A", self.CHAIN, "-o", "br+", "-j", "RETURN"],
                  ["-A", self.CHAIN, "-o", "docker0", "-j", "RETURN"]]
-                + allowed
                 + [["-A", self.CHAIN, "-d", net, "-j", "DROP"] for net in self.PRIVATE]
                 + [["-A", self.CHAIN, "-j", "RETURN"]])
 
-    def ensure(self, proxies: tuple[str, ...] = ()) -> bool:
+    def ensure(self) -> bool:
         """Rebuilt only when the chain differs from `rules()`, so checking it
         never opens a window without the drops."""
         ipt = self._binary()
@@ -140,7 +346,7 @@ class Egress:
             log("EGRESS NOT APPLIED: no DOCKER-USER chain in iptables or iptables-legacy")
             return False
         listed = self.run([ipt, "-S", self.CHAIN], capture_output=True, text=True)
-        rules = self.rules(proxies)
+        rules = self.rules()
         want = [f"-N {self.CHAIN}"] + [" ".join(rule) for rule in rules]
         if listed.returncode or listed.stdout.split("\n")[:-1] != want:
             if listed.returncode:
@@ -166,6 +372,7 @@ class Deployer:
         self.work = Path(env.get("HA_WORK", "/work"))
         self.interval = float(env.get("HA_INTERVAL_S", "30"))
         self.gate_poll = float(env.get("HA_GATE_POLL_S", "120"))
+        self.route = route_env(env["HA_EGRESS_PORT"])
         match = re.search(r"github\.com[/:]([^/]+/[^/.]+?)(?:\.git)?/?$", self.repo_url)
         if not match:
             raise SystemExit(f"HA_REPO_URL is not a GitHub repository: {self.repo_url}")
@@ -174,7 +381,6 @@ class Deployer:
         self.egress = Egress(run)
         self._announced: tuple[str, str] | None = None
         self._pending: tuple[str, float] | None = None    # (sha, when its gate was asked)
-        self._direct = False                              # the proxy failed last time
 
     # ---- state: the last deployed and the last failed head
 
@@ -192,57 +398,24 @@ class Deployer:
 
     # ---- what to deploy
 
-    def network_env(self) -> dict[str, str]:
-        """The deployer's own outbound (git, the GitHub API, the smoke) takes
-        the host's proxy too, when it names one; loopback stays direct."""
-        secrets = read_env_file(self.env_file)
-        proxy = secrets.get("HTTPS_PROXY") or secrets.get("HTTP_PROXY")
-        if not proxy:
-            return {}
-        no_proxy = ",".join(filter(None, ["localhost,127.0.0.1,::1", secrets.get("NO_PROXY")]))
-        return {"HTTP_PROXY": secrets.get("HTTP_PROXY") or proxy, "HTTPS_PROXY": proxy,
-                "http_proxy": secrets.get("HTTP_PROXY") or proxy, "https_proxy": proxy,
-                "NO_PROXY": no_proxy, "no_proxy": no_proxy}
-
-    def online(self, what: str, call: Callable[[dict[str, str]], object]):
-        """`call(network_env)` through the proxy, and once more direct when
-        that fails: a dead proxy must not hide main from the deployer, and
-        GitHub is reachable without it. Logged when the route changes."""
-        proxied = self.network_env()
-        if proxied:
-            try:
-                result = call(proxied)
-                if self._direct:
-                    log("the proxy works again")
-                self._direct = False
-                return result
-            except UNREACHABLE as e:
-                if not self._direct:
-                    log(f"{what} through the proxy failed ({type(e).__name__}: {e}); "
-                        f"going direct while it does")
-                self._direct = True
-        return call({})
-
     def head(self) -> str:
-        out = self.online("git ls-remote", lambda net: self.run(
+        out = self.run(
             ["git", "ls-remote", self.repo_url, f"refs/heads/{self.branch}"],
             check=True, capture_output=True, text=True, timeout=60,
-            env=dict(os.environ, **net))).stdout.split()
+            env=dict(os.environ, **self.route)).stdout.split()
         if not out or not SHA.match(out[0]):
             raise RuntimeError(f"git ls-remote named no head for {self.branch}: {out!r}")
         return out[0]
 
     def ensure_egress(self) -> bool:
-        secrets = read_env_file(self.env_file)
-        return self.egress.ensure(tuple(secrets[k] for k in PROXY_VARIABLES if secrets.get(k)))
+        return self.egress.ensure()
 
     def gate(self, sha: str) -> str:
         """'passed', 'failed' or 'pending' (not run yet, or running)."""
         token = read_env_file(self.env_file).get("HA_DEPLOY_GITHUB_TOKEN") or None
         url = (f"https://api.github.com/repos/{self.slug}/commits/{sha}/check-runs"
                f"?check_name={self.gate_check}&filter=latest")
-        runs = self.online("the gate query", lambda net: self.api(
-            url, token, net.get("HTTPS_PROXY"))).get("check_runs", [])
+        runs = self.api(url, token, self.route["HTTPS_PROXY"]).get("check_runs", [])
         if not runs:
             return "pending"
         if any(r.get("status") != "completed" for r in runs):
@@ -253,14 +426,12 @@ class Deployer:
 
     def deploy(self, sha: str) -> bool:
         git = ["git", "-C", str(self.checkout)]
+        net = dict(os.environ, **self.route)
         if not (self.checkout / ".git").exists():
-            self.online("git clone", lambda net: self.run(
-                ["git", "clone", "--quiet", self.repo_url, str(self.checkout)], check=True,
-                timeout=900, env=dict(os.environ, **net)))
-        self.online("git fetch", lambda net: self.run(
-            [*git, "fetch", "--quiet", "origin", self.branch], check=True, timeout=600,
-            env=dict(os.environ, **net)))
-        net = dict(os.environ, **self.network_env())
+            self.run(["git", "clone", "--quiet", self.repo_url, str(self.checkout)], check=True,
+                     timeout=900, env=net)
+        self.run([*git, "fetch", "--quiet", "origin", self.branch], check=True, timeout=600,
+                 env=net)
         self.run([*git, "checkout", "--quiet", "--detach", sha], check=True)
         secrets = read_env_file(self.env_file)
         env = dict(net, NO_PULL="1", HA_ENV_FILE=str(self.env_file),
@@ -315,6 +486,9 @@ class Deployer:
 
 def main(argv: list[str]) -> int:
     command = argv[1] if len(argv) > 1 else "run"
+    if command == "egress":
+        asyncio.run(Route(Path(os.environ["HA_ENV_FILE"])).run(int(os.environ["HA_EGRESS_PORT"])))
+        return 0
     deployer = Deployer()
     if command == "run":
         deployer.loop()
@@ -323,7 +497,7 @@ def main(argv: list[str]) -> int:
         outcome = deployer.step(again=True)
         log(f"outcome: {outcome}")
         return 0 if outcome == "deployed" else 1
-    raise SystemExit(f"unknown command {command!r}: run | deploy")
+    raise SystemExit(f"unknown command {command!r}: run | deploy | egress")
 
 
 if __name__ == "__main__":
