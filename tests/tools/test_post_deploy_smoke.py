@@ -1,7 +1,8 @@
 """tools/post_deploy_smoke.py's assertions over canned responses: a deploy
 whose lookups return zero rows must go red, a healthy one green. The canned
 shapes are production's (2026-11-08): browse rows, estimate per-op rows with
-`zero_cost` / `measured_state` / `measured_key`, frontier models, /health."""
+`zero_cost` / `measured_state` / `measured_key` / `dtype_env_json`,
+frontier models, /health."""
 from __future__ import annotations
 
 import json
@@ -19,7 +20,8 @@ from tools.post_deploy_smoke import (
     check_health,
     check_lake,
     check_revisit,
-    lake_keys_in_estimate,
+    estimate_keys,
+    estimate_request,
     page_frontier_path,
 )
 
@@ -42,6 +44,9 @@ def _browse_rows() -> list:
     ]
 
 
+_ENV_TEXT = json.dumps(_ENV)
+
+
 def _estimate(lookups_answer: bool) -> dict:
     state = "measured" if lookups_answer else "missing"
     t = 1e-5 if lookups_answer else None
@@ -50,13 +55,12 @@ def _estimate(lookups_answer: bool) -> dict:
         {"op": "view_split", "zero_cost": True, "measured_state": "measured",
          "measured_key": "view_split", "t_measured_s": 0.0},
         {"op": "linear", "zero_cost": False, "measured_state": state, "t_measured_s": t,
-         "measured_key": f"gemm {_LM_HEAD}", "act_dtype": "BF16", "weight_dtype": "BF16",
-         "output_dtype": "BF16"},
+         "measured_key": f"gemm {_LM_HEAD}", "dtype_env_json": _ENV_TEXT},
         {"op": "rmsnorm", "zero_cost": False, "measured_state": state, "t_measured_s": t,
-         "measured_key": f"rmsnorm {_NORM}", "act_dtype": "BF16", "weight_dtype": "BF16",
-         "output_dtype": "BF16"},
+         "measured_key": f"rmsnorm {_NORM}", "dtype_env_json": _ENV_TEXT},
         {"op": "add", "zero_cost": False, "measured_state": "missing", "t_measured_s": None,
-         "measured_key": 'add {"B":325,"d_model":2048,"s_query":1}', "act_dtype": "BF16"},
+         "measured_key": 'add {"B":325,"d_model":2048,"s_query":1}',
+         "dtype_env_json": _ENV_TEXT},
     ]
     measured = sum(r["measured_state"] == "measured" for r in per_op)
     return {"per_op_timing_decode": per_op,
@@ -80,16 +84,23 @@ def _health(lookups_answer: bool) -> dict:
             "lookups": 61, "keys": 125700, "rows": 4100 if lookups_answer else 0}}}}
 
 
+def _held(keys: dict) -> dict:
+    """What browse answers: the lake holds the browse rows' keys."""
+    lake = {(r["signature"], r["physical_shape"]) for r in _browse_rows()
+            if r["phase"] == "decode"}
+    return {t: (key["signature"], key["physical_shape"]) in lake
+            for t, (key, _states) in keys.items()}
+
+
 def _run(lookups_answer: bool) -> Report:
     rep = Report(out=lambda _s: None)
     groups = candidate_groups(_browse_rows())
-    assert [g[0] for g in groups] == [("m/a", "H100-SXM", "", 325)]
-    keys = groups[0][1]
+    assert groups == [(("m/a", "H100-SXM", "", 325, 0), 2)]
     est = _estimate(lookups_answer)
-    hits = lake_keys_in_estimate(keys, est)
-    # The lake's two keys, not the zero-cost row nor the key the lake lacks.
-    assert sorted(r["op"] for r in hits) == ["linear", "rmsnorm"]
-    check_estimate(rep, "estimate", hits, est)
+    keys = estimate_keys(est, "H100-SXM")
+    # Every priced key, the zero-cost row's excluded.
+    assert sorted(k["signature"] for k, _s in keys.values()) == ["add", "gemm", "rmsnorm"]
+    check_estimate(rep, "estimate", keys, _held(keys), est)
     serving = check_lake(rep, _health(lookups_answer))
     check_frontier(rep, "H100-SXM", 200, _frontier(lookups_answer),
                    lake_serving=serving, lake_gpus=["H100-SXM"])
@@ -104,9 +115,8 @@ def test_lookups_returning_zero_rows_fail_every_content_check():
     red on its own, and the zero-cost rows' "measured" does not mask it."""
     rep = _run(lookups_answer=False)
     joined = "\n".join(rep.fails)
-    assert len(rep.fails) == 4, joined
-    assert "0/2 per-op rows" in joined
-    assert "at least one non-zero-cost row" in joined
+    assert len(rep.fails) == 3, joined
+    assert "0/2 keys the shared lake holds come back measured" in joined
     assert "draws measured points" in joined
     assert "rows=0" in joined
 
@@ -180,14 +190,49 @@ def test_the_frontier_request_is_the_pages():
     assert path == "/gallery/frontier?gpu_sku=H100-SXM&comm_latency_us=2.0&launch_floor_us=1.0"
 
 
-def test_dtype_disagreement_is_not_a_lake_hit():
-    """A lake row measured in bf16 says nothing about an fp8 GEMM's key."""
-    keys = {f"gemm {_LM_HEAD}": _ENV}
-    est = {"per_op_timing_decode": [
+def test_an_estimate_measured_where_the_lake_holds_nothing_fails():
+    """A "measured" row the lake holds no row for is a lookup answering
+    from somewhere else (another dtype, another GPU): red, not a pass."""
+    rep = Report(out=lambda _s: None)
+    est = _estimate(True)
+    est["per_op_timing_decode"][3]["measured_state"] = "measured"   # the add the lake lacks
+    keys = estimate_keys(est, "H100-SXM")
+    check_estimate(rep, "estimate", keys, _held(keys), est)
+    assert len(rep.fails) == 1 and "1 are not, e.g." in rep.fails[0]
+
+
+def test_the_lake_key_carries_the_estimates_dtype_environment():
+    """A lake row measured in bf16 says nothing about an fp8 GEMM's key: the
+    browse key is the lookup key, dtype environment included, as the
+    estimate spells it — not the smoke's re-reading of its dtype columns."""
+    fp8 = json.dumps({"activation": "fp8_e4m3", "output": "bf16", "weight": "fp8_e4m3"})
+    keys = estimate_keys({"per_op_timing_decode": [
         {"zero_cost": False, "measured_state": "missing", "measured_key": f"gemm {_LM_HEAD}",
-         "act_dtype": "FP8", "weight_dtype": "FP8", "output_dtype": "BF16"}]}
-    assert lake_keys_in_estimate(keys, est) == []
-    assert json.loads(_LM_HEAD)["B"] == 325
+         "dtype_env_json": fp8}]}, "H100-SXM")
+    [(key, states)] = keys.values()
+    assert key == {"signature": "gemm", "physical_shape": _LM_HEAD,
+                   "dtype_env_json": json.loads(fp8), "gpu": "H100-SXM", "phase": "decode"}
+    assert states == {"missing"}
+
+
+def test_a_verify_window_is_asked_for_as_draft_tokens():
+    """A speculative decode step's rows are shaped s_query = K + 1; an
+    estimate without K prices s_query = 1 and never asks their keys (the
+    2026-12-01 red smoke)."""
+    groups = candidate_groups([{
+        "model": "m/a", "gpu": "H100-SXM", "phase": "decode", "outcome": "measured",
+        "signature": "mul", "physical_shape": '{"B":185,"d_model":1,"s_query":6}'}])
+    assert groups == [(("m/a", "H100-SXM", "", 185, 5), 1)]
+    assert estimate_request(groups[0][0]) == {
+        "model_id": "m/a", "gpu_sku": "H100-SXM", "decode_batch_size": 185,
+        "speculative_draft_tokens": 5}
+
+
+def test_a_health_body_that_is_not_the_document_fails_instead_of_crashing():
+    rep = Report(out=lambda _s: None)
+    assert not check_lake(rep, "upstream connect error")
+    check_health(rep, "upstream connect error")
+    assert len(rep.fails) == 2
 
 
 def test_a_measurement_is_reproduced_under_its_own_deployment():
@@ -203,7 +248,8 @@ def test_a_measurement_is_reproduced_under_its_own_deployment():
         "parallel": "tp_attention=4", "signature": "gemm",
         "physical_shape": '{"B":8,"d_out":1,"d_reduce":1,"s_query":1}',
         "dtype_env_json": {"activation": "bf16"}}])
-    assert groups[0][0] == ("m/a", "H100-SXM", "tp_attention=4", 8)
+    assert groups[0][0] == ("m/a", "H100-SXM", "tp_attention=4", 8, 0)
+    assert estimate_request(groups[0][0])["parallel"] == {"tp_attention": 4}
 
 
 def test_the_client_is_not_refused_by_an_edge_that_blocks_default_user_agents():
@@ -234,3 +280,14 @@ def test_the_client_is_not_refused_by_an_edge_that_blocks_default_user_agents():
     finally:
         server.shutdown()
     assert (status, body) == (200, {"ok": True})
+
+
+def test_a_transport_failure_is_asked_once_more_and_an_http_status_is_not(monkeypatch):
+    """A TLS reset on the way is no answer from the site; an HTTP error is."""
+    from tools.post_deploy_smoke import Client
+    c = Client("https://example.test")
+    answers = [(None, None), (200, {"ok": True})]
+    monkeypatch.setattr(c, "_call_once", lambda *_a: answers.pop(0))
+    assert c.call("/x") == (200, {"ok": True})
+    answers[:] = [(502, None), (200, {"ok": True})]
+    assert c.call("/x") == (502, None)

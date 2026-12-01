@@ -9,12 +9,19 @@ looked at status shapes — HTTP 200, 63 models, `measured_track.state ==
 "reads"`. Each of those is true of a site whose lookups return nothing, so
 none of them could fail. This smoke asserts content instead:
 
-1. Estimate: take real shared decode measurements from the site's own
-   Kernel Bench (`/api/bench/browse`), ask `/inference/estimate` for the same
-   model / GPU / per-rank batch, and require that every per-op row whose key
-   is one the lake holds (same dtypes) comes back `measured`. Zero-cost rows
-   (views, transposes: `measured_reason == "zero_launch"`) are always
-   "measured" and are excluded — they say nothing about lookups.
+1. Estimate: from the site's own shared decode measurements
+   (`/api/bench/browse`) take a workload the lake has data for — model, GPU,
+   deployment, per-rank batch and verify window — and ask
+   `/inference/estimate` for it. The estimate names the keys it prices;
+   browse, read independently of the estimate's lookups, says which of them
+   the lake holds (its `key` filter: signature, physical shape, dtype
+   environment, gpu, phase — the lookup key). Every key the lake holds must
+   come back `measured`, every `measured` key must be one the lake holds,
+   and at least one must be held. Which lake rows an estimate asks for is
+   the estimate's answer, not the smoke's guess: a lake row the served path
+   never launches (an unfused node, measured on its own) is simply not
+   asked. Zero-cost rows (views, transposes) are always "measured" and are
+   excluded — they say nothing about lookups.
 2. Gallery: the request the Gallery page sends for its landing GPU — the
    landing GPU of the page's own axes (`web/src/gallery/axes.json`) and the
    floors of `/inference/defaults`, explicitly — polled while 503, answers
@@ -45,16 +52,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-# How many (model, gpu, batch) reproductions to try before giving up, and the
-# revisit budget the Gallery promises for a cached GPU view.
+# How many answered estimates to try before giving up, and the revisit
+# budget the Gallery promises for a cached GPU view.
 MAX_ESTIMATE_TRIES = 6
 REVISIT_BUDGET_S = 5.0
-_DTYPE_FIELDS = (("activation", "act_dtype"), ("weight", "weight_dtype"),
-                 ("output", "output_dtype"))
 
 
 @dataclass
@@ -76,19 +82,6 @@ class Report:
 # ---------------------------------------------------------------------------
 # Assertions over parsed responses (pure: the unit tests feed canned JSON).
 
-def row_key(row: dict) -> str:
-    """A browse row's lookup key, in the estimate's `measured_key` form."""
-    return f"{row['signature']} {row['physical_shape']}"
-
-
-def _dtypes_agree(env: dict, op_row: dict) -> bool:
-    for env_name, row_name in _DTYPE_FIELDS:
-        a, b = env.get(env_name), op_row.get(row_name)
-        if a and b and str(a).lower() != str(b).lower():
-            return False
-    return True
-
-
 def parallel_of(text: Optional[str]) -> dict:
     """A row's `parallel` cell (`tp_attention=8,ep_moe=8`) as the estimate
     request's `parallel` mapping: the deployment that cut the measured
@@ -102,11 +95,11 @@ def parallel_of(text: Optional[str]) -> dict:
 
 
 def candidate_groups(rows: Iterable[dict]) -> list:
-    """Shared decode measurements grouped by what an estimate request can
-    name — (model, gpu, deployment, per-rank batch `B` of the physical
-    shape) — each with its keys → dtype env. Largest groups first (more keys
-    to hit)."""
-    groups: dict = defaultdict(dict)
+    """Shared decode measurements grouped by the workload an estimate request
+    can name — (model, gpu, deployment, per-rank batch `B`, draft tokens `K`)
+    of the physical shape, a decode step's `s_query` being its verify window
+    K + 1 — each with its row count. Largest groups first."""
+    groups: dict = defaultdict(int)
     for r in rows:
         if r.get("phase") != "decode" or r.get("outcome", "measured") != "measured":
             continue
@@ -114,46 +107,74 @@ def candidate_groups(rows: Iterable[dict]) -> list:
             shape = json.loads(r["physical_shape"])
         except (KeyError, TypeError, ValueError):
             continue
-        b = shape.get("B") if isinstance(shape, dict) else None
-        if not isinstance(b, int) or b < 1:
+        if not isinstance(shape, dict):
             continue
-        groups[(r["model"], r["gpu"], r.get("parallel") or "", b)][row_key(r)] = (
-            r.get("dtype_env_json") or {})
-    return sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        b, s_query = shape.get("B"), shape.get("s_query", 1)
+        if not isinstance(b, int) or b < 1 or not isinstance(s_query, int) or s_query < 1:
+            continue
+        groups[(r["model"], r["gpu"], r.get("parallel") or "", b, s_query - 1)] += 1
+    return sorted(groups.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
-def lake_keys_in_estimate(lake_keys: dict, estimate: dict) -> list:
-    """The estimate's decode per-op rows asking for a key the lake holds
-    (same dtypes), zero-cost rows excluded."""
-    rows = estimate.get("per_op_timing_decode") or []
-    return [r for r in rows
-            if not r.get("zero_cost")
-            and r.get("measured_key") in lake_keys
-            and _dtypes_agree(lake_keys[r["measured_key"]], r)]
+def estimate_request(group: tuple) -> dict:
+    model, gpu, parallel, b, k = group
+    request = {"model_id": model, "gpu_sku": gpu, "decode_batch_size": b}
+    if k:
+        request["speculative_draft_tokens"] = k
+    if parallel_of(parallel):
+        request["parallel"] = parallel_of(parallel)
+    return request
 
 
-def check_estimate(rep: Report, label: str, hits: list, estimate: dict) -> None:
-    """Every hit must be measured, and the decode phase must count at least
-    one measured row that costs something."""
-    missing = [r["measured_key"] for r in hits if r.get("measured_state") != "measured"]
-    rep.check(not missing,
-              f"{label}: {len(hits) - len(missing)}/{len(hits)} per-op rows whose key "
-              f"the shared lake holds come back measured"
-              + (f" (missing e.g. {missing[0]})" if missing else ""))
-    rows = estimate.get("per_op_timing_decode") or []
-    costed = [r for r in rows if not r.get("zero_cost")]
-    measured = [r for r in costed if r.get("measured_state") == "measured"]
+def estimate_keys(estimate: dict, gpu: str) -> dict:
+    """The lookup keys the estimate's decode per-op rows price (zero-cost
+    rows excluded), each as browse's `key` filter spells it, with the
+    measured states the estimate reported for it."""
+    out: dict = {}
+    for r in estimate.get("per_op_timing_decode") or []:
+        if r.get("zero_cost") or not r.get("measured_key") or not r.get("dtype_env_json"):
+            continue
+        signature, _, shape = r["measured_key"].partition(" ")
+        key = {"signature": signature, "physical_shape": shape,
+               "dtype_env_json": json.loads(r["dtype_env_json"]), "gpu": gpu,
+               "phase": "decode"}
+        text = json.dumps(key, sort_keys=True)
+        out.setdefault(text, (key, set()))[1].add(r.get("measured_state"))
+    return out
+
+
+def check_estimate(rep: Report, label: str, keys: dict, held: dict, estimate: dict) -> None:
+    """`keys` from `estimate_keys`; `held[text]` is whether the lake holds
+    the key (browse), None when browse did not answer. The estimate and the
+    lake must agree on every answered key."""
+    answered = {t for t in keys if held.get(t) is not None}
+    lake = {t for t in answered if held[t]}
+    not_read = sorted(t for t in lake if keys[t][1] != {"measured"})
+    invented = sorted(t for t in answered - lake if "measured" in keys[t][1])
+    rep.note(f"{label}: {len(keys)} priced keys, {len(answered)} checked in browse, "
+             f"{len(lake)} held by the lake")
+    rep.check(not not_read,
+              f"{label}: {len(lake) - len(not_read)}/{len(lake)} keys the shared lake holds "
+              f"come back measured" + (f" (missing e.g. {not_read[0]})" if not_read else ""))
+    rep.check(not invented,
+              f"{label}: every key the estimate calls measured is one the lake holds"
+              + (f" ({len(invented)} are not, e.g. {invented[0]})" if invented else ""))
     cov = ((estimate.get("phases") or {}).get("decode") or {}).get("coverage") or {}
-    rep.note(f"{label}: decode coverage {cov.get('measured')}/{cov.get('total')}, "
-             f"non-zero-cost measured {len(measured)}/{len(costed)}")
-    rep.check(len(measured) > 0, f"{label}: decode measures at least one non-zero-cost row")
+    rep.note(f"{label}: decode coverage {cov.get('measured')}/{cov.get('total')}")
+
+
+def _kernel_bench(health: Any) -> dict:
+    """`/health`'s `detail.kernel_bench`, or {} when the body is not the
+    health document (an edge error page)."""
+    detail = health.get("detail") if isinstance(health, dict) else None
+    kb = detail.get("kernel_bench") if isinstance(detail, dict) else None
+    return kb if isinstance(kb, dict) else {}
 
 
 def lake_state(health: Optional[dict]) -> Optional[str]:
     """The Kernel Bench lake's state as `/health` reports it
     (`kernel_bench.lake.state`: `serving` when it serves)."""
-    kb = ((health or {}).get("detail") or {}).get("kernel_bench") or {}
-    return (kb.get("lake") or {}).get("state")
+    return (_kernel_bench(health).get("lake") or {}).get("state")
 
 
 def check_lake(rep: Report, health: Optional[dict]) -> bool:
@@ -202,8 +223,7 @@ def check_revisit(rep: Report, gpu: str, status: Optional[int], seconds: float) 
 
 
 def check_health(rep: Report, health: Optional[dict]) -> None:
-    kb = ((health or {}).get("detail") or {}).get("kernel_bench") or {}
-    lk = kb.get("lookups")
+    lk = _kernel_bench(health).get("lookups")
     if not rep.check(isinstance(lk, dict), "health reports kernel_bench.lookups"):
         return
     keys, rows = int(lk.get("keys") or 0), int(lk.get("rows") or 0)
@@ -225,7 +245,17 @@ class Client:
 
     def call(self, path: str, body: Optional[dict] = None,
              timeout: float = 300) -> tuple:
-        """(status, parsed JSON or None). Never raises on an HTTP status."""
+        """(status, parsed JSON or None). Never raises on an HTTP status. A
+        transport failure (no status at all: a TLS reset on the way) is asked
+        once more — it is no answer from the site; a site that is down fails
+        both."""
+        for _ in range(2):
+            status, parsed = self._call_once(path, body, timeout)
+            if status is not None:
+                break
+        return status, parsed
+
+    def _call_once(self, path: str, body: Optional[dict], timeout: float) -> tuple:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(
             self.base + path, data=data, method="POST" if data else "GET",
@@ -299,27 +329,26 @@ def run_estimate(rep: Report, c: Client, gpus: list) -> None:
         rows.extend((page or {}).get("items") or [])
     groups = candidate_groups(rows)
     rep.note(f"browse: {len(rows)} shared decode rows, "
-             f"{len(groups)} (model, gpu, parallel, B) groups")
+             f"{len(groups)} (model, gpu, parallel, B, K) groups")
     deadline = time.time() + 600
     while True:
         tried = 0
         retry_after = 0.0
-        for (model, gpu, parallel, b), keys in groups:
+        for group, _n in groups:
             if tried >= MAX_ESTIMATE_TRIES:
                 break
-            tried += 1
-            request = {"model_id": model, "gpu_sku": gpu, "decode_batch_size": b}
-            if parallel_of(parallel):
-                request["parallel"] = parallel_of(parallel)
-            status, est = c.call("/inference/estimate", request)
-            label = f"estimate {model} @{gpu} {parallel or 'tp1'} B={b}"
+            model, gpu, parallel, b, k = group
+            label = f"estimate {model} @{gpu} {parallel or 'tp1'} B={b} K={k}"
+            status, est = c.call("/inference/estimate", estimate_request(group))
             if status == 200 and est:
-                hits = lake_keys_in_estimate(keys, est)
-                if hits:
-                    check_estimate(rep, label, hits, est)
+                tried += 1
+                keys = estimate_keys(est, gpu)
+                held = lake_holds(c, keys)
+                if any(held.values()):
+                    check_estimate(rep, label, keys, held, est)
                     return
-                rep.note(f"{label}: no per-op key matches the "
-                         f"{len(keys)} lake keys, next group")
+                rep.note(f"{label}: the lake holds none of its {len(keys)} priced keys, "
+                         "next group")
                 continue
             if status == 503 and (est or {}).get("reason") == "still_computing":
                 retry_after = max(retry_after,
@@ -332,8 +361,24 @@ def run_estimate(rep: Report, c: Client, gpus: list) -> None:
         delay = min(max(retry_after, 5.0), 30.0)
         rep.note(f"estimate pool still computing; retrying in {delay:.0f}s")
         time.sleep(delay)
-    rep.check(False, f"no estimate reproduced a shared measurement's key "
-                     f"in {MAX_ESTIMATE_TRIES} tries")
+    rep.check(False, f"no estimate priced a key the shared lake holds "
+                     f"in {MAX_ESTIMATE_TRIES} answered tries")
+
+
+def lake_holds(c: Client, keys: dict) -> dict:
+    """For each of `estimate_keys`' keys, whether the shared lake holds a
+    row under it (browse's `key` filter), None when browse did not answer.
+    Concurrent: one browse read is seconds."""
+    def ask(key: dict) -> Optional[bool]:
+        path = ("/api/bench/browse?view=rows&source=shared&page_size=1&key="
+                + urllib.parse.quote(json.dumps(key)))
+        status, page = c.call(path, timeout=120)
+        if status == 200 and isinstance(page, dict):
+            return int(page.get("total") or 0) > 0
+        return None
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        answers = pool.map(ask, [key for key, _states in keys.values()])
+        return dict(zip(keys, answers, strict=True))
 
 
 #: The Gallery page's axes, as its bundle is built from them: the landing GPU.
