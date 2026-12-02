@@ -121,20 +121,30 @@ export function TopNav({ active }: { active: (typeof TABS)[number]["key"] | null
 const HEALTH_EVERY_MS = 45_000;
 const HEALTH_TIMEOUT_MS = 8_000;
 
+/** What the server was started on (`/health` detail.build): the transformers
+ *  that builds model skeletons, and when its code was committed. */
+type BuildInfo = { transformers: string | null; committed_at: string | null };
+
 /** Whether the backend answers `/health` — asked on load, every
- *  `HEALTH_EVERY_MS` while the tab is visible, and on returning to the tab. */
+ *  `HEALTH_EVERY_MS` while the tab is visible, and on returning to the tab —
+ *  and the build it reports. */
 function ApiStatus() {
   const [up, setUp] = useState<boolean | null>(null);
+  const [build, setBuild] = useState<BuildInfo | null>(null);
   useEffect(() => {
     let alive = true;
     const check = async () => {
       if (document.visibilityState === "hidden") return;
       let ok = false;
+      let info: BuildInfo | null = null;
       try {
         const r = await fetch("/health", { cache: "no-store", signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
         ok = r.ok;
+        if (ok) info = (await r.json())?.detail?.build ?? null;
       } catch { /* unreachable: stays false */ }
-      if (alive) setUp(ok);
+      if (!alive) return;
+      setUp(ok);
+      if (info) setBuild(info);
     };
     void check();
     const timer = setInterval(() => void check(), HEALTH_EVERY_MS);
@@ -151,16 +161,33 @@ function ApiStatus() {
   const [dot, text] = up === null ? ["bg-gray-300", "Checking API…"]
     : up ? ["bg-emerald-500 animate-pulse", "API Ready"]
     : ["bg-red-500", "API unavailable"];
+  const updated = build?.committed_at ? new Date(build.committed_at) : null;
+  const buildTitle = [
+    build?.transformers && `transformers ${build.transformers} (builds model skeletons; upgraded nightly)`,
+    updated && `Last updated ${updated.toLocaleString()}`,
+  ].filter(Boolean).join("\n");
   return (
     <div
       id="api-status"
       data-api-up={up === null ? undefined : String(up)}
       role="status"
-      title={up === false ? "The analysis server is not answering; results may fail to load. Retrying automatically." : undefined}
+      title={up === false ? "The analysis server is not answering; results may fail to load. Retrying automatically." : buildTitle || undefined}
       className={`hidden sm:flex lg:hidden xl:flex items-center gap-1.5 whitespace-nowrap text-xs ${up === false ? "text-red-600" : "text-gray-500"}`}
     >
       <span className={`w-1.5 h-1.5 rounded-full ${dot}`} />
       {text}
+      {build?.transformers && (
+        <span id="build-info" className="text-gray-400">
+          <span className="mx-1 text-gray-300">·</span>
+          transformers {build.transformers}
+          {updated && (
+            <>
+              <span className="mx-1 text-gray-300">·</span>
+              updated {updated.toLocaleDateString("en-CA")}
+            </>
+          )}
+        </span>
+      )}
     </div>
   );
 }

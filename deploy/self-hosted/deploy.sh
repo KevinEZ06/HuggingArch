@@ -14,6 +14,7 @@ cd "$root"
 [ -f "$HA_ENV_FILE" ] || { echo "missing $HA_ENV_FILE (template: $here/env.example)" >&2; exit 1; }
 [ "${NO_PULL:-0}" = 1 ] || git pull --ff-only
 export HA_GIT_SHA="$(git rev-parse HEAD)"
+export HA_GIT_COMMITTED_AT="$(git show -s --format=%cI HEAD)"
 # A value of the secrets file (KEY=value, optionally quoted), empty when unset.
 secret() { sed -n "s/^$1=['\"]\{0,1\}\([^'\"]*\)['\"]\{0,1\}\$/\1/p" "$HA_ENV_FILE" | tail -n 1; }
 compose=(docker compose -f "$here/docker-compose.yml")

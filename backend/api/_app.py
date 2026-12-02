@@ -11,7 +11,10 @@ import inspect
 import logging
 import os
 import re
+import subprocess
 from contextlib import asynccontextmanager
+from importlib import metadata
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -82,6 +85,46 @@ def _memory_report() -> dict:
     }
 
 
+def _committed_at() -> str | None:
+    """Commit time (ISO 8601) of the code this server runs. The image has no
+    `.git`; the deploy passes it as the build arg `HA_GIT_COMMITTED_AT`
+    (`deploy/self-hosted/deploy.sh`). A checkout asks git. Unknown is None."""
+    stamp = os.environ.get("HA_GIT_COMMITTED_AT", "").strip()
+    if stamp:
+        return stamp
+    try:
+        proc = subprocess.run(
+            ["git", "show", "-s", "--format=%cI", "HEAD"],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _dist_version(name: str) -> str | None:
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+#: What this process was started on: the transformers that builds model
+#: skeletons (bumped nightly by `update-transformers.yml`) and when its code
+#: was committed. Read once — a later `uv sync` under a running server does
+#: not change what it has loaded.
+_BUILD = {
+    "transformers": _dist_version("transformers"),
+    "committed_at": _committed_at(),
+}
+
+
+def _build_report() -> dict:
+    return dict(_BUILD)
+
+
 #: Named reports the service layer adds to `/health`'s `detail` (the Kernel
 #: Bench service's health). Each is called per request and must be cheap and
 #: bounded (a coroutine is awaited); one that raises is reported as its
@@ -107,6 +150,7 @@ async def health_details() -> dict:
 
 
 health_detail("memory", _memory_report)
+health_detail("build", _build_report)
 
 
 @asynccontextmanager

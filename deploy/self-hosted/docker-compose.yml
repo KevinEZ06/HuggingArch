@@ -31,6 +31,7 @@ services:
       args:
         <<: *route
         HA_GIT_SHA: ${HA_GIT_SHA:-}
+        HA_GIT_COMMITTED_AT: ${HA_GIT_COMMITTED_AT:-}
         # The runtime pulls the engine's published SOL / gallery / sweep
         # artifacts at start, so the build-time warm is skipped by default.
         HA_SKIP_WARM: ${HA_SKIP_WARM:-1}

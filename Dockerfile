@@ -177,6 +177,10 @@ RUN useradd --create-home --home-dir /home/specagent --shell /usr/sbin/nologin s
 # empty and the service reports `unknown`.
 ARG HA_GIT_SHA=""
 ENV HA_GIT_SHA=$HA_GIT_SHA
+# Its commit time, shown in the top bar as when the site was last updated
+# (`/health` detail.build).
+ARG HA_GIT_COMMITTED_AT=""
+ENV HA_GIT_COMMITTED_AT=$HA_GIT_COMMITTED_AT
 
 EXPOSE 8000
 
