@@ -1,10 +1,12 @@
 """Block label derivation — the one short name a block template goes by.
 It is computed once, when the block invocations are enumerated, and kept
-on the invocation (`BlockMeta.short_name`): the architecture diagram's
-block cards and group-sublayer cards (MTP / vision / etc.), the Inspector's
-composition and attention cards, and the inference per-op and memory tables'
-layer headers (`Program.block_label`) all read it there, so a block is named
-one way.
+on the invocation (`BlockMeta.short_name`): the Inspector's composition
+and attention cards and the inference per-op and memory tables' layer
+headers (`Program.block_label`) all read it there, so a block is named one
+way wherever it is shown whole. The architecture diagram's cards draw a run
+of layers or one position of a cycle — some of a template's layers — so
+they read the name without where the template runs (`BlockMeta.bare_name`,
+or the kind, `family_name`), their own layers beside it.
 
 Single rule, over the wrapper a block calls (`wrapper_of`: the template
 the loader synthesized it from, else the wrapper a hand-written one-node
@@ -42,9 +44,11 @@ answer for the other:
 A short name is a name: two templates of one stack must not share it. When
 the labels collapse two (DeepSeek-V4's hash-routed and score-routed MoE
 are both "CSA + MoE FFN"), `distinct_block_labels` tells them apart by
-where each runs (`· layer 2` / `· layers 4, 6, …, 60 (every 2)`); only
-where the layers cannot (no layers known, or the same ones) does it show
-the arguments that differ by their component names.
+where each runs in the whole stack (`· layer 2` / `· layers 4, 6, …, 60
+(every 2)`); only where the layers cannot (no layers known, or the same
+ones) does it show the arguments that differ by their component names.
+That location is true of the template's layers taken together and of no
+smaller set of them, which is why a card drawing a part does not show it.
 """
 from __future__ import annotations
 

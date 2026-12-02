@@ -376,12 +376,11 @@ def build_architecture_view(summary, layer_groups, resolved_spec, format_params,
         for template in program.blocks:
             by_tmpl.setdefault(template.name, template)
 
-    def _block_label(tmpl, count, block_groups_count):
-        """Build label and detail for a block group.
-
-        The label is the invocation's short name (`BlockMeta.short_name`),
-        the one every page shows the block by.
-        """
+    def _block_detail(tmpl, count):
+        """Whether a block group is MoE, and its detail line: how many
+        layers, its attention variant, its routing. The name is not here:
+        a card drawing the whole template reads `BlockMeta.short_name`,
+        the layout's cards (some of its layers) name it themselves."""
         invocation = by_tmpl[tmpl]
         call = invocation.attention_call()
         # KDA keeps a GatedDeltaNet-shaped cache, but the architecture card
@@ -396,7 +395,7 @@ def build_architecture_view(summary, layer_groups, resolved_spec, format_params,
             detail_parts.append(
                 f"Top-{ffn_info['top_k']}/{ffn_info['num_experts']}")
 
-        return invocation.meta.short_name, is_moe, " · ".join(detail_parts)
+        return is_moe, " · ".join(detail_parts)
 
     # Walk the tree spine — groups become extra sections, everything else is main path
     layers = []
@@ -431,7 +430,7 @@ def build_architecture_view(summary, layer_groups, resolved_spec, format_params,
             # render as a single empty `type=op` placeholder.
             return _with_stream_maps(program, metas_at.get(path, []),
                                      _layout_assignments_in_order(
-                                         metas_at.get(path, []), _block_label))
+                                         metas_at.get(path, []), _block_detail))
         if sub.kind == "block" and path in metas_at:
             tmpl = metas_at[path][0].template_name
             invocation = by_tmpl[tmpl]
@@ -568,7 +567,7 @@ def build_architecture_view(summary, layer_groups, resolved_spec, format_params,
                 # into a single "cycle" card so the diagram reflects the
                 # real interleaved layout.
                 cards = _layout_assignments_in_order(
-                    metas_at.get(path, []), _block_label,
+                    metas_at.get(path, []), _block_detail,
                 )
                 layers.extend(_with_stream_maps(
                     program, metas_at.get(path, []), cards))
@@ -577,8 +576,8 @@ def build_architecture_view(summary, layer_groups, resolved_spec, format_params,
                     continue
                 template = metas_at[path][0].template_name
                 count = entry.repeat if entry.repeat is not None else 1
-                label, is_moe, detail = _block_label(template, count, 1)
-                layers.append({"name": label, "type": "moe_block" if is_moe else "dense_block",
+                is_moe, detail = _block_detail(template, count)
+                layers.append({"name": by_tmpl[template].meta.short_name, "type": "moe_block" if is_moe else "dense_block",
                                "detail": detail, "expandable": True,
                                "template": template})
             else:
