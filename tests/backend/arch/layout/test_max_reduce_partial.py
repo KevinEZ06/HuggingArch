@@ -180,7 +180,7 @@ def test_the_exported_comm_row_names_the_reduction_operator(op, expected):
         resolved_spec=_resolved(op),
         parallel=ParallelConfig(tp_attention=TP, tp_dense_ffn=TP),
         batch_size=1, avg_input_tokens=16, avg_output_tokens=0,
-        phase="prefill", breakdown=False)
+        phase="prefill", breakdown=False, gpu=None)
     reducers = {row.get("comm_reducer") for row in result.per_op_timing
                 if row.get("comm_op") == "all_reduce"
                 and int(row.get("comm_world", 1) or 1) > 1}
@@ -199,3 +199,50 @@ def test_max_reduce_is_benchable():
     assert get_signature("max_reduce") is not None
     assert get_ref("max_reduce") is not None
     assert [p for p in all_providers() if p.signature == "max_reduce"]
+
+
+# max first: the sum case is the one that already worked.
+@pytest.mark.parametrize("reducer", ["max", "sum"])
+def test_a_row_cut_finalize_is_recognised_as_a_reduce_scatter(reducer):
+    """`reduce_scatter(max)` leaves the same cut `reduce_scatter(sum)` does
+    — each member of the group keeps the shard whose elements it reduced —
+    so the geometry recogniser admits every single-value reducer. Reverting
+    `lower.reduce_scatter` to sum-only must fail here."""
+    from backend.arch.layout import lower
+    from backend.arch.layout.edge import EdgeState
+    from backend.arch.layout.groups import ProcessGroupFamily
+    from backend.arch.layout.layout import Replicated, sharded
+    from backend.arch.layout.value import Partial
+
+    group = ProcessGroupFamily(id="tp", groups=(tuple(range(TP)),))
+    # The cut a reduce_scatter over this group leaves — which is exactly
+    # what the recogniser compares the required layout against.
+    whole = Replicated(scope=group.ranks())
+    arrived = EdgeState((whole, whole),
+                        Partial(reducer=reducer, group=group))
+    required = EdgeState((whole, sharded(group)), None)
+
+    class Rule:
+        """The owner cells the recogniser compares: the required cut's and
+        the reducing group's are the same ones, which is the match."""
+
+        def axis_owner_cells(self, axis):
+            del axis
+            return tuple(range(TP))
+
+    assert lower.reduce_scatter(Rule(), arrived, required) \
+        == (("tp", "reduce_scatter"),)
+
+
+def test_max_reduce_declares_no_alternate_rank_frame():
+    """The axis drop is rank-polymorphic and `shape_out` is the canonical
+    rank, so an `alt_shape_in` for the per-head frame would promise a
+    rank-4 output that declaration does not describe. Pinned against the
+    declaration, not inferred from a walk: re-adding the alt frame has to
+    fail somewhere, and the rank rule happily answers either way."""
+    from backend.arch.ops import OP_REGISTRY
+
+    assert not OP_REGISTRY["max_reduce"].alt_shape_in
+    # The dual it mirrors says the same, which is why this is the rule and
+    # not an exception for the new op.
+    assert not OP_REGISTRY["sum_reduce"].alt_shape_in
