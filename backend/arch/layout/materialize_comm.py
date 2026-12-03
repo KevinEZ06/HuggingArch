@@ -182,6 +182,13 @@ class PhysicalCollective:
     #: (`materialize_rows.exchange_row`), and every other collective — the
     #: Ulysses CP exchange included — carries None and is priced flat.
     route_fanout: Optional[RouteFanout] = None
+    #: The reduction operator of a reducing collective (`all_reduce`,
+    #: `reduce_scatter`), as the finalized Partial declared it. Price is
+    #: the same for every single-value reducer — the payload is the output
+    #: buffer either way — but the kernel is not (ncclSum vs ncclMax), so
+    #: the record carries which one rather than leaving `op` to imply sum.
+    #: Inert on a non-reducing collective, which keeps the default.
+    reducer: str = "sum"
     meta: Tuple[Tuple[str, Any], ...] = field(default=())
     dedup_key: Optional[Tuple[Any, ...]] = field(
         default=None, compare=False, repr=False

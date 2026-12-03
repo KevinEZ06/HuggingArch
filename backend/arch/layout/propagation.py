@@ -1198,7 +1198,9 @@ class LayoutPropagation(Rule):
 
     def contract(self, node: Any, axis: AxisLayout, use: AxisUse,
                  what: str) -> Optional[Partial]:
-        """Reduce along `axis`. Replicated is free; otherwise a Partial(sum).
+        """Reduce along `axis`. Replicated is free; otherwise a Partial
+        under this axis_use's own statistic — `sum` for a contraction,
+        `max` for a maximum, each with its registered payload schema.
 
         A plan-owned or unregistered statistic has no generic accumulator
         and must be handled by its execution plan.
@@ -1209,8 +1211,11 @@ class LayoutPropagation(Rule):
                 f"{node.display_path}: sharded {what} is owned by "
                 f"execution plan {use.plan or '<none>'} / statistic "
                 f"{use.param!r} and has no generic accumulator")
+        # The statistic the axis_use declares, not a fixed one: lowering a
+        # max reduction as Partial(sum) would price correctly (same
+        # ("value",) payload) and merge wrongly, without raising.
         cell = self.cell(node, what,
-                         transfer(CONTRACT, (axis,), reducer=SUM))
+                         transfer(CONTRACT, (axis,), reducer=use.param))
         pending = cell.pending_reduction
         return (pending.with_provenance(node.uid)
                 if pending is not None else None)
@@ -1300,7 +1305,8 @@ _HANDLERS = {
     "linear_param": _linear.linear,
     "linear_external_weight": _linear.linear_external_weight,
     "per_head_linear": _linear.per_head_linear,
-    "sum_reduce": _linear.sum_reduce,
+    "sum_reduce": _linear.axis_reduce,
+    "max_reduce": _linear.axis_reduce,
     "token_pool_compressor": _linear.unary,
     "hc_split_sinkhorn": _moe.hc_split_sinkhorn,
     "hc_mix": _moe.hc_mix,

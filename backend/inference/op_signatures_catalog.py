@@ -2974,6 +2974,19 @@ register_signature(OpSignature(
     doc="Sum over one axis: x[rows, d_reduce, d_model] → y[rows, d_model].",
 ))
 
+# Same tensor walk as the sum, a compare instead of an add: timed on the
+# axis the graph reduces, for the same reason.
+register_signature(OpSignature(
+    name="max_reduce",
+    binds_ops=("max_reduce",),
+    inputs=(
+        TensorLayout("x", (("B", "s_query"), "d_reduce", "d_model")),
+    ),
+    dtype_slots=("activation",),
+    shape_projection="reduce_axis",
+    doc="Max over one axis: x[rows, d_reduce, d_model] → y[rows, d_model].",
+))
+
 
 def _binary_act(name: str, doc: str, first=0) -> None:
     """`first`: the operand `a` is — a primitive op's position 0, or the

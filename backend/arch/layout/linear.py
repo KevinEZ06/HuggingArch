@@ -310,16 +310,20 @@ def per_head_linear(rule: LayoutPropagation, node: Any,
     return required, rule.produced_state(
         node, (*need.layout[:-1], w_out), out_value, need.workload)
 
-def sum_reduce(rule: LayoutPropagation, node: SpecIRNode,
+def axis_reduce(rule: LayoutPropagation, node: SpecIRNode,
                 states: List[Optional[EdgeState]],
                 in_shapes: Sequence[Any]
                 ) -> Tuple[List[EdgeState], EdgeState]:
-    """Sum along any declared tensor axis, dropping that axis."""
+    """Reduce along any declared tensor axis, dropping that axis.
+
+    The statistic comes from the node's own axis_use, not from this
+    function's name: one lowering serves every single-value reduction, and
+    the Partial it leaves carries that op's reducer."""
     index, state = rule.sole(node, states)
     if not in_shapes or not in_shapes[0] \
             or len(in_shapes[0]) != len(state.layout):
         raise ValueError(
-            f"{node.display_path}: sum_reduce input shape does not match "
+            f"{node.display_path}: {node.op} input shape does not match "
             "the arriving state")
     axis = node.axis
     axis = -1 if axis is None else int(axis)
@@ -329,9 +333,10 @@ def sum_reduce(rule: LayoutPropagation, node: SpecIRNode,
         raise ValueError(
             f"{node.display_path}: reduction axis {axis} outside rank "
             f"{len(state.layout)}")
+    use = AXIS_USE[node.op]["in"]
     pending = rule.contract(
-        node, state.layout[axis], AXIS_USE["sum_reduce"]["in"],
-        f"axis {axis} sum contraction")
+        node, state.layout[axis], use,
+        f"axis {axis} {use.param} contraction")
     required = list(states)
     required[index] = state
     return required, EdgeState(
