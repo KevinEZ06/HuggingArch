@@ -3,7 +3,8 @@
 
 A release is not a sequence of facts remembered by an operator.  It is:
 
-1. warm the local release caches;
+1. warm the local release caches, then delete the SOL bundles this code
+   does not read (`scripts/prune_sol_pool.py`);
 2. publish the three immutable Supabase artifacts;
 3. verify the indexes this deployment will read;
 4. push ``HEAD`` to ``main`` and wait for the tests -> release gate;
@@ -106,6 +107,10 @@ def prepare(workers: int) -> None:
     _run([sys.executable, "-m", "backend.warm_caches",
           "--workers", str(workers), "--nice", "0"], mode=mode,
          env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
+    # The warm has written this code's bundles: what it does not read goes
+    # (earlier schemas and keys), before the pool is published.
+    _run([sys.executable, "scripts/prune_sol_pool.py",
+          "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_sol_pool.py",
           "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_gallery_cache.py",

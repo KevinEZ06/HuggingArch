@@ -1,11 +1,24 @@
 import tarfile
 import json
 
+import pytest
+
 from scripts.publish_sol_pool import build
+from backend.inference.sol_data import ServingLawPool
 from backend.sol_pool_artifact import _expand_traces
 
 
-def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path):
+@pytest.fixture
+def every_bundle_live(monkeypatch):
+    """These tests pin the archive's FORMAT on hand-made bundles; which
+    bundles ship (`ServingLawPool.liveKeys`) is
+    `test_sol_pool_prune.test_publish_ships_only_live_bundles`'s."""
+    monkeypatch.setattr(ServingLawPool, "liveKeys", lambda self: {
+        path.name for path in self.root.glob("*/*")})
+
+
+def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path,
+                                                         every_bundle_live):
     root = tmp_path / "sol"
     bundle = root / "ab" / "bundle"
     bundle.mkdir(parents=True)
@@ -22,7 +35,8 @@ def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path):
         ]
 
 
-def test_trace_bodies_ship_factored_and_expand_back(tmp_path):
+def test_trace_bodies_ship_factored_and_expand_back(tmp_path,
+                                                   every_bundle_live):
     root = tmp_path / "sol"
     first = root / "ab" / "first"
     second = root / "cd" / "second"

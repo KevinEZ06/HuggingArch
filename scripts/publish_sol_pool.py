@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 from typing import Iterable
 
-from backend.inference.sol_data import walkRecordSchema
+from backend.inference.sol_data import ServingLawPool, walkRecordSchema
+from backend.inference.sol_pool import SolPool
 from backend.release_artifacts import publish as publish_artifact
 from backend.release_artifacts import write_archive
 
@@ -29,18 +30,21 @@ _BLOCK_MIN_TRACES = 2
 
 
 def build(root: Path, destination: Path) -> int:
-    manifests = sorted(root.glob("*/*/manifest.json"))
-    if not manifests:
-        raise ValueError(f"no SOL bundles under {root}")
-    # A bundle being written lives beside its key until it is swapped in
+    # Only the bundles this code reads ship (`ServingLawPool.liveKeys`): a
+    # release pool keeps every earlier schema's bundles, under keys no
+    # current reader asks for. A bundle being written lives beside its key
     # (`SolPool._swapIn`: `<key>.<pid>.<thread>.new` / `.old`, the writer's
-    # lock `<key>.writer`); a key itself has no dot. Only bundle files ship
-    # (a pool root holds nothing else but install markers and this table).
+    # lock `<key>.writer`) and is never live.
+    live = ServingLawPool(SolPool(root)).liveKeys()
+    manifests = sorted(path for path in root.glob("*/*/manifest.json")
+                       if path.parent.name in live)
+    if not manifests:
+        raise ValueError(f"no current SOL bundles under {root}")
     files = sorted(
         path for path in root.rglob("*")
         if path.is_file() and path.name != ".writer"
         and len(path.relative_to(root).parts) == 3
-        and "." not in path.relative_to(root).parts[1])
+        and path.relative_to(root).parts[1] in live)
     bodies: dict[Path, dict] = {}
     pairs: set = set()
     for path in files:

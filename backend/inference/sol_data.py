@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import pathlib
+import shutil
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -480,6 +482,43 @@ class ServingLawPool:
         """The bare pool's directory: content bundles live beside the
         environment bundles that link them, so an artifact of the directory holds both."""
         return self.pool.root
+
+    def liveKeys(self) -> set[str]:
+        """The bundles a reader of this code can reach: every environment
+        bundle whose manifest is the current canonical walk record
+        (`walkManifestIsValid`) and every content bundle one of its records
+        links to. Anything else in the directory is an earlier schema's, an
+        earlier key's, or a link no current record names: no reader asks for
+        it, and an artifact of the pool need not carry it
+        (`scripts/publish_sol_pool.py`)."""
+        live: set[str] = set()
+        for manifest in sorted(pathlib.Path(self.root).glob("*/*/manifest.json")):
+            key = manifest.parent.name
+            # A bundle being swapped in sits beside its key (`<key>.<pid>…`).
+            if "." in key or not walkManifestIsValid(self.pool.manifest(key)):
+                continue
+            live.add(key)
+            for _recordId, value in self.pool.records(key):
+                if isinstance(value, dict) and value.get("link"):
+                    live.add(value["link"])
+        return live
+
+    def prune(self) -> tuple[int, int]:
+        """Delete every bundle `liveKeys` does not name; `(kept, removed)`.
+        Refused while nothing is live — before a warm of this code has
+        produced its bundles, pruning would leave readers nothing at all."""
+        live = self.liveKeys()
+        if not live:
+            raise ValueError(
+                f"no current bundle under {self.root}: warm this code first, "
+                "then prune what it does not read")
+        removed = 0
+        for directory in sorted(pathlib.Path(self.root).glob("*/*")):
+            key = directory.name
+            if directory.is_dir() and "." not in key and key not in live:
+                shutil.rmtree(directory)
+                removed += 1
+        return len(live), removed
 
 
 # One process reads and writes one pool. Distinct wrappers around the same
