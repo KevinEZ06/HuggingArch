@@ -144,9 +144,18 @@ class LeafAccess:
     weight_elems: int = 0
     weight_dtype_bytes: float = 0.0
     act_dtype_bytes: float = 0.0
-    #: Activation dtype **name** when the deployment stated one. Peak
-    #: FLOPs dispatch reads this, not `act_dtype_bytes`.
+    #: The dtype **name** the matmul runs at on the card
+    #: (`ResolvedPrecision.runs_at`): the compute dtype where the card lists
+    #: its launch's families, else the framework's fallback. Peak FLOPs
+    #: dispatch reads this, not `act_dtype_bytes`.
     act_dtype: Optional[str] = None
+    #: Whether the activation is converted as declared there — False where
+    #: the matmul runs weight-only (`ResolvedPrecision.runs_at`).
+    converts: bool = True
+    #: Whether the card can run it at all: False for a dtype the deployment
+    #: chose and the card lists no column for (refused where it is priced,
+    #: `NoPeakForDtype`).
+    runnable: bool = True
     scale_dtype_bytes: float = 4.0
     act_in_dtype_bytes: float = 0.0
     act_out_dtype_bytes: float = 0.0
@@ -433,9 +442,12 @@ class _TrafficRow(NamedTuple):
     weight_elems: Any = 0
     #: `LeafAccess.weight_packs`.
     weight_packs: WeightPacks = WeightPacks()
-    #: The dtype whose peak column the leaf's matmul runs at
-    #: (`ResolvedPrecision.compute_dtype`).
+    #: The dtype whose peak column the leaf's matmul runs at, whether it
+    #: converts there, and whether the card runs it
+    #: (`ResolvedPrecision.runs_at`).
     act_dtype: Optional[str] = None
+    converts: bool = True
+    runnable: bool = True
     #: The substitution record the params figure was priced from (identity →
     #: runtime extent), for the popover's substituted line.
     params_bindings: Optional[Mapping[Any, Any]] = None
@@ -717,9 +729,10 @@ def _leaf_traffic_rows(analysis: Any, *,
             act_out_extent=t.act_writes,
             table=t.table,
             act_width=precision.edge_bytes(node.role, graph.stack_of(node)),
-            act_dtype=precision.compute_dtype(
-                node.role, graph.stack_of(node), reps,
-                operand=t.operand_dtype),
+            **dict(zip(("act_dtype", "converts", "runnable"),
+                       precision.runs_at(node.role, graph.stack_of(node),
+                                         reps, operand=t.operand_dtype),
+                       strict=True)),
             mma_dtypes=precision.mma_dtypes(
                 node.role, graph.stack_of(node), reps,
                 operand=t.operand_dtype),
@@ -934,7 +947,8 @@ def _access_row(row: _TrafficRow, rank: Optional[_TrafficRow], *,
         weight_elems=floored(row.weight_elems),
         weight_dtype_bytes=ratio(weight, row.weight_elems, empty=0.0),
         act_dtype_bytes=act_dtype_bytes,
-        act_dtype=row.act_dtype,
+        act_dtype=row.act_dtype, converts=row.converts,
+        runnable=row.runnable,
         scale_dtype_bytes=scale_dtype_bytes,
         act_in_dtype_bytes=in_dt_display,
         act_out_dtype_bytes=out_dt_display,

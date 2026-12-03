@@ -38,7 +38,7 @@ def test_cp_prefill_completes(model_id, batch, seq):
     from backend.inference.pipeline import analyze
     resolved = resolve_snapshot(model_id, shared_loader())
     analyze(resolved, parallel=ParallelConfig(cp=2), batch_size=batch,
-            avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False)
+            avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
 
 
 def test_routed_rows_split_as_a_mean_under_cp():
@@ -53,7 +53,7 @@ def test_routed_rows_split_as_a_mean_under_cp():
     one, two = (
         {r["aggregation_id"]: r for r in analyze(
             resolved, parallel=ParallelConfig(cp=cp), batch_size=2,
-            avg_input_tokens=1024, avg_output_tokens=0, phase="prefill", breakdown=False).per_op_timing}
+            avg_input_tokens=1024, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None).per_op_timing}
         for cp in (1, 2))
     routed = [k for k in one if ".experts." in k and one[k]["flops_per_rank"]]
     assert routed

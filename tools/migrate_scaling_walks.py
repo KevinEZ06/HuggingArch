@@ -305,6 +305,7 @@ def build_plan(model: str, walk_card: str) -> Optional[BundlePlan]:
         metadata={
             "cards": list(walk_plan["cards"]),
             "layoutsByCard": walk_plan["layoutsByCard"],
+            "viewLayoutsByCard": _walk_plan(resolved, view)["layoutsByCard"],
             "contexts": list(GALLERY_SEQ_LENS),
             "facts": walk_key.facts.to_json(),
             "recordSchema": walkRecordSchema,
@@ -335,7 +336,7 @@ def migrate(
     *,
     dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Extend every incomplete model × walk-class bundle; return counts."""
+    """Extend every incomplete model × card-environment bundle; return counts."""
     extended = added = 0
     for model in models:
         for walk_card in walk_cards:
@@ -379,7 +380,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--gpu",
         action="append",
         dest="gpus",
-        help="GPU whose walk class is migrated (repeatable)",
+        help="GPU whose environment's bundle is migrated (repeatable)",
     )
     parser.add_argument(
         "--workers", type=int, default=None, help="compute worker count"

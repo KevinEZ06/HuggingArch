@@ -24,7 +24,7 @@ from backend.arch.eval.fusion import Framework
 from backend.arch.eval.program import Program
 from backend.arch.eval.traffic import derive
 from backend.arch.eval.transforms import Deployment
-from backend.inference.framework_bindings import get_binding
+from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
 from backend.arch.eval.fusion import Fusion
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from tests.snapshots import resolve_snapshot, shared_loader, shared_walk
@@ -36,7 +36,7 @@ def _analysis(program: Program, framework: str = ""):
     deployment = Deployment(program).at(batch=1, input_tokens=256)
     if framework:
         deployment = deployment.fused(
-            Framework.of(get_binding(framework), FUSION_SCHEMES))
+            Framework.of(get_binding(framework), FUSION_SCHEMES, UNKNOWN_CARD))
     return shared_walk(deployment)
 
 

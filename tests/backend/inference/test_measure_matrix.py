@@ -100,9 +100,10 @@ def test_record_k_views_share_keys_but_keep_their_formula_variants():
 
 
 def test_a_record_table_refuses_a_key_that_names_a_card():
-    """A serving-law table is a walk class's: its keys are derived with no
-    card (`sol_law._measurePointTables`), and a reader stamps its own. A
-    measure that names one did not come from that derivation."""
+    """A serving-law table is a walk's, read on every card that answers its
+    decisions alike: its keys are derived with no card
+    (`sol_law._measurePointTables`), and a reader stamps its own. A measure
+    that names one did not come from that derivation."""
     with pytest.raises(ValueError, match="names a card"):
         _measurePointsToJson(
             [(1024, 1, 0, False, _measure("T_0*n_0", (2.0,)))])

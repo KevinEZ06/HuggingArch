@@ -51,14 +51,18 @@ def _sweep_calls(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _walk_calls(monkeypatch):
-    """Stub the Scaling class walks; records the walk cards of each call."""
+    """Stub the Scaling card walks; records the walk cards of each call."""
     calls = []
 
     async def fake_walks(models, gpus, walk_cards=None):
         calls.append(list(walk_cards or []))
         return len(walk_cards or [])
 
+    async def fake_card_walks(models, cards, *, scaling):
+        return len(cards)
+
     monkeypatch.setattr(warm, "ensureSharedWalks", fake_walks)
+    monkeypatch.setattr(warm, "ensureCardWalks", fake_card_walks)
     return calls
 
 
@@ -317,11 +321,15 @@ def test_the_warm_runs_its_jobs_in_its_pool(monkeypatch):
     assert seen["offline"] and seen["stopped"]
 
 
-def test_each_walk_class_is_one_chain_its_scaling_walks_after_its_views(
+def test_a_models_walks_come_first_then_each_environment_reads_them(
         monkeypatch, _frontier_calls, _walk_calls, _sweep_calls):
-    """The default warm runs one chain per walk class: the class's Gallery
-    views in Gallery order (the first walks, the rest price it), then the
-    class's Scaling walks; the sweeps project once every chain is done,
+    """The default warm walks first — every Gallery model on all the
+    Gallery's cards together, then the featured cohort on the Scaling
+    series' cards (`ensureCardWalks`, `ensureSharedWalks`: one model's card
+    environments in one pass, so a layout is walked once for every bundle
+    whose cards answer its recorded decisions alike) — then draws the views,
+    one chain per card environment in Gallery order, each reading its
+    environment's kept bundle; the sweeps project once all of it is done,
     told the walks are ensured."""
     events = []
 
@@ -329,32 +337,32 @@ def test_each_walk_class_is_one_chain_its_scaling_walks_after_its_views(
         events.append(("view", view.gpu_sku))
         return _OK
 
+    async def fake_card_walks(models, cards, *, scaling):
+        events.append(("card walks", tuple(cards), scaling))
+        return len(cards)
+
     async def fake_walks(models, gpus, walk_cards=None):
-        events.append(("walks", tuple(walk_cards)))
-        return len(walk_cards)
+        events.append(("walks", tuple(warm.scaling_walk_cards(gpus))))
+        return len(warm.scaling_walk_cards(gpus))
 
     async def fake_sweeps(**kwargs):
         events.append(("sweeps", kwargs.get("walks")))
         return 1
 
     monkeypatch.setattr(warm, "warm_frontier", fake_frontier)
+    monkeypatch.setattr(warm, "ensureCardWalks", fake_card_walks)
     monkeypatch.setattr(warm, "ensureSharedWalks", fake_walks)
     monkeypatch.setattr(warm, "warm_sweeps", fake_sweeps)
     assert warm.main([]) == 0
     from backend.inference.card import Card
-    klass = {gpu: Card.of(gpu).klass.key() for gpu in GALLERY_GPUS}
-    views = [gpu for kind, gpu in events if kind == "view"]
-    assert views[0] == GALLERY_LANDING_GPU
     gallery = warm._gallery_gpus()
-    for key in set(klass.values()):
-        mine = [g for g in views if klass[g] == key]
-        assert mine == [g for g in gallery if klass[g] == key]
-    walked = [cards for kind, cards in events if kind == "walks"]
-    assert sorted(c for cards in walked for c in cards) == sorted(
-        warm.scaling_walk_cards(None))
-    for cards in walked:
-        key = Card.of(cards[0]).klass.key()
-        last_view = max((i for i, (kind, gpu) in enumerate(events)
-                         if kind == "view" and klass[gpu] == key), default=-1)
-        assert events.index(("walks", cards)) > last_view
+    assert events[0] == ("card walks", tuple(gallery), False)
+    assert events[1] == ("walks", tuple(warm.scaling_walk_cards(None)))
+    views = [gpu for kind, gpu, *_ in events if kind == "view"]
+    assert views[0] == GALLERY_LANDING_GPU
+    assert all(kind == "view" for kind, *_ in events[2:-1])
+    env_key = {gpu: Card.of(gpu).environment.key() for gpu in GALLERY_GPUS}
+    for key in set(env_key.values()):
+        mine = [g for g in views if env_key[g] == key]
+        assert mine == [g for g in gallery if env_key[g] == key]
     assert events[-1] == ("sweeps", len(warm.scaling_walk_cards(None)))

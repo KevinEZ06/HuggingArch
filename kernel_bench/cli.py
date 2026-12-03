@@ -77,7 +77,7 @@ def _cmd_plan(argv: List[str]) -> int:
             # `mhc_pre_gemm`, `mhc_pre_big_fuse`, `mhc_fused_post_pre`) are
             # absent here and `hc_mix` + `hc_split_sinkhorn` stand in their
             # place; under `get_binding("vllm").deployed(ServingDeployment
-            # .at(gpu_sku="H100-SXM", ...))` the four appear and the two
+            # .at(...))` planned on an H100-SXM the four appear and the two
             # naive ops do not. Same model, same phase, same framework.
             #
             # So: this command is for eyeballing shapes, not for deciding

@@ -811,7 +811,7 @@ class TestPerOpRowsByDeclaration:
         from tests.backend.arch.test_prefix_streams import _resolved
         return analyze(_resolved("decl_route_toy"),
                        parallel=ParallelConfig.from_dict({}),
-                       batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=True).per_op_timing
+                       batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=True, gpu=None).per_op_timing
 
     def _estimate(self, prefill, decode):
         from backend.api.routes import inference as route

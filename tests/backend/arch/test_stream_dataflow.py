@@ -1435,7 +1435,7 @@ model:
     from backend.inference.parallel_config import ParallelConfig
     from backend.inference.pipeline import analyze
     result = analyze(resolved, parallel=ParallelConfig(), batch_size=1,
-                     avg_input_tokens=16, avg_output_tokens=0, phase="prefill", breakdown=False)
+                     avg_input_tokens=16, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
     program = result.pre_program
     access = result.pre_kv_access.values
     by_name = {}

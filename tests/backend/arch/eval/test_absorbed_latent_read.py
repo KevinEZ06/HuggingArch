@@ -42,7 +42,7 @@ from backend.arch.eval.traffic import derive
 from backend.arch.eval.transforms import (
     DECODE, Deployment, isolate_resolved,
 )
-from backend.inference.framework_bindings import get_binding
+from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from tests.snapshots import backbone_call, resolve_snapshot, shared_loader
 
@@ -77,7 +77,7 @@ def _isolated(resolved, component):
 
 
 def _framework() -> Framework:
-    return Framework.of(get_binding("vllm"), FUSION_SCHEMES)
+    return Framework.of(get_binding("vllm"), FUSION_SCHEMES, UNKNOWN_CARD)
 
 
 def _decode(resolved) -> Deployment:

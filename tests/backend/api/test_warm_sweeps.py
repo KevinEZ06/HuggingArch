@@ -146,20 +146,21 @@ def test_warm_request_matches_frontend_first_visitor_key(isolated):
     )
 
 
-def test_scaling_warm_produces_each_missing_card_class_once(monkeypatch):
+def test_scaling_warm_produces_each_missing_card_environment_once(monkeypatch):
     """The producer fills canonical walks before projecting Scaling cells."""
     import backend.api.warm as warm
 
     calls = []
 
-    async def fakeKeep(model, gpu):
-        calls.append((model, gpu))
-        return True
+    async def fakeKeep(model, cards, *, scaling):
+        calls.append((model, list(cards), scaling))
+        return len(cards)
 
-    monkeypatch.setattr(warm, "keepSharedWalk", fakeKeep)
+    monkeypatch.setattr(warm, "keepSharedWalks", fakeKeep)
     assert asyncio.run(warm.ensureSharedWalks(
         ["test/Model"], ["RTX-4090", "B200", "GB200"])) == 2
-    assert calls == [("test/Model", "RTX-4090"), ("test/Model", "GB200")]
+    # One pass over the model's card environments: each one's walk card once.
+    assert calls == [("test/Model", ["RTX-4090", "GB200"], True)]
 
 
 def test_warm_then_serve_is_a_hit_not_a_recompute(isolated):

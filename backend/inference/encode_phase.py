@@ -36,6 +36,7 @@ from backend.arch.eval.transforms import Deployment
 from backend.arch.layout.persistent import physical_artifacts, resident_weights
 
 from .activation_peak import activation_peak_at
+from .framework_bindings import CardEnvironment
 from .calibration_overlay import overlay_walk
 from .phase_formulas import enrich_module_breakdown
 from .row_roofline import RowRoofline
@@ -237,7 +238,7 @@ def plan_encode(*, resolved: Any, parallel: Any, batch: int,
         media_rows = step.analysis.media_rows()
         peak = activation_peak_at(
             step, framework_binding=overlay_kwargs["framework_binding"],
-            overhead_bytes=0)
+            card=CardEnvironment.of(overlay_kwargs["gpu"]), overhead_bytes=0)
         entry.update(
             weight_bytes_per_rank=_weight_bytes_per_rank(
                 step.analysis, stack.name),

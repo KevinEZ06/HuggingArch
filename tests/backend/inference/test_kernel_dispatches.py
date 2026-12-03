@@ -5,6 +5,7 @@ and the COMPLETE identity that provider resolves for a real invocation; then
 latest must use that exact pair and fall no further.
 """
 from __future__ import annotations
+from backend.inference.framework_bindings import CardEnvironment
 
 import functools
 import json
@@ -17,6 +18,7 @@ from backend.inference.calibration_overlay import (
     WorkloadShape, build_deployment_context, point_keys)
 from backend.inference.framework_bindings import (
     DispatchDecision, ServingDeployment, get_binding)
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.op_calibration import (
     CalibrationRegistry, merge_validated_rows, select_time)
 from backend.inference.parallel_config import ParallelConfig
@@ -46,7 +48,7 @@ def _points(model: str, phase: str, batch: int,
         activation = ResolvedPrecision(
             precision, Program.of(resolve_snapshot(model))).model_dtype
     binding = get_binding("vllm").deployed(ServingDeployment.at(
-        gpu_sku=gpu_sku, activation_dtype=activation,
+        activation_dtype=activation,
         server_flags=dict(server_flags or ())))
     resolved = resolve_snapshot(model)
     phase_info = phase_binding(
@@ -59,10 +61,11 @@ def _points(model: str, phase: str, batch: int,
         resolved, parallel=parallel_config, framework_binding=binding,
         batch_size=batch, avg_input_tokens=2048, avg_output_tokens=0,
         phase=phase, include_aux_timing=True, breakdown=False,
-        precision=precision)
+        precision=precision, gpu=get_gpu(gpu_sku))
     deployment = build_deployment_context(
         framework="vllm", framework_binding=binding,
-        parallel=parallel_config, gpu_sku=gpu_sku, phase=phase,
+        parallel=parallel_config, gpu_sku=gpu_sku,
+        card=CardEnvironment.of(get_gpu(gpu_sku)), phase=phase,
         kv_block_size=kv_block_size)
     points = point_keys(
         walk, walk.per_op_timing,

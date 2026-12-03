@@ -3,7 +3,7 @@
 A walk — the graph walked once for one deployment, every row carrying its
 law in the workload's counts and the card rather than a number — is the
 expensive half of every number this site publishes, and it is shared
-across the cards of one walk class. So what it is keyed BY is the whole
+across the cards of one environment (`CardEnvironment.key`). So what it is keyed BY is the whole
 enforcement: a component missing from the key lets one card's rows answer
 another card's request, and a component that does not belong splits one
 walk into entries holding identical rows.
@@ -25,7 +25,7 @@ from backend.measure.scope import NONE, of_walk
 
 def _key(**over):
     args = dict(version="rv1", model="m/x", layout={"tp_attention": 1},
-                card_class="device=cuda-cc=9.0-peaks=bf16", precision="shipped",
+                card="cc=90-device=cuda-peaks=bf16", precision="shipped",
                 pp_stage=None, anchor={"s_input": 4096})
     args.update(over)
     return of_walk(**args).key
@@ -46,9 +46,9 @@ class TestEveryComponentIsInTheKey(unittest.TestCase):
                 ("layout", {"tp_attention": 8}),
                 # the structural half of a card: a dispatch it answers
                 # differently fuses the same graph differently
-                ("card_class", "device=cuda-cc=10.0-peaks=bf16+fp4"),
+                ("card", "cc=100-device=cuda-peaks=bf16+fp4"),
                 ("precision", "fp8-blockwise"),
-                # two cards of one class with different HBM can run out on
+                # two cards of one environment with different HBM can run out on
                 # different stages, and then they are different walks
                 ("pp_stage", 1),
                 # the point the walk was taken at, and what removes rows
@@ -73,7 +73,7 @@ class TestAWalkIsTheoryUnderNoScope(unittest.TestCase):
         afterwards. So one entry serves every selection mode and every
         Kernel Bench state, and it may enter the tier other machines read.
         """
-        identity = of_walk("rv1", model="m/x", layout=None, card_class="k",
+        identity = of_walk("rv1", model="m/x", layout=None, card="k",
                            precision="shipped", pp_stage=None, anchor=None)
         self.assertEqual(identity.kind, "walk")
         self.assertFalse(identity.reads)
@@ -89,7 +89,7 @@ class TestPointTimeAxesAreNotWalkComponents(unittest.TestCase):
         """
         self.assertNotIn("ep_load_factor",
                          inspect.signature(of_walk).parameters)
-        identity = of_walk("rv1", model="m/x", layout=None, card_class="k",
+        identity = of_walk("rv1", model="m/x", layout=None, card="k",
                            precision="shipped", pp_stage=None, anchor=None)
         self.assertNotIn("ep_load_factor", identity.content)
 

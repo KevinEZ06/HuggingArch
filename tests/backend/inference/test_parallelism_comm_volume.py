@@ -63,7 +63,7 @@ def _step(resolved, mid, pc, phase, seq, rho):
             resolved_spec=resolved, parallel=pc, batch_size=_B,
             avg_input_tokens=seq, avg_output_tokens=0, ep_load_factor=rho,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=1e12,
-            interconnect_bw_bytes_per_sec=1e11, phase=phase, breakdown=False)
+            interconnect_bw_bytes_per_sec=1e11, phase=phase, breakdown=False, gpu=None)
     return _STEPS[key]
 
 
@@ -340,7 +340,7 @@ class TestContextParallelDenseIsDataParallel(_VolumeBase):
         r = analyze(
             resolved_spec=resolved, parallel=pc, batch_size=_B, avg_input_tokens=_S, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=1e12,
-            interconnect_bw_bytes_per_sec=1e11, phase="prefill", breakdown=False)
+            interconnect_bw_bytes_per_sec=1e11, phase="prefill", breakdown=False, gpu=None)
         for x in r.per_op_timing:
             if "down_proj" in (x.get("aggregation_id") or "") \
                     and (x.get("flops_per_rank") or 0) > 0:

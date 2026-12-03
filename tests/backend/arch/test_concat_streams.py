@@ -415,7 +415,7 @@ class TestJoin:
         resolved = _llava("cc_render", after=self.AFTER, k=4, order=True)
         res = analyze(resolved, parallel=ParallelConfig(),
                       framework_binding=get_binding("vllm"),
-                      batch_size=B, avg_input_tokens=S, avg_output_tokens=0, phase="prefill", breakdown=False)
+                      batch_size=B, avg_input_tokens=S, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
         graph = serialize_post_tree(
             res.post_tree, resolved, pre_tree=res.comm_tree,
             fusion_matches=res.fusion_matches, program=res.program,

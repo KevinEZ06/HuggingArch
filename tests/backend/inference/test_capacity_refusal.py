@@ -7,6 +7,7 @@ from backend.api.gallery_frontier import (
     FrontierView,
     _GALLERY_PRECISION,
     _layout_law,
+    _layout_laws,
     _resolve_one,
     _walk_plan,
     layout_label,
@@ -142,7 +143,9 @@ def test_a_weight_refusal_finishes_without_phase_walks(monkeypatch):
 
 def test_a_draft_weight_refusal_is_not_read_as_capacity_data(monkeypatch):
     """A drafted record that cannot load says `refused`; it has no capacity
-    table for the caller to move onto a plain record."""
+    table for the caller to move onto a plain record. Plain decode does not
+    rest on the draft (`_layout_laws`): it is walked on its own and stands,
+    the refused drafted record kept beside it."""
     model = "inclusionAI/Ling-2.6-1T"
     snapshot_config(model)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
@@ -151,8 +154,10 @@ def test_a_draft_weight_refusal_is_not_read_as_capacity_data(monkeypatch):
     layout = next(
         ParallelConfig.from_dict(value) for value in plan["layouts"]
         if layout_label(ParallelConfig.from_dict(value)) == "TP4·EP8·DP2")
-    record = _layout_law((
+    laws = _layout_laws((
         model, plan["cards"], .9, _GALLERY_PRECISION.canonical(), layout))
+    assert "refused" not in laws and laws["cards"]["capacity"]
+    record = laws["speculating"]
     assert set(record) == {"refused"}
     assert record["refused"].startswith("weights (")
     assert " + recurrent state (" in record["refused"]

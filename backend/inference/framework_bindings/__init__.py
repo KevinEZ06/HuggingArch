@@ -35,17 +35,17 @@ Which of the three decides a key — the card, the deployment or the walk —
 is declared beside the vocabulary (`DispatchCondition.CARD_KEYS`,
 `DEPLOYMENT_KEYS`, `GraphCondition`'s fields) and checked at load
 (`_check_dispatch_vocabulary`). The card's share is read off the sheet row
-by `card_dispatch_facts` and is what a card's walk class is made of
-(`card_class`): two cards it answers alike are dispatched alike, so one
-walk of a model serves both.
+as the card's environment (`CardEnvironment`), which a build asks through
+its recording answerer: a walk is right on every card that answers the
+decisions it recorded alike (`arch.eval.domain.WalkDomain`).
 
 One level out, the sheet's own columns are classified the same way and for
 the same reason (`_check_card_fact_classification`): every `gpu_specs.csv`
 column says whether it changes a WALK, changes a PRICE, or is read by
 neither, and a column classified nowhere fails the load. A column a walk
-reads with nobody having said it is a walk fact leaves `card_class` too
-coarse, and then every walk reused inside that class is one card's answer
-published as another's.
+reads with nobody having said it is a walk fact leaves `CardEnvironment`
+too coarse, and then every walk reused across cards it calls alike is one
+card's answer published as another's.
 
 This `when:` is not the spec's `when:`. A spec node's or tied weight's
 `when:` (`arch.schema.graph.GraphNode.when`, `arch.schema.model.TiedWeightSpec`)
@@ -74,20 +74,22 @@ import re
 from dataclasses import (dataclass, field, fields,
                          fields as dataclass_fields, is_dataclass, replace)
 from types import MappingProxyType
-from typing import (Any, ClassVar, Dict, FrozenSet, Mapping, NamedTuple,
-                    Optional, Tuple, Union)
+from typing import (Any, ClassVar, Dict, FrozenSet, Mapping,
+                    Optional, Sequence, Tuple, Union)
 
+import sympy as sp
 import yaml as _yaml
 
 from backend.arch import roles as roles_registry
 from backend.arch.activation_formats import ACTIVATION_FORMATS
 from backend.arch.dims import PHASES, capabilities_of, world_by_label
 from backend.arch.dtypes import UnknownDtype, canonical
+from backend.arch.eval.domain import CardVocabulary
 from backend.arch.eval.fusion import CROSSES, GraphCondition
 from backend.arch.quant_schemes import QUANT_SCHEMES
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from backend.inference import gpu_specs
-from backend.inference.gpu_specs import get_gpu, peak_families
+from backend.inference.gpu_specs import peak_families
 from backend.inference.op_signatures import op_bindings
 
 
@@ -139,8 +141,11 @@ def match_order(op_name: str) -> Tuple[int, int, str]:
 class ServingDeployment:
     """The deployment facts a binding's `when:` asks: the server flags the
     caller turned on or off, the activation dtype (a serving-dtype name,
-    `BF16`), the GPU's device (`gpu_specs.csv` `device`, `cuda`), and the
-    request-owned serving facts a primitive kernel dispatch can ask.
+    `BF16`), and the request-owned serving facts a primitive kernel
+    dispatch can ask. Not the card: a build asks the card only through its
+    recording answerer (`arch.eval.domain.Answers`), over the card its
+    caller names beside the binding — one card per read, never one riding
+    in the binding and another in the read.
 
     A fact left None is unknown, and a condition on an unknown fact does
     not hold: a kernel is not claimed for a deployment nobody described.
@@ -151,17 +156,8 @@ class ServingDeployment:
     width depend on itself.
     """
 
-    #: The fields `at` fills from a GPU row. They are `CardClass`'s two
-    #: halves by construction, and `_check_card_fact_classification` refuses
-    #: drift between the two spellings.
-    CARD_FIELDS: ClassVar[FrozenSet[str]] = frozenset({
-        "device", "compute_capability", "peak_families",
-    })
-
     server_flags: Tuple[Tuple[str, ServerOption], ...] = ()
     activation_dtype: Optional[str] = None
-    device: Optional[str] = None
-    compute_capability: Optional[str] = None
     #: The paged-KV page this request deploys with. A framework binding's
     #: own default is resolved by the caller that owns the cache-manager
     #: fact; a primitive dispatch condition must not guess it.
@@ -169,23 +165,12 @@ class ServingDeployment:
     #: The vocabulary-parallel tensor-parallel degree (the attention TP
     #: world), or None when the caller did not state a parallel deployment.
     tensor_parallel: Optional[int] = None
-    #: The MMA families the described card's SKU row lists peaks for
-    #: (`gpu_specs.peak_families`). This is the capability half of a
-    #: precision-launch choice: a default candidate needs every declared
-    #: family, while an explicitly declared promotion ladder needs one of its
-    #: rungs. Empty means either no card was described or the described card
-    #: lists no MMA peak; both leave a capability-gated candidate unselected
-    #: rather than guessed.
-    peak_families: Tuple[str, ...] = ()
 
     @classmethod
     def of(cls, *, server_flags: Optional[Mapping[str, ServerOption]] = None,
            activation_dtype: Optional[str] = None,
-           device: Optional[str] = None,
-           compute_capability: Optional[str] = None,
            kv_block_size: Optional[int] = None,
-           tensor_parallel: Optional[int] = None,
-           peak_families: Tuple[str, ...] = ()) -> "ServingDeployment":
+           tensor_parallel: Optional[int] = None) -> "ServingDeployment":
         flags = []
         for name, value in (server_flags or {}).items():
             if isinstance(value, int) and not isinstance(value, bool):
@@ -196,33 +181,25 @@ class ServingDeployment:
                 raise ValueError(
                     f"server option {name!r} is a boolean, string, or "
                     f"integer, not {value!r}")
-        return cls(tuple(sorted(flags)), activation_dtype, device,
-                   compute_capability, kv_block_size, tensor_parallel,
-                   tuple(peak_families))
+        return cls(tuple(sorted(flags)), activation_dtype, kv_block_size,
+                   tensor_parallel)
 
     @classmethod
-    def at(cls, *, gpu_sku: Optional[str], activation_dtype: Optional[str],
+    def at(cls, *, activation_dtype: Optional[str],
            server_flags: Optional[Mapping[str, ServerOption]] = None,
            kv_block_size: Optional[int] = None,
            tensor_parallel: Optional[int] = None) -> "ServingDeployment":
-        """The deployment an estimate request describes: its GPU SKU's
-        `device` and `compute_capability` (`gpu_specs.csv`), its activation
-        dtype, and the server options it set. A SKU or a dtype the tables do
-        not know leaves that fact unknown."""
-        gpu = get_gpu(gpu_sku) if gpu_sku else None
+        """The deployment an estimate request describes: its activation
+        dtype and the server options it set. A dtype the tables do not know
+        leaves that fact unknown."""
         try:
             dtype = (None if activation_dtype is None
                      else canonical(activation_dtype))
         except UnknownDtype:
             dtype = None
         return cls.of(server_flags=server_flags, activation_dtype=dtype,
-                      device=gpu.device if gpu is not None else None,
-                      compute_capability=(gpu.compute_capability or None)
-                      if gpu is not None else None,
                       kv_block_size=kv_block_size,
-                      tensor_parallel=tensor_parallel,
-                      peak_families=(peak_families(gpu)
-                                     if gpu is not None else ()))
+                      tensor_parallel=tensor_parallel)
 
     def flag(self, name: str, default: ServerOption) -> ServerOption:
         return dict(self.server_flags).get(name, default)
@@ -413,13 +390,11 @@ class DispatchCondition:
                       "world_local", "readers_eat", "roles", "routed",
                       "block_reads_stream"})
 
-    #: The keys a CARD decides, each naming the `ServingDeployment` field it
-    #: reads — the fields `ServingDeployment.at` fills off the sheet row.
-    #: `holds_for_card` is their one test and `card_dispatch_facts` reads a
-    #: card through exactly these fields, so the walk class of a card
-    #: (`card_class`) is this vocabulary rather than a second statement of
-    #: it: a `when:` key over a new card fact enters the class by being
-    #: classified here. A key classified in neither this nor
+    #: The keys a CARD decides, each naming the `gpu_specs.csv` column it
+    #: reads (`CardEnvironment` binds the card variables off it).
+    #: `card_predicate` is their one statement and `CardEnvironment` binds
+    #: a card through exactly these columns: a `when:` key over a new card
+    #: fact enters the environment by being classified here. A key classified in neither this nor
     #: `DEPLOYMENT_KEYS` nor `GraphCondition`'s fields is refused at load
     #: (`_check_dispatch_vocabulary`).
     CARD_KEYS: ClassVar[Mapping[str, str]] = MappingProxyType({
@@ -428,7 +403,7 @@ class DispatchCondition:
         "below_compute_capability": "compute_capability"})
     #: The keys the DEPLOYMENT decides: the caller's server flags and the
     #: walk's activation dtype. Facts of a request, not of a card — two
-    #: cards of one walk class answer them alike by construction.
+    #: cards of one environment answer them alike by construction.
     DEPLOYMENT_KEYS: ClassVar[FrozenSet[str]] = frozenset(
         {"server_flag", "activation_dtype", "kv_block_size",
          "tensor_parallel"})
@@ -442,13 +417,13 @@ class DispatchCondition:
     def holds_for(self, deployment: ServingDeployment,
                   launch: Optional["ResolvedLaunch"] = None) -> bool:
         """Whether the deployment's facts satisfy every deployment key; an
-        unknown fact satisfies none. A supplied `launch` owns the
+        unknown fact satisfies none. The card keys are not the
+        deployment's: a build asks them (`card_predicate`). A supplied `launch` owns the
         precision-resolved activation: `activation_dtype` then reads that
         launch, not the request's model dtype."""
         activation = (deployment.activation_dtype if launch is None
                       else launch.activation_dtype)
-        return (self.holds_for_card(deployment)
-                and (self.server_flag is None
+        return ((self.server_flag is None
                 or deployment.flag(*self.server_flag)
                     == self.server_flag_value)
                 and _among(activation, self.activation_dtype)
@@ -464,20 +439,26 @@ class DispatchCondition:
                          and deployment.tensor_parallel
                          in self.tensor_parallel)))
 
-    def holds_for_card(self, deployment: ServingDeployment) -> bool:
-        """Whether the CARD's facts satisfy this condition's card keys
-        (`CARD_KEYS`): the part of a dispatch a card decides — the device
-        its kernel needs and the capability window it runs in. The one test
-        of them, so `holds_for` and the walk class read the same rule."""
-        return (_among(deployment.device, self.device)
-                and (self.min_compute_capability is None
-                     or (deployment.compute_capability is not None
-                         and capability(deployment.compute_capability)
-                         >= self.min_compute_capability))
-                and (self.below_compute_capability is None
-                     or (deployment.compute_capability is not None
-                         and capability(deployment.compute_capability)
-                         < self.below_compute_capability)))
+    def card_predicate(self) -> Any:
+        """This condition's card keys (`CARD_KEYS`) as one predicate over
+        the card's variables (`CardEnvironment`): the part of a dispatch a
+        card decides — the device its kernel needs and the capability
+        window it runs in. True for a condition that asks no card. A build
+        asks it through its recording answerer, never against a card it
+        holds (`arch.eval.domain.Answers`)."""
+        cc = CardVocabulary.capability()
+        parts = []
+        if self.device:
+            parts.append(sp.Or(*(sp.Eq(CardVocabulary.device(device), 1)
+                                 for device in self.device)))
+        if self.min_compute_capability is not None:
+            parts.append(cc >= CardEnvironment.capability_of(
+                self.min_compute_capability))
+        if self.below_compute_capability is not None:
+            # A card that states no capability (`cc` 0) is below nothing.
+            parts.append(sp.And(cc > 0, cc < CardEnvironment.capability_of(
+                self.below_compute_capability)))
+        return sp.And(*parts)
 
     def as_dict(self) -> Dict[str, Any]:
         """The condition as the binding file states it (set keys only)."""
@@ -692,9 +673,9 @@ def _check_dispatch_vocabulary() -> None:
     precision-resolved launch (`LAUNCH_KEYS`), or of the walk (a field of
     `GraphCondition`). A key in none of them is refused here
     rather than read by `holds_for` alone, because a card fact outside
-    `CARD_KEYS` would leave `card_class` — which reads a card through those
-    fields — calling two cards one walk class while a framework dispatches
-    them differently. Run at import: adding a key to `KEYS` without saying
+    `CARD_KEYS` would leave `CardEnvironment` — which binds a card through
+    those fields — calling two cards one environment while a framework
+    dispatches them differently. Run at import: adding a key to `KEYS` without saying
     whose fact it is fails the load.
 
     `GraphCondition.PROGRAM_FIELDS` is checked here too, against that
@@ -719,8 +700,8 @@ def _check_dispatch_vocabulary() -> None:
         raise ValueError(
             f"framework_bindings: `when:` key(s) {unclassified} are in "
             f"DispatchCondition.KEYS and classified nowhere. Say whose fact "
-            f"each is: CARD_KEYS (naming the ServingDeployment field it "
-            f"reads, so card_class carries it), DEPLOYMENT_KEYS, "
+            f"each is: CARD_KEYS (naming the gpu_specs.csv column it "
+            f"reads, so CardEnvironment binds it), DEPLOYMENT_KEYS, "
             f"LAUNCH_KEYS, or a field of GraphCondition")
     stray = sorted(classified - DispatchCondition.KEYS)
     if stray:
@@ -741,52 +722,36 @@ def _check_dispatch_vocabulary() -> None:
         raise ValueError(
             f"framework_bindings: {not_declared} are classified as keys "
             f"DispatchCondition answers and are not fields of it")
-    deployment_fields = {f.name for f in fields(ServingDeployment)}
-    unread = sorted(set(DispatchCondition.CARD_KEYS.values())
-                    - deployment_fields)
-    if unread:
-        raise ValueError(
-            f"framework_bindings: CARD_KEYS name {unread}, which are not "
-            f"fields of ServingDeployment; a card fact reaches a dispatch "
-            f"through one (`ServingDeployment.at` fills them off "
-            f"gpu_specs.csv)")
 
 
 _check_dispatch_vocabulary()
 
 
 def _card_walk_columns() -> FrozenSet[str]:
-    """The `gpu_specs.csv` columns that change a WALK — `CardClass`'s two
-    halves, each derived from the declaration it already has rather than
+    """The `gpu_specs.csv` columns that change a WALK — what
+    `CardEnvironment` binds, each derived from the declaration it already has rather than
     listed a second time:
 
-    * the columns a framework's dispatch reads of a card. Those are
-      `DispatchCondition.CARD_KEYS`' sheet side: each value names the
-      `ServingDeployment` field the key reads, and `ServingDeployment.at`
-      fills those off the sheet row of the same name (`device`,
-      `compute_capability`). `peak_families` is the one that is not a
-      column of its own — it IS the peak columns below;
+    * the columns a framework's dispatch reads of a card:
+      `DispatchCondition.CARD_KEYS`' values, the sheet columns
+      `CardEnvironment` binds `cc` and `device_<d>` off;
     * the peak columns the sheet lists (`gpu_specs.PEAK_COLUMNS`), because
       a leaf whose dtype has no column is walked weight-only and a
       deployment-chosen dtype without one is refused (`NoPeakForDtype`).
 
-    A card key naming a `ServingDeployment` field that is neither a sheet
-    column nor `peak_families` is refused by
-    `_check_card_fact_classification`: it would be a card fact the sheet
-    has no column to answer with.
+    A card key naming no sheet column is refused here: it would be a card
+    fact the sheet has no column to answer with.
     """
     columns = {f.name for f in fields(gpu_specs.GPUSpec)}
     read = set(DispatchCondition.CARD_KEYS.values())
-    unknown = sorted(read - columns - {"peak_families"})
+    unknown = sorted(read - columns)
     if unknown:
         raise ValueError(
-            f"framework_bindings: CARD_KEYS read the ServingDeployment "
-            f"field(s) {unknown}, which gpu_specs.csv has no column of and "
-            f"which are not `peak_families`. A card fact a dispatch reads "
-            f"comes off the sheet row (`ServingDeployment.at`): add the "
-            f"column, or read the field the sheet already has")
-    return frozenset((read & columns)
-                     | set(gpu_specs.PEAK_COLUMNS.values()))
+            f"framework_bindings: CARD_KEYS read {unknown}, which "
+            f"gpu_specs.csv has no column of. A card fact a dispatch reads "
+            f"comes off the sheet row (`CardEnvironment.of`): add the "
+            f"column, or read the one the sheet already has")
+    return frozenset(read | set(gpu_specs.PEAK_COLUMNS.values()))
 
 
 def _check_card_fact_classification() -> None:
@@ -798,14 +763,14 @@ def _check_card_fact_classification() -> None:
 
     The same shape as `_check_dispatch_vocabulary` and for the same reason,
     one level out. That gate makes a `when:` key say whose fact it is so
-    that `card_class` cannot call two cards one walk class while a
+    that `CardEnvironment` cannot call two cards one environment while a
     framework dispatches them differently. This one makes a sheet COLUMN
     say the same thing, because the split a walk is reused across is
     exactly walk-fact against price-fact: a column added to the sheet and
     read by a walk, with nobody having said it is a walk fact, leaves
-    `CardClass` too coarse and every reuse of a walk inside that class
-    silently wrong — which is how an RTX-4090 walk came to be published as
-    six other cards' answer (`capacity._refuse_unless_one_class`).
+    `CardEnvironment` too coarse and every reuse of a walk across the
+    cards it calls alike silently wrong — which is how an RTX-4090 walk came to be published as
+    six other cards' answer (the crossing `capacity.walks_on` now refuses by the walk's recorded decisions).
 
     A column may be both (a peak column is, by value and by presence).
     The third bucket may not overlap either — "descriptive" is a statement
@@ -815,16 +780,6 @@ def _check_card_fact_classification() -> None:
     """
     columns = {f.name for f in fields(gpu_specs.GPUSpec)}
     walk = _card_walk_columns()
-    card_fields = set(ServingDeployment.CARD_FIELDS)
-    expected_card_fields = (
-        set(DispatchCondition.CARD_KEYS.values()) & columns) | {"peak_families"}
-    if card_fields != expected_card_fields:
-        raise ValueError(
-            "framework_bindings: ServingDeployment.CARD_FIELDS is "
-            f"{sorted(card_fields)}, but the card facts a dispatch can read "
-            f"are {sorted(expected_card_fields)}. A serving launch choice "
-            "cannot grow a third card fact outside CardClass; add it to "
-            "CARD_KEYS and the sheet, or stop reading it")
     price = set(gpu_specs.PRICE_COLUMNS)
     descriptive = set(gpu_specs.DESCRIPTIVE_COLUMNS)
     stray = sorted((walk | price | descriptive) - columns)
@@ -841,9 +796,10 @@ def _check_card_fact_classification() -> None:
             f"sheet's naming law covers), a PRICE (`gpu_specs."
             f"PRICE_COLUMNS`, naming the accessor that reads it), or "
             f"nothing (`gpu_specs.DESCRIPTIVE_COLUMNS`, saying why). A "
-            f"column a walk reads with nobody having said so leaves a card "
-            f"class too coarse, and every walk reused inside it is then "
-            f"one card's answer published as another's")
+            f"column a walk reads with nobody having said so leaves a card's "
+            f"environment too coarse, and every walk reused across the cards "
+            f"it calls alike is then one card's answer published as "
+            f"another's")
     read_anyway = sorted(descriptive & (walk | price))
     if read_anyway:
         raise ValueError(
@@ -856,60 +812,89 @@ def _check_card_fact_classification() -> None:
 _check_card_fact_classification()
 
 
-def card_dispatch_facts(gpu: Any) -> Tuple[Tuple[str, Any], ...]:
-    """Every fact of a card a framework's `when:` can read, as the dispatch
-    reads it: the `ServingDeployment` fields `DispatchCondition.CARD_KEYS`
-    names, filled off the sheet row (`ServingDeployment.at`).
+@dataclass(frozen=True)
+class CardEnvironment(Mapping):
+    """A card as the environment a serving build asks
+    (`arch.eval.domain.Answers`): every fact a framework's dispatch or a
+    launch's peak choice reads of it, as a variable of one closed
+    vocabulary (`arch.eval.domain.CardVocabulary`), bound here off the
+    sheet row —
 
-    The one statement of which card facts can change a dispatch. A kernel a
-    framework runs only on some cards is bound over these and nothing else
-    (`holds_for_card`), so two cards that answer them alike are dispatched
-    alike by every binding — which is what makes one walk serve both
-    (`card_class`). A `when:` key over a further card fact is classified
-    into `CARD_KEYS` or refused at load (`_check_dispatch_vocabulary`), and
-    classifying it moves the class with it."""
-    at = ServingDeployment.at(gpu_sku=gpu.sku, activation_dtype=None)
-    return tuple((name, getattr(at, name)) for name in
-                 sorted(set(DispatchCondition.CARD_KEYS.values())))
+    * `cc` — the CUDA compute capability as `10 * major + minor` (9.0 is
+      90, 10.3 is 103), 0 where the card states none;
+    * `device_<d>` — 1 for the card's `device` (`gpu_specs.csv`), 0 for
+      every other device name;
+    * `peak_<f>` — 1 where the sheet lists a peak column for MMA family `f`
+      (`gpu_specs.peak_families`), else 0.
 
+    Every sheet column a walk reads of a card is one of these
+    (`_check_card_fact_classification`); the rest of the card is its price.
+    A name outside the vocabulary is not a card variable (`KeyError`, so a
+    domain's `restrict` leaves it to the point)."""
 
-class CardClass(NamedTuple):
-    """The card facts that change a walk's STRUCTURE — as opposed to its
-    price, which every other card fact (HBM, bandwidths, node size) is.
+    cc: int
+    device: Optional[str]
+    peaks: FrozenSet[str]
 
-    A walk's row set and laws move with the card only through:
+    @classmethod
+    def of(cls, gpu: Any) -> "CardEnvironment":
+        """The environment of the card a sheet row describes; the unknown
+        card (`UNKNOWN`) for none."""
+        if gpu is None:
+            return UNKNOWN_CARD
+        capability_text = gpu.compute_capability or None
+        major, minor = (capability(capability_text) if capability_text
+                        else (0, 0))
+        return cls(10 * major + minor,
+                   gpu.device.lower() if gpu.device else None,
+                   frozenset(peak_families(gpu)))
 
-    * what a framework's dispatch reads of the card (`card_dispatch_facts`:
-      the device and the compute capability its `when:` keys test), because
-      two cards it answers differently fuse the same graph differently;
-    * the peak columns the sheet lists (`gpu_specs.peak_families`) — a leaf
-      whose dtype has no column is walked weight-only (activation at the
-      edge dtype, no convert term), and a deployment-chosen dtype without a
-      column is refused (`NoPeakForDtype`). Both bake into the row, so they
-      are walk-time.
+    @staticmethod
+    def capability_of(bound: Tuple[int, int]) -> int:
+        """A `(major, minor)` capability as the `cc` variable reads it."""
+        return 10 * bound[0] + bound[1]
 
-    Cards sharing a class walk identically; their prices still differ —
-    HBM, bandwidths and `gpus_per_node` are substituted when the walk is
-    priced on the card, as the row laws' card symbols already allow
-    (`row_roofline.CardForm`).
-    """
-    #: `(field, value)` per card fact a dispatch reads
-    #: (`card_dispatch_facts`).
-    dispatch: Tuple[Tuple[str, Any], ...]
-    #: The peak families the card lists a column for
-    #: (`gpu_specs.peak_families`).
-    dtype_peaks: Tuple[str, ...]
+    @property
+    def known(self) -> bool:
+        """Whether a card was described at all."""
+        return self != UNKNOWN_CARD
 
     def key(self) -> str:
-        """The class as one key part: stable, printable, collision-free."""
-        facts = "-".join(f"{name}={value or 'none'}"
-                         for name, value in self.dispatch)
-        return f"{facts}-peaks={'+'.join(self.dtype_peaks) or 'none'}"
+        """The environment as one key part — stable, printable,
+        collision-free: what a store of walks is partitioned by
+        (`sol_data.ServingWalkKey.of_card`). Two cards of one key ask every
+        build alike, so they read one bundle; cards of different keys may
+        still share a walk's content where its recorded decisions answer
+        alike (`sol_data.contentDigest`)."""
+        return (f"cc={self.cc}-device={self.device or 'none'}-peaks="
+                f"{'+'.join(sorted(self.peaks)) or 'none'}")
+
+    def __getitem__(self, name: str) -> int:
+        if name == CardVocabulary.CC:
+            return self.cc
+        if name.startswith(CardVocabulary.DEVICE):
+            return int(name[len(CardVocabulary.DEVICE):] == self.device)
+        if name.startswith(CardVocabulary.PEAK):
+            return int(name[len(CardVocabulary.PEAK):] in self.peaks)
+        raise KeyError(name)
+
+    def __iter__(self):
+        yield CardVocabulary.CC
+        if self.device is not None:
+            yield CardVocabulary.DEVICE + self.device
+        yield from (CardVocabulary.PEAK + family
+                    for family in sorted(self.peaks))
+
+    def __len__(self) -> int:
+        return sum(1 for _name in self)
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and CardVocabulary.covers(name)
 
 
-def card_class(gpu: Any) -> CardClass:
-    """The walk class of a card (`CardClass`)."""
-    return CardClass(card_dispatch_facts(gpu), peak_families(gpu))
+#: The card nobody described: no capability, no device, no peak column —
+#: every card-gated condition fails on it.
+UNKNOWN_CARD = CardEnvironment(0, None, frozenset())
 
 
 @dataclass(frozen=True)
@@ -1152,6 +1137,11 @@ class PrecisionLaunch:
     source_anchor: Optional[SourceAnchor] = None
     #: The YAML key, for a selector gap that must name the skipped candidate.
     name: str = ""
+    #: The card keys of the alternatives a deployment satisfied, as one
+    #: predicate (`DispatchCondition.card_predicate`): set by
+    #: `FrameworkBinding.precision_launches_for`, asked by the resolver
+    #: through the build's answerer (`ResolvedPrecision._launch_for`).
+    card: Any = sp.true
 
     KEYS = frozenset({"schemes", "requested_activation_formats", "launch",
                       "when", "source_anchor"})
@@ -1303,28 +1293,35 @@ class FrameworkBinding:
                       "precision_launches", "edge_dtypes",
                       "kernel_dispatches", "architecture_served_as"})
 
-    def edge_dtypes_for(self, program: Any, analysis: Any
+    def edge_dtypes_for(self, program: Any, analysis: Any, answers: Any
                         ) -> Tuple[Tuple[Tuple[str, ...], str], ...]:
         """`(roles, dtype)` pairs the kernels this deployed framework
         dispatches to on the walk `analysis` of `program` require — the
         output widths they demand, as PLAIN DATA.
 
-        Both halves of each `when:` are answered here, by the same two
-        matchers every other binding fact uses: the deployment's
-        (`DispatchCondition.holds_for`, so an unknown card claims nothing)
-        and the walk's (`GraphCondition.admits_program`, the framework's own
-        dispatch key). Those two are also the whole of what a `when:` here
-        may ask (`_EDGE_DTYPE_WHEN`), so a declared condition is an answered
-        condition. What crosses into `arch/eval` is role names and a dtype
-        name, because the walk holds no framework binding (`eval` may not
-        import `inference`).
+        Each `when:` is answered by the matchers every other binding fact
+        uses: the deployment's (`DispatchCondition.holds_for`), the walk's
+        (`GraphCondition.admits_program`, the framework's own dispatch key),
+        and — for the alternatives both hold for — the card's, as one
+        decision through the build's answerer (`answers`, `arch.eval.
+        domain.Answers`; an unknown card claims nothing). Those are also the
+        whole of what a `when:` here may ask (`_EDGE_DTYPE_WHEN`), so a
+        declared condition is an answered condition. What crosses into
+        `arch/eval` is role names and a dtype name, because the walk holds
+        no framework binding (`eval` may not import `inference`).
         """
-        return tuple(
-            (entry.roles, entry.dtype) for entry in self.edge_dtypes
-            if not entry.whens
-            or any(when.holds_for(self.deployment)
-                   and when.graph.admits_program(program, analysis)
-                   for when in entry.whens))
+        out = []
+        for entry in self.edge_dtypes:
+            if not entry.whens:
+                out.append((entry.roles, entry.dtype))
+                continue
+            held = [when for when in entry.whens
+                    if when.holds_for(self.deployment)
+                    and when.graph.admits_program(program, analysis)]
+            if held and answers.decide(
+                    sp.Or(*(when.card_predicate() for when in held))):
+                out.append((entry.roles, entry.dtype))
+        return tuple(out)
 
     def implementations_for(self, fused_op: str
                             ) -> Tuple[FusionImplementation, ...]:
@@ -1347,17 +1344,26 @@ class FrameworkBinding:
         return impls[0] if impls else None
 
     def precision_launches_for(self) -> Tuple[PrecisionLaunch, ...]:
-        """The precision launches this deployed framework takes.
+        """The precision launches this deployed framework may take, each
+        with the card keys of its alternatives the deployment satisfies
+        (`PrecisionLaunch.card`), which the resolver asks the card through
+        the build's answerer in candidate order.
 
-        An entry with alternative `when:` conditions is selected when any one
-        holds, exactly as a fused-op implementation is. An unknown deployment
-        fact makes a condition false: no launch is guessed for a card the
-        caller did not name.
+        An entry with alternative `when:` conditions is a candidate when any
+        one's deployment keys hold, exactly as a fused-op implementation is.
+        An unknown deployment fact makes a condition false.
         """
-        return tuple(launch for launch in self.precision_launches
-                     if not launch.whens
-                     or any(when.holds_for(self.deployment)
-                            for when in launch.whens))
+        out = []
+        for launch in self.precision_launches:
+            if not launch.whens:
+                out.append(launch)
+                continue
+            held = [when for when in launch.whens
+                    if when.holds_for(self.deployment)]
+            if held:
+                out.append(replace(launch, card=sp.Or(
+                    *(when.card_predicate() for when in held))))
+        return tuple(out)
 
     def unavailable_precision_launches_for(self) -> Tuple[PrecisionLaunch, ...]:
         """Launch candidates this deployment did not satisfy, in file order.
@@ -1372,10 +1378,11 @@ class FrameworkBinding:
                          when.holds_for(self.deployment)
                          for when in launch.whens))
 
+
     def dispatch_for(self, op: str, program: Any = None,
                      analysis: Any = None,
-                     resolved_launch: Optional[ResolvedLaunch] = None
-                     ) -> DispatchDecision:
+                     resolved_launch: Optional[ResolvedLaunch] = None, *,
+                     answers: Any) -> DispatchDecision:
         """Which provider implementation this deployed binding dispatches `op`
         to on the walk described by `program` / `analysis`.
 
@@ -1385,21 +1392,35 @@ class FrameworkBinding:
         `resolved_launch` is the row's precision-resolved identity from
         `point_keys`; a condition that asks a launch fact without one is
         no-active, not a guess from the checkpoint or request dtype.
+
+        The card half of each entry is asked through `answers`
+        (`arch.eval.domain.Answers`, over the card the rows are keyed on):
+        one decision per entry, the card keys of the alternatives whose
+        deployment and graph halves hold, recorded — what a stored table of
+        providers says it read of the card. There is no other road from a
+        dispatch to a card.
         """
         entries = tuple(entry for entry in self.kernel_dispatches
                         if entry.op == op)
         if not entries:
             return DispatchDecision(
                 DispatchDecision.UNDECLARED, reason="undeclared_kernel_dispatch")
+        def held(when: DispatchCondition) -> bool:
+            return (when.holds_for(self.deployment, resolved_launch)
+                    and ((program is None and not when.graph.asks_program())
+                         or (program is not None
+                             and when.graph.admits_program(program,
+                                                           analysis))))
+
+        def on_card(whens: Sequence[DispatchCondition]) -> bool:
+            return answers.decide(
+                sp.Or(*(when.card_predicate() for when in whens)))
+
         active = tuple(
             entry for entry in entries
-            if not entry.whens or any(
-                when.holds_for(self.deployment, resolved_launch)
-                and ((program is None
-                     and not when.graph.asks_program())
-                     or (program is not None
-                         and when.graph.admits_program(program, analysis)))
-                for when in entry.whens))
+            if not entry.whens or (
+                (whens := [when for when in entry.whens if held(when)])
+                and on_card(whens)))
         if not active:
             return DispatchDecision(
                 DispatchDecision.NO_ACTIVE, reason="no_active_kernel_dispatch")
@@ -1446,18 +1467,21 @@ class FrameworkBinding:
         return replace(self, deployment=deployment)
 
     def dispatched(self) -> Tuple[
-            Tuple[str, Optional[GraphCondition], Optional[str]], ...]:
+            Tuple[str, Optional[GraphCondition], Optional[str], Any], ...]:
         """The fused ops this deployment can run, in the binding's order,
-        each with the part of its condition the graph answers and the
-        boundary its launch spans (`FusionImplementation.crosses`). An entry
-        with alternatives is dispatched once per alternative the deployment
+        each with the part of its condition the graph answers, the boundary
+        its launch spans (`FusionImplementation.crosses`) and the part a
+        card answers (`DispatchCondition.card_predicate`), which the rewrite
+        decides per match through the build's answerer. An entry with
+        alternatives is dispatched once per alternative the deployment
         satisfies; the rewrite applies them in turn, and a node one of them
         absorbed is not matched again."""
         out = []
         for op_name, impl in self.op_implementations:
             if not impl.whens:
-                out.append((op_name, None, impl.crosses))
-            out.extend((op_name, when.graph, impl.crosses)
+                out.append((op_name, None, impl.crosses, sp.true))
+            out.extend((op_name, when.graph, impl.crosses,
+                        when.card_predicate())
                        for when in impl.whens
                        if when.holds_for(self.deployment))
         return tuple(out)

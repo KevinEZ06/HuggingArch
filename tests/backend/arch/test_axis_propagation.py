@@ -247,7 +247,7 @@ class TestShapeConsistency(unittest.TestCase):
                                              model_id=snap.stem.replace("__", "/", 1))
             r = analyze(resolved_spec=resolved,
                         parallel=ParallelConfig(tp_attention=1),
-                        batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False)
+                        batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
             checked = 0
             for sid, ir, in_shapes, out_shape, _dims in _evaluated_rows(r):
                 if not _ints(out_shape):
@@ -323,7 +323,7 @@ class TestDimMapPropagator(unittest.TestCase):
                                              model_id=snap.stem.replace("__", "/", 1))
             r = analyze(resolved_spec=resolved,
                         parallel=ParallelConfig(tp_attention=1),
-                        batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False)
+                        batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
             checked = 0
             for sid, ir, ins, out, dims in _evaluated_rows(r):
                 ins = [s for s in ins if _ints(s)]
@@ -395,7 +395,7 @@ class TestIRCarriesPermutation(unittest.TestCase):
                                          model_id=snap.stem.replace("__", "/", 1))
         return analyze(resolved_spec=resolved,
                        parallel=ParallelConfig(tp_attention=1),
-                       batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False)
+                       batch_size=1, avg_input_tokens=64, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
 
     def test_permute_ops_carry_axes_into_the_ir(self):
         import json

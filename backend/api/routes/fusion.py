@@ -39,6 +39,7 @@ from backend.arch.sharding import DECODE, PREFILL
 from backend.inference.framework_bindings import (
     DEFAULT_FRAMEWORK, FRAMEWORK_BINDINGS, ServingDeployment, get_binding)
 from backend.inference.fusion_plans import FUSION_SCHEMES
+from backend.inference.gpu_specs import NoPeakForDtype, get_gpu
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
 from backend.rendering._consts import STYLE_BY_OP
@@ -430,10 +431,10 @@ def _fusion_fired(model: str, framework: str, gpu_sku: Optional[str],
     # (`when: phase`), and a prefill walk and a decode walk are rewritten
     # separately, as an estimate rewrites them. No distributed deployment.
     # The kernels the framework runs only under conditions (`when:`) are
-    # answered for the deployment the query describes: the GPU's device,
-    # the model's activation dtype under the profile, the server flags on.
+    # answered for the deployment the query describes: the model's
+    # activation dtype under the profile and the server flags on here, the
+    # GPU (its device, compute capability, peaks) as `analyze`'s `gpu=`.
     binding = binding.deployed(ServingDeployment.at(
-        gpu_sku=gpu_sku,
         activation_dtype=ResolvedPrecision(precision, Program.of(resolved)).model_dtype,
         server_flags={f.strip(): True
                       for f in framework_flags.split(",") if f.strip()}))
@@ -449,16 +450,23 @@ def _fusion_fired(model: str, framework: str, gpu_sku: Optional[str],
     fired_by_op: Dict[str, Dict[str, Any]] = {}
     phases: Dict[str, Dict[str, Any]] = {}
     for phase in (PREFILL, DECODE):         # a language-model step's phases
-        result = analyze(
-            resolved,
-            parallel=ParallelConfig.from_dict({}),
-            framework_binding=binding,
-            batch_size=1,
-            avg_input_tokens=1, avg_output_tokens=0,
-            phase=phase,
-            precision=precision,
-            breakdown=True,
-        )
+        try:
+            result = analyze(
+                resolved,
+                parallel=ParallelConfig.from_dict({}),
+                framework_binding=binding,
+                # The card the kernels dispatch on: the binding carries none.
+                gpu=get_gpu(gpu_sku) if gpu_sku else None,
+                batch_size=1,
+                avg_input_tokens=1, avg_output_tokens=0,
+                phase=phase,
+                precision=precision,
+                breakdown=True,
+            )
+        except NoPeakForDtype as e:
+            # A dtype the deployment chose that the card has no peak column
+            # for: refused on that card, as an estimate there refuses it.
+            raise HTTPException(status_code=400, detail=str(e)) from e
         counts: Dict[str, int] = {}
         for match in result.fusion_matches:
             op = match["fused_op"]

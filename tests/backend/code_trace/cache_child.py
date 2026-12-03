@@ -119,7 +119,7 @@ def _plan(model: str, gpu: str):
 
 
 def _keep_walk(model: str, gpu: str) -> dict:
-    """The class's records kept, then each one's stored trace and the job
+    """The bundle's records kept, then each one's stored trace and the job
     that walked it (`_layout_law`'s item), by layout."""
     f, view, stored, plan = _plan(model, gpu)
     asyncio.run(f.keepSharedWalk(model, gpu))

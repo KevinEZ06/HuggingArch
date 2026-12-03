@@ -103,12 +103,18 @@ _GALLERY = KeyedCache(
 )
 
 # A model's decode-frontier entry (`gallery_frontier`) is megabytes of JSON,
-# most of it each point's step as a function of the floors at every K
-# (`FloorForm`) — DeepSeek-V3 on H100 with every layout: 9.0 MB, Kimi-K3:
-# 0.85 MB, DeepSeek-V4-Flash: 30.7 MB; all 63 models on H100: 357 MB
-# (measured 2026-11-10) — one per model per GPU view (6 GPUs × every
-# model, ~2.3 GB of JSON). It is kept in two parts on disk and in the
-# remote tier only (`_FRONTIER`): no process holds an entry in memory. On
+# most of it each point's step as a function of the floors (`FloorForm`) —
+# DeepSeek-V3 on H100 with every layout: 9.0 MB, DeepSeek-V4-Flash: 30.7 MB;
+# all 63 models on H100: 357 MB (measured 2026-11-10) — one per model per
+# GPU view (6 GPUs × every model, ~2.3 GB of JSON). Each point also has a
+# step at every speculative K, counted two ways (the verify alone; with the
+# draft): those are kept apart, one part per K and count
+# (`gallery_frontier._splitSteps`), so plain decode's view parses plain
+# decode's steps alone and a K view one part beside them. A part is about
+# the size of the plain steps (Kimi-K3, one layout on H100: plain 672 KB,
+# each K's verify-alone part 665–677 KB; measured 2026-12-02), so a K view
+# parses about twice what plain decode's does. It is kept on disk and in
+# the remote tier only (`_FRONTIER`): no process holds an entry in memory. On
 # disk an entry is gzip level 1 (`DiskBackend(compress=True)`, declared on
 # the artifact's tier): DeepSeek-V3 1.6 MB, V4-Flash 5.3 MB, the six GPUs'
 # set ~0.4 GB inside this tier's share; reading V4-Flash's costs 0.69 s
@@ -127,10 +133,14 @@ _GALLERY = KeyedCache(
 # warm process — so a container holds (workers + 1) × the budget × ~4 (a
 # value's Python objects over its JSON, measured 4.0 on a frontier entry):
 # on the 6 GiB VM's 2 workers, 3 × 8 MiB × 4 ≈ 0.1 GiB beside the cells
-# cache (fly.toml). Drawing a view not yet kept parses the entry's first
+# cache (fly.toml). Drawing a view not yet kept parses the entry's plain
 # part (DeepSeek-V3: 9.7 MB of JSON, 0.2 s; Kimi-K3: 24 MB, ~0.13 GiB of
-# objects), and a Kernel Bench snapshot not yet folded parses the measures
-# once per model and GPU view (Kimi-K3: 126 MB, ~0.5 GiB of objects). Each
+# objects) and, at K, that K's part (about as much again: Kimi-K3 ~0.26 GiB
+# in all), and a Kernel Bench snapshot not yet folded parses the measures
+# once per model and GPU view (Kimi-K3: 126 MB, ~0.5 GiB of objects). A
+# fold reads plain decode's pool records alone, or at K the one view's
+# measure-table records (`sol_law.splitMeasureViews`), never every K's
+# (Kimi-K3, one layout: 175 KB a K view against plain decode's 165 KB). Each
 # is one compute job's transient, inside the ~0.85 GiB fly.toml already
 # allows a worker's job while it runs; a worker runs one job at a time.
 FRONTIER_VIEW_MEMORY_BYTES = 8 << 20

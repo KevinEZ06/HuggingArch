@@ -223,7 +223,7 @@ def test_a_fresh_pcp_prefill_reads_no_cache_before_or_after_fusion():
         framework_binding=get_binding(DEFAULT_FRAMEWORK), phase="prefill",
         batch_size=1, avg_input_tokens=1024, avg_output_tokens=0,
         peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3e12,
-        interconnect_bw_bytes_per_sec=4e11, gpus_per_node=8, breakdown=True)
+        interconnect_bw_bytes_per_sec=4e11, gpus_per_node=8, breakdown=True, gpu=None)
     for rows in (result.pre_per_op_timing, result.per_op_timing):
         indexer = [row for row in rows if row.get("op") == "indexer_logits"]
         assert indexer

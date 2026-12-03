@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tupl
 
 from backend.arch.ops import OpSpec
 from backend.arch.ops import weight_shape_of
-from backend.arch.dtypes import dtype_bytes, peak_kind
+from backend.arch.dtypes import peak_kind
 
 from .comm_cost import Fabric, comm_display_shape, topology
 from .gpu_specs import NoPeakForDtype
@@ -175,17 +175,20 @@ class PhaseMetrics:
 @dataclass(frozen=True)
 class Speculation:
     """Speculative decoding as a request states it: K draft tokens per step,
-    accepted at rate α.
+    accepted at rate α, and whether the step counts the draft.
 
     The target verifies the drafts in one forward over `s_verify = K + 1`
     positions — the last accepted token plus the K drafts — and keeps
     `1 + α·K` tokens per sequence per step on average (α is the mean
     fraction of the drafts accepted; the verify's own token is always kept).
     K = 0 is plain autoregressive decode: one position, one token.
+    `count_draft` adds the draft's K one-token forwards (EAGLE's form, the
+    model's MTP stack) to the step; off, the step is the verify alone.
     """
 
     draft_tokens: int = 0
     acceptance_rate: float = 1.0
+    count_draft: bool = False
 
     def __post_init__(self) -> None:
         if int(self.draft_tokens) < 0:
@@ -193,6 +196,10 @@ class Speculation:
                 f"speculative draft tokens must be >= 0, got "
                 f"{self.draft_tokens}")
         object.__setattr__(self, "draft_tokens", int(self.draft_tokens))
+        if self.count_draft and not self.draft_tokens:
+            raise ValueError(
+                "0 draft tokens is plain autoregressive decode: there is no "
+                "draft to count")
 
     @classmethod
     def verifying(cls, s_verify: int,
@@ -204,6 +211,12 @@ class Speculation:
     def s_verify(self) -> int:
         """The verify forward's width: K + 1 positions."""
         return self.draft_tokens + 1
+
+    @property
+    def draft_forwards(self) -> int:
+        """Draft forwards a step runs: K when the draft is counted, else 0
+        (the law's `draft_forwards`, `sol_law.draftForwardsLaw`)."""
+        return self.draft_tokens if self.count_draft else 0
 
     @property
     def accepted_tokens(self) -> float:
@@ -1535,68 +1548,28 @@ def compute_per_op_timing(
             # times the mean, `layout.physical`), so this leaf's FLOPs, its
             # activation bytes and the rows its weight read saturates on are
             # that rank's already, and the route exchange's payload is too.
-            # The dtype this leaf's matmul runs at, and what a card without
-            # that MMA means. A card with no column for a quantised matmul's
-            # dtype runs it the way the framework does: weight-only — the
-            # weights still streamed at their stored format, the activation
-            # NOT quantised, the matmul at the activation's own dtype (vLLM's
-            # FP8 Marlin path on pre-Hopper, `pipeline.leaf_peak`). First,
-            # however, an explicitly declared promotion ladder promotes within
-            # its own audited families: missing FP4 beside present FP8 prices
-            # at FP8 (Humming's software-dequantised Hopper path), retaining
-            # the activation conversion it really performs. Only when no
-            # declared ladder family remains feasible does the row lose its
-            # conversion and take the edge's column. A width the deployment
-            # CHOSE has no such fallback and is refused below.
+            # The dtype this leaf's matmul runs at on this card, and whether
+            # its activation converts there: the access layer's, which asked
+            # the card through the build's answerer — the framework's
+            # weight-only or promotion-ladder fallback where the card lists
+            # no column for a launch's family (`ResolvedPrecision.runs_at`).
+            # Only the column's VALUE is read here, a price. A width the
+            # deployment CHOSE has no fallback and is refused below.
             #
             # Per-op peak FLOPs/s — mixed-precision specs pick the GPU CSV
             # column matching each leaf's compute dtype **name**, not a byte
             # width (BF16 and FP16 are both 2 bytes). The closure returns
             # None when the SKU has no column or the row has no name; fall
             # through to the global peak. A user pin ignores the leaf and
-            # always returns the pinned column. Weight-only quant (W4A16)
-            # dequantizes to the activation dtype, so the name is the
-            # activation's. The column is asked once per dtype the row runs
-            # at: the declared one, then the edge's if the card lacks it.
-            #
-            # "The card lacks it" is asked of every family the SELECTED
-            # launch declares (`LeafAccess.mma_dtypes`), not inferred from
-            # operand width. DeepGEMM's Blackwell FP8×MXFP4 launch needs both
-            # families, so an H100 with no FP4 column cannot select it.
-            # Humming's Hopper WGMMA launch explicitly declares the
-            # alternative-family ladder; a quantised activation alone proves
-            # nothing about the instruction.
+            # always returns the pinned column.
             adt_name = ab.act_dtype if ab is not None else None
-            converts = True
+            converts = ab.converts if ab is not None else True
+            if not converts:
+                convert_one = 0
             op_peak: Optional[float] = None
-            if peak_flops_for_op_fn is not None and adt_name is not None:
-                # Asked once per DISTINCT family the launch declares; the
-                # compute dtype is one of them.
-                columns = {dt: peak_flops_for_op_fn(dt) for dt in
-                           dict.fromkeys((adt_name, *(ab.mma_dtypes or ())))}
-                op_peak = (columns[adt_name]
-                           if all(c is not None for c in columns.values())
-                           else None)
-                can_promote = ab.promotion_ladder
-                if (op_peak is None and can_promote
-                        and not ab.act_dtype_chosen):
-                    supported = tuple(dt for dt, peak in columns.items()
-                                      if peak is not None)
-                    promoted = (max(supported, key=dtype_bytes)
-                                if supported else None)
-                    if promoted is not None:
-                        # Monotone promotion, never a second precision owner:
-                        # every candidate family was declared by the selected
-                        # launch, and the widest card-supported one is the
-                        # highest feasible rung.
-                        adt_name = promoted
-                        op_peak = columns[promoted]
-                if op_peak is None and not ab.act_dtype_chosen:
-                    adt_name = ab.edge_dtype
-                    convert_one = 0
-                    converts = False
-                    if adt_name is not None:
-                        op_peak = peak_flops_for_op_fn(adt_name)
+            if (peak_flops_for_op_fn is not None and adt_name is not None
+                    and (ab is None or ab.runnable)):
+                op_peak = peak_flops_for_op_fn(adt_name)
             # The activation dtype is the access layer's declaration for the
             # leaf; a leaf that does FLOPs and has none is a hole in that layer,
             # not a reason to price it at the dominant column.

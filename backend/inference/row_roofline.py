@@ -1455,9 +1455,10 @@ class CardForm:
     components are card-independent; the launch count is the floors-0/1
     read's difference), the rows once and a counted draft's one-forward
     rows `draft_forwards` times, as the step adds them (`StepSum`). A form
-    is as valid on another card as the walk's rows are: within one
-    `card_class` (`framework_bindings.card_class`). A card whose dispatch or dtype
-    columns differ walks differently, and no form carries that.
+    is as valid on another card as the walk's rows are: where no card
+    decision the walk recorded is one that card answers otherwise
+    (`capacity.walks_on`, `arch.eval.domain.WalkDomain`). A card that answers
+    one otherwise walks differently, and no form carries that.
 
     This form is the row laws with the card's symbols not yet substituted,
     written as plain data — nothing more. Keeping the laws themselves and

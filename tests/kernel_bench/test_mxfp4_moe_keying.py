@@ -74,7 +74,7 @@ def _moe_activations(model_id: str, gpu_sku: str) -> set:
     from kernel_bench.plan import build_jobs
 
     binding = get_binding("vllm").deployed(
-        ServingDeployment.at(gpu_sku=gpu_sku, activation_dtype="BF16"))
+        ServingDeployment.at(activation_dtype="BF16"))
     jobs, _dropped = build_jobs(
         model_id=model_id, batch_size=8, seq_len=1024, phase="decode",
         tp=8, framework="vllm", binding=binding, avg_output_tokens=512,
@@ -91,7 +91,7 @@ def _moe_jobs(model_id: str, gpu_sku: str):
     from kernel_bench.plan import build_jobs
 
     binding = get_binding("vllm").deployed(
-        ServingDeployment.at(gpu_sku=gpu_sku, activation_dtype="BF16"))
+        ServingDeployment.at(activation_dtype="BF16"))
     return build_jobs(
         model_id=model_id, batch_size=8, seq_len=1024, phase="decode",
         tp=8, framework="vllm", binding=binding, avg_output_tokens=512,

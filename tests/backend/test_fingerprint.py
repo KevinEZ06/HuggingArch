@@ -22,6 +22,7 @@ from backend.fingerprint import engine_version, normalized_py_source
 from backend.arch.loader import SpecLoader
 from backend.inference.framework_bindings import FRAMEWORK_BINDINGS, ServingDeployment
 from backend.inference.fusion_plans import _load_fusion_plans_dir
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
 from tests.snapshots import resolve_snapshot, shared_loader, snapshot_config
@@ -160,7 +161,8 @@ def test_every_op_fusion_meets_is_in_the_vocabulary(model_id):
     resolved = resolve_snapshot(model_id, shared_loader())
     vocabulary = fp.ModelFootprint(resolved).ops
     binding = FRAMEWORK_BINDINGS["vllm"].deployed(
-        ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16"))
+        ServingDeployment.at(activation_dtype="BF16"))
+    gpu = get_gpu("H100-SXM")
     # Two structurally different shadings, each in both phases. TP8 creates
     # collectives and fused launches; DP+EP changes the MoE route's ownership.
     # Plain TP1 and PP2 repeat the vocabulary path without adding an op class.
@@ -169,7 +171,7 @@ def test_every_op_fusion_meets_is_in_the_vocabulary(model_id):
                      {"ep_moe": 8, "dp_attention": 8}):
         for phase in ("prefill", "decode"):
             result = analyze(resolved, parallel=ParallelConfig(**parallel),
-                             framework_binding=binding, batch_size=2,
+                             framework_binding=binding, gpu=gpu, batch_size=2,
                              avg_input_tokens=64, avg_output_tokens=0, phase=phase, breakdown=True)
             seen = {node.op for node in result.pre_program.nodes()
                     if node.op and not node.children}

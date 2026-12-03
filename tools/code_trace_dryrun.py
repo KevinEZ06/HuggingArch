@@ -119,7 +119,7 @@ def _pool_records(pool: pathlib.Path) -> Iterator[Tuple[str, str]]:
         for body in bodies.values():
             TRACES.put(Trace.from_json(body))
         content = (manifest.get("identity") or {}).get("content") or {}
-        where = " ".join(f"{k}={content[k]}" for k in ("model", "card_class")
+        where = " ".join(f"{k}={content[k]}" for k in ("model", "card")
                          if isinstance(content, dict) and k in content)
         for record_id, tid in (index.get("traces") or {}).items():
             yield f"sol-pool {where or bundle.name} record {record_id[:12]}", tid

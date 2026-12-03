@@ -188,7 +188,7 @@ def test_qwen35_moe_decode_tp8_reduces_twice_per_layer():
         parallel=ParallelConfig(tp_attention=8, tp_dense_ffn=8,
                                 tp_moe_expert=8),
         batch_size=1, avg_input_tokens=2048, avg_output_tokens=0,
-        phase="decode", breakdown=False)
+        phase="decode", breakdown=False, gpu=None)
     all_reduces = sum(
         float(row.get("count_per_step") or 0)
         for row in result.per_op_timing

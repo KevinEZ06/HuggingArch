@@ -37,6 +37,7 @@ from .phase_formulas import table_total
 from .row_roofline import RowRoofline, StepSum
 from .step_eval import evaluate_step
 from backend.arch.eval.dim import value_of
+from backend.arch.eval.transforms import Workload
 
 
 #: The time and traffic columns a draft forward folds, as `(wire key, row key)`.
@@ -147,6 +148,14 @@ class SpeculativeDraft:
     #: whatever K the step verifies, so a draft forward's walk is the same
     #: walk at every K.
     tokens_per_forward = 1
+
+    @classmethod
+    def forward_point(cls, point: Mapping[str, Any]) -> Dict[str, Any]:
+        """A step's point (`{symbol name: number}`) as its draft forwards'
+        walk reads it: the step's counts, at the draft's own verify width
+        (`tokens_per_forward`) — where a reader of that walk asks it."""
+        return {**point,
+                Workload.symbols()["s_verify"].name: cls.tokens_per_forward}
 
     def step(self, resolved: Any, parallel: Any, *,
              batch: int, avg_input_tokens: int, avg_output_tokens: int,

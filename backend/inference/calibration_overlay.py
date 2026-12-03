@@ -30,8 +30,9 @@ Stage placement in the pipeline:
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from backend.arch.eval.domain import EVERYWHERE, Answers
 from typing import (Any, Dict, List, Mapping, NamedTuple, Optional,
                     Sequence, Tuple, TYPE_CHECKING)
 
@@ -49,7 +50,7 @@ from .benchmark_identity import (
     operand_ports_of,
     routed_launch,
 )
-from .framework_bindings import (DEFAULT_FRAMEWORK, THEORY,
+from .framework_bindings import (DEFAULT_FRAMEWORK, THEORY, CardEnvironment,
                                  DispatchDecision, ResolvedLaunch,
                                  ServingDeployment, get_binding)
 # Top-level is safe here: module_rows pulls only arch.eval layers, not
@@ -128,6 +129,19 @@ class DeploymentContext:
     #: dispatch audited only on the unsharded embedding path reads it; this
     #: is a request/deployment fact, not a graph-match condition.
     tensor_parallel: int = 1
+    #: The card the rows' kernels dispatch on, as the environment a
+    #: dispatch asks (`framework_bindings.CardEnvironment`) — the one road
+    #: from a row's deployment to its card; the binding carries none. Not
+    #: `gpu_sku`: that is the card a row's KEY names, which a writer of
+    #: card-free keys empties (`sol_law`'s measure tables) while the rows
+    #: are still dispatched on the walk's card.
+    card: Any = field(kw_only=True)
+
+    def on_card(self, card: Any) -> "DeploymentContext":
+        """This deployment on the card `card` (`card.Card`): its rows keyed
+        there and their kernels dispatched as the framework does on it."""
+        return replace(self, gpu_sku=card.sku, card=card.environment)
+
 
 
 @dataclass(frozen=True)
@@ -471,6 +485,9 @@ class PointRow:
     #: has resolved its physical key. No declaration is an explicit gap, not a
     #: request to borrow the fastest or only corpus row.
     dispatch: Optional[DispatchDecision] = None
+    #: The card decisions that provider took (`_RowTemplate.
+    #: dispatch_domain`).
+    dispatch_domain: Any = EVERYWHERE
 
     @property
     def billed(self) -> float:
@@ -775,6 +792,10 @@ class _RowTemplate(NamedTuple):
     carries_state: bool
     declared: Optional[Any]
     dispatch: Optional[DispatchDecision]
+    #: The card decisions `dispatch` took (`FrameworkBinding.dispatch_for`
+    #: through an answerer): where a card answers them alike, its provider
+    #: is this one.
+    dispatch_domain: Any
     #: The row's node, as a refusal raised while keying it names it
     #: (`of`'s contract, kept through the factored road).
     node_path: Optional[str]
@@ -791,7 +812,7 @@ def _deployment_key(deployment: DeploymentContext) -> Tuple[Any, ...]:
     return (deployment.framework, deployment.parallel_signature,
             deployment.gpu_sku, deployment.phase,
             deployment.kv_block_size, deployment.tensor_parallel,
-            deployment.framework_binding)
+            deployment.framework_binding, deployment.card)
 
 
 def _capture_row_template(row: Mapping[str, Any], identity: RowIdentity,
@@ -822,16 +843,23 @@ def _capture_row_template(row: Mapping[str, Any], identity: RowIdentity,
     bound = op_bindings().get(op)
     declared = get_signature(bound) if bound is not None else None
     resolved_launch = ResolvedLaunch.from_dtype_env_json(dtype_env[0])
+    # The provider's card reads, recorded: what a stored table of these
+    # rows says it read of the card (`dispatch_domain`).
+    answers = (None if binding is None
+               else Answers(deployment.card))
     dispatch = (
         override if override is not None else None
         if binding is None or analysis is None else
         dispatched_binding.dispatch_for(
-            op, analysis.program, analysis, resolved_launch))
+            op, analysis.program, analysis, resolved_launch,
+            answers=answers))
     return _RowTemplate(
         keyed_as=keyed_as, signature=bound, dtype_env=dtype_env,
         launches=identity.launches(row),
         carries_state=identity.carries_state(row),
         declared=declared, dispatch=dispatch,
+        dispatch_domain=(EVERYWHERE if answers is None
+                         else answers.close()),
         node_path=None if node is None else node.display_path)
 
 
@@ -944,6 +972,7 @@ def point_row_of(row: Mapping[str, Any], identity: RowIdentity,
         leaf=template.keyed_as.leaf,
         carries_state=template.carries_state,
         dispatch=dispatch,
+        dispatch_domain=template.dispatch_domain,
     )
 
 
@@ -1032,10 +1061,15 @@ def build_deployment_context(
     framework_binding: Optional[Any],
     parallel: Any,                       # ParallelConfig
     gpu_sku: str,
+    card: Any,
     phase: str = "prefill",
     kv_block_size: Optional[int] = None,
 ) -> DeploymentContext:
-    """Build a DeploymentContext from the call-site primitives. The
+    """Build a DeploymentContext from the call-site primitives: `gpu_sku`
+    the card the rows' KEYS name ("" for card-free keys), `card` the card
+    their kernels dispatch on (`framework_bindings.CardEnvironment`;
+    `UNKNOWN_CARD` for none) — two facts, each named by the caller, never
+    one derived from the other. The
     `parallel_signature` is the canonical sorted string form used as a
     benchmark identity component.
 
@@ -1053,7 +1087,8 @@ def build_deployment_context(
         gpu_sku=gpu_sku,
         phase=phase,
         kv_block_size=deployment_kv_block_size(framework_binding, kv_block_size),
-        tensor_parallel=tp)
+        tensor_parallel=tp,
+        card=card)
 
 
 def parallel_signature(parallel: Any) -> str:
@@ -1187,6 +1222,14 @@ class OverlayWalk:
     # here, not re-derived by a consumer.
     step_eval: Any = None
 
+    def on_card(self, card: Any) -> "OverlayWalk":
+        """This walk read on the card `card` (`card.Card`): its rows' readers
+        ask its domain there and its kernels dispatch there. Minted only by
+        the gate that asked whether it is right there
+        (`capacity.walks_on`)."""
+        return replace(self, analysis=self.analysis.on_card(card.environment),
+                       deployment=self.deployment.on_card(card))
+
     def finish(self) -> tuple:
         """``(per_op_timing, fusion_delta, has_dispatch_zone, module_rows,
         pipeline_time, points)`` — see `overlay_walk`; `points` each row's
@@ -1245,6 +1288,9 @@ def overlay_walk(
     # The step these rows are a view of, evaluated once by the caller and
     # shared with the phase table. See `step_eval.StepEvaluation`.
     step_eval: Optional[Any] = None,
+    # A sweep's anchor: rows moved to other points, none published here
+    # (`pipeline.analyze(anchor=)`).
+    anchor: bool = False,
     # Which stacks' leaves become rows; None is the backbone. The speculative
     # draft names its MTP stack here (`pipeline.analyze`'s `timed_stacks`).
     timed_stacks: Optional[Any] = None,
@@ -1333,6 +1379,7 @@ def overlay_walk(
         s_verify=s_verify,
         step_eval=step_eval,
         timed_stacks=timed_stacks,
+        anchor=anchor,
         breakdown=breakdown,
     )
     analysis = _pipeline_analyze(resolved, stage=stage, **analyze_kwargs)
@@ -1378,6 +1425,7 @@ def overlay_walk(
         framework_binding=framework_binding,
         parallel=parallel,
         gpu_sku=gpu_sku,
+        card=CardEnvironment.of(gpu),
         phase=phase,
         kv_block_size=kv_block_size,
     )

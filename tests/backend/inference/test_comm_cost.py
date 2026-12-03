@@ -173,7 +173,8 @@ class TestCommCostInPipeline(unittest.TestCase):
     def setUpClass(cls):
         from backend.analyzer import fetch_config
         from tests.snapshots import shared_loader
-        from backend.inference.framework_bindings import get_binding
+        from backend.inference.framework_bindings import (
+            get_binding)
         cls.resolved = shared_loader().match(fetch_config("meta-llama/Llama-2-7b-hf"), model_id="meta-llama/Llama-2-7b-hf")
         cls.binding = get_binding("vllm")
 
@@ -185,7 +186,7 @@ class TestCommCostInPipeline(unittest.TestCase):
             framework_binding=self.binding, batch_size=1, avg_input_tokens=4096, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
             interconnect_bw_bytes_per_sec=900e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         return res.per_op_timing
 
@@ -220,7 +221,8 @@ class TestCommCostInPipeline(unittest.TestCase):
         """The envelope asks the card, not the framework: on an H100 node
         the same all-reduce (world, instances and payload) costs the same
         under vLLM and sglang, in time, wire bytes and chosen algorithm."""
-        from backend.inference.framework_bindings import get_binding
+        from backend.inference.framework_bindings import (
+            ServingDeployment, get_binding)
         from backend.inference.gpu_specs import get_gpu
         from backend.inference.parallel_config import ParallelConfig
         from backend.inference.pipeline import analyze
@@ -230,7 +232,9 @@ class TestCommCostInPipeline(unittest.TestCase):
             res = analyze(
                 self.resolved, parallel=ParallelConfig(tp_attention=8,
                                                        tp_dense_ffn=8),
-                framework_binding=get_binding(framework), batch_size=1,
+                framework_binding=get_binding(framework).deployed(
+                    ServingDeployment.at(activation_dtype=None)),
+                batch_size=1,
                 avg_input_tokens=4096, avg_output_tokens=0,
                 peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
                 gpu=gpu, intra_bw_bytes_per_sec=450e9,
@@ -255,7 +259,8 @@ class TestCommCostInPipeline(unittest.TestCase):
         bytes the row's `comm_bytes_per_rank` — inside an NVLS node, across
         two HGX nodes (the hierarchical schedule) and on a PCIe card."""
         from backend.inference import gpu_specs as gs
-        from backend.inference.framework_bindings import get_binding
+        from backend.inference.framework_bindings import (
+            ServingDeployment, get_binding)
         from backend.inference.parallel_config import ParallelConfig
         from backend.inference.pipeline import analyze
         seen = set()
@@ -266,7 +271,9 @@ class TestCommCostInPipeline(unittest.TestCase):
             res = analyze(
                 self.resolved, parallel=ParallelConfig(
                     tp_attention=world, tp_dense_ffn=world),
-                framework_binding=get_binding("vllm"), batch_size=1,
+                framework_binding=get_binding("vllm").deployed(
+                    ServingDeployment.at(activation_dtype=None)),
+                batch_size=1,
                 avg_input_tokens=4096, avg_output_tokens=0,
                 peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
                 gpu=gpu,
@@ -296,7 +303,8 @@ class TestCommCostInPipeline(unittest.TestCase):
     def _dsv3_comm(self, **pc_kwargs):
         from backend.analyzer import fetch_config
         from tests.snapshots import shared_loader
-        from backend.inference.framework_bindings import get_binding
+        from backend.inference.framework_bindings import (
+            get_binding)
         from backend.inference.parallel_config import ParallelConfig
         from backend.inference.pipeline import analyze
         resolved = shared_loader().match(fetch_config("deepseek-ai/DeepSeek-V3"), model_id="deepseek-ai/DeepSeek-V3")
@@ -306,7 +314,7 @@ class TestCommCostInPipeline(unittest.TestCase):
             batch_size=1, avg_input_tokens=4096, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
             interconnect_bw_bytes_per_sec=900e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         return res.per_op_timing
 
@@ -362,7 +370,7 @@ class TestCommCostInPipeline(unittest.TestCase):
             framework_binding=self.binding, batch_size=1, avg_input_tokens=4096, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
             interconnect_bw_bytes_per_sec=None,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         comm = [r for r in res.per_op_timing if r.get("comm_bytes_per_rank", 0) > 0]
         self.assertTrue(comm)
@@ -380,7 +388,8 @@ class TestCommBandwidthLaneSplit(unittest.TestCase):
     def setUpClass(cls):
         from backend.analyzer import fetch_config
         from tests.snapshots import shared_loader
-        from backend.inference.framework_bindings import get_binding
+        from backend.inference.framework_bindings import (
+            get_binding)
         cls.resolved = shared_loader().match(fetch_config("meta-llama/Llama-2-7b-hf"), model_id="meta-llama/Llama-2-7b-hf")
         cls.binding = get_binding("vllm")
 
@@ -401,7 +410,7 @@ class TestCommBandwidthLaneSplit(unittest.TestCase):
             gpus_per_node=8,
             intra_bw_label="NVLink",
             inter_bw_label="RDMA",
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         return res.per_op_timing
 
@@ -481,7 +490,7 @@ class TestCommBandwidthLaneSplit(unittest.TestCase):
             framework_binding=self.binding, batch_size=1, avg_input_tokens=4096, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3.35e12,
             interconnect_bw_bytes_per_sec=450e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         rows = [r for r in res.per_op_timing
                 if r.get("comm_bytes_per_rank", 0) > 0]

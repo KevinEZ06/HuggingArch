@@ -257,12 +257,14 @@ class TestEveryColumnIsClassified(unittest.TestCase):
     """Every column of the sheet says what it changes: a WALK, a PRICE, or
     nothing.
 
-    The gate that holds the one-keyed-walk split up. A walk is reused
-    across the cards of one `framework_bindings.CardClass`, so a sheet
-    column a walk reads with nobody having declared it a walk fact leaves
-    that class too coarse and every reuse inside it publishes one card's
-    rows as another's (`capacity._refuse_unless_one_class` names the two
-    times that shipped). The classification is checked at load by
+    The gate that holds the one-keyed-walk split up. A card enters a walk
+    as its environment (`framework_bindings.CardEnvironment`), and a store
+    of walks is partitioned by its key, so a sheet column a walk reads with
+    nobody having declared it a walk fact leaves that environment too
+    coarse and every reuse across the cards it calls alike publishes one
+    card's rows as another's (the two times that shipped are now refused
+    by a walk's recorded decisions, `capacity.walks_on`). The
+    classification is checked at load by
     `framework_bindings._check_card_fact_classification`; this test adds a
     column to `GPUSpec` and shows the check goes red for it.
     """
@@ -326,8 +328,8 @@ class TestEveryColumnIsClassified(unittest.TestCase):
 
     def test_a_dispatch_key_the_sheet_cannot_answer_fails(self):
         """A `when:` key classified as a card fact that reads a
-        `ServingDeployment` field the sheet has no column for: the card
-        class would carry a fact no row states."""
+        `ServingDeployment` field the sheet has no column for: the card's
+        environment would carry a fact no row states."""
         fb, _gs, _walk, _price, _descriptive = self._classification()
         with unittest.mock.patch.object(
                 fb.DispatchCondition, "CARD_KEYS",
@@ -337,24 +339,59 @@ class TestEveryColumnIsClassified(unittest.TestCase):
             fb._card_walk_columns()
         self.assertIn("pcie_generation", str(caught.exception))
 
-    def test_a_serving_card_field_cannot_escape_card_class(self):
-        """The fourth assertion on the split: what a serving launch reads of a
-        card is the dispatch fields plus peak-column existence — no third
-        undeclared route into a walk."""
+    def test_a_cards_environment_is_its_walk_columns_and_nothing_else(self):
+        """The fourth assertion on the split: what a serving build asks of
+        a card is its environment (`CardEnvironment`: capability, device,
+        peak columns), and that environment is read off exactly the walk
+        columns (`_card_walk_columns`: the dispatch's `CARD_KEYS` columns
+        and the peak columns' presence) — two sheet cards share one where
+        they agree on every walk column, and no further; its key
+        (`CardEnvironment.key`, what a store of walks is partitioned by)
+        tells environments apart exactly as they differ. A build reused
+        across one environment is therefore reused across cards that
+        answer every card question alike, and a price column moves no
+        environment.
+
+        The facts the cards are compared on are assembled here from the
+        declarations (`CARD_KEYS`, `peak_families`), not through
+        `CardEnvironment.of`, so the two roads can disagree."""
         from backend.inference import framework_bindings as fb
+        from backend.inference.gpu_specs import load_gpu_specs, peak_families
 
-        self.assertEqual(fb.ServingDeployment.CARD_FIELDS, {
-            "device", "compute_capability", "peak_families",
-        })
-        with unittest.mock.patch.object(
-                fb.DispatchCondition, "CARD_KEYS",
-                {**fb.DispatchCondition.CARD_KEYS, "nvls": "nvls"}), \
-                self.assertRaises(ValueError) as caught:
-            fb._check_card_fact_classification()
-        message = str(caught.exception)
-        self.assertIn("ServingDeployment.CARD_FIELDS", message)
-        self.assertIn("third card fact outside CardClass", message)
+        dispatch_columns = sorted(set(fb.DispatchCondition.CARD_KEYS.values()))
 
+        def walk_facts(gpu):
+            return (tuple((column, (getattr(gpu, column) or "").lower()
+                           or None) for column in dispatch_columns),
+                    peak_families(gpu))
+
+        cards = list(load_gpu_specs())
+        environments = {fb.CardEnvironment.of(gpu) for gpu in cards}
+        self.assertGreater(len(environments), 1)
+        self.assertLess(len(environments), len(cards))
+        for left in cards:
+            for right in cards:
+                same = fb.CardEnvironment.of(left) == fb.CardEnvironment.of(
+                    right)
+                self.assertEqual(walk_facts(left) == walk_facts(right), same,
+                                 (left.sku, right.sku))
+                self.assertEqual(fb.CardEnvironment.of(left).key()
+                                 == fb.CardEnvironment.of(right).key(), same,
+                                 (left.sku, right.sku))
+        # A column outside the walk half moves no environment.
+        walk = fb._card_walk_columns()
+        h100 = next(gpu for gpu in cards if gpu.sku == "H100-SXM")
+        for column in (f.name for f in dataclasses.fields(h100)):
+            if column in walk:
+                continue
+            moved = dataclasses.replace(h100, **{column: None})
+            self.assertEqual(fb.CardEnvironment.of(moved),
+                             fb.CardEnvironment.of(h100), column)
+        # And each dispatch column does move it.
+        for column in dispatch_columns:
+            moved = dataclasses.replace(h100, **{column: None})
+            self.assertNotEqual(fb.CardEnvironment.of(moved),
+                                fb.CardEnvironment.of(h100), column)
 
 if __name__ == "__main__":
     unittest.main()

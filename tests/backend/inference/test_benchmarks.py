@@ -1063,8 +1063,11 @@ class TestSuggestShapesCsvAlignment:
             class resolved_precision:
                 model_dtype = "bf16"
 
-            # A model with no Mamba-2 scan chunk in its config.
+            # A model with no Mamba-2 scan chunk in its config, of no model
+            # class a provider's dispatch names.
             class program:
+                architectures = ()
+
                 @staticmethod
                 def scan_chunk_size(_fields):
                     return None

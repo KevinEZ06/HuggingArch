@@ -31,6 +31,7 @@ Three suites:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 import unittest
 
@@ -446,97 +447,34 @@ class TestPerOpPeakFlopsRoofline(unittest.TestCase):
             msg="closure → None must fall back to global, not 0",
         )
 
-    def test_a_missing_ladder_rung_promotes_within_the_declared_families(
-            self):
-        """An audited F8×MXFP4 ladder with F8 but no F4 prices at F8.
-
-        This is Humming's Hopper fact: the weight is software-dequantised
-        while the block-FP8 activation remains a real conversion and a real
-        FP8 MMA. The fallback may choose only from families the launch itself
-        declared; it never infers an MMA from operand width.
-        """
+    def test_a_row_runs_at_the_dtype_its_access_states_on_the_card(self):
+        """Which dtype a matmul runs at on a card — its launch's families, a
+        promotion ladder's widest rung, or the weight-only fallback to the
+        edge — is the access layer's, asked of the card by the build
+        (`ResolvedPrecision.runs_at`, tested in
+        `test_precision_compute`). The row prices that dtype's column and
+        drops the conversion where the access says the activation is not
+        converted."""
         leaves = {"expert.gate_proj": _make_leaf(
             "expert.gate_proj", op="linear", flops=10**12, params=10**8)}
-        access_bytes = {"expert.gate_proj": _ab(
-            weight_dt=0.5, act_dt=1.0, act_dtype="F8_E4M3",
-            mma_dtypes=("F8_E4M3", "MXFP4"), edge_dtype="BF16",
-            promotion_ladder=True, convert_bytes=11)}
         fp8_peak, bf16_peak = 4000e12, 2000e12
-        rows = _compute_timing(
-            leaves, access_bytes,
-            peak_flops_per_sec=bf16_peak,
-            peak_hbm_bw_bytes_per_sec=3e12,
-            peak_flops_for_op_fn=lambda dt: (
-                bf16_peak if dt == "BF16" else
-                fp8_peak if dt == "F8_E4M3" else None))
-        self.assertEqual(rows[0]["peak_flops_per_sec_for_op"], fp8_peak)
-        self.assertEqual(rows[0]["convert_bytes_per_rank"], 11)
-
-    def test_promotion_uses_the_widest_remaining_declared_family(self):
-        """A card with FP4 but no FP8 still has a declared feasible family."""
-        leaves = {"expert.gate_proj": _make_leaf(
-            "expert.gate_proj", op="linear", flops=10**12, params=10**8)}
-        access_bytes = {"expert.gate_proj": _ab(
-            weight_dt=0.5, act_dt=1.0, act_dtype="F8_E4M3",
-            mma_dtypes=("F8_E4M3", "MXFP4"), edge_dtype="BF16",
-            promotion_ladder=True, convert_bytes=11)}
-        fp4_peak, bf16_peak = 5000e12, 2000e12
-        rows = _compute_timing(
-            leaves, access_bytes,
-            peak_flops_per_sec=bf16_peak,
-            peak_hbm_bw_bytes_per_sec=3e12,
-            peak_flops_for_op_fn=lambda dt: (
-                bf16_peak if dt == "BF16" else
-                fp4_peak if dt == "MXFP4" else None))
-        self.assertEqual(rows[0]["peak_flops_per_sec_for_op"], fp4_peak)
-        self.assertEqual(rows[0]["convert_bytes_per_rank"], 11)
-
-    def test_fallback_to_the_edge_only_when_no_declared_family_remains(self):
-        """Every declared MMA column missing is the old W4A16 dequant path."""
-        leaves = {"expert.gate_proj": _make_leaf(
-            "expert.gate_proj", op="linear", flops=10**12, params=10**8)}
-        access_bytes = {"expert.gate_proj": _ab(
-            weight_dt=0.5, act_dt=1.0, act_dtype="F8_E4M3",
-            mma_dtypes=("F8_E4M3", "MXFP4"), edge_dtype="BF16",
-            promotion_ladder=True, convert_bytes=11)}
-        bf16_peak = 2000e12
-        rows = _compute_timing(
-            leaves, access_bytes,
-            peak_flops_per_sec=bf16_peak,
-            peak_hbm_bw_bytes_per_sec=3e12,
-            peak_flops_for_op_fn=lambda dt: (
-                bf16_peak if dt == "BF16" else None))
-        self.assertEqual(rows[0]["peak_flops_per_sec_for_op"], bf16_peak)
-        self.assertEqual(rows[0]["convert_bytes_per_rank"], 0)
-
-    def test_a_default_mixed_launch_never_promotes_a_partial_family_set(self):
-        """Without the launch's explicit ladder fact, all families are required.
-
-        This is the DeepGEMM/TRT-LLM side of the audited split: one present
-        family cannot silently turn a simultaneous mixed instruction into a
-        software-dequantisation launch.
-        """
-        leaves = {"expert.gate_proj": _make_leaf(
-            "expert.gate_proj", op="linear", flops=10**12, params=10**8)}
-        access_bytes = {"expert.gate_proj": _ab(
-            weight_dt=0.5, act_dt=1.0, act_dtype="F8_E4M3",
-            mma_dtypes=("F8_E4M3", "MXFP4"), edge_dtype="BF16",
-            convert_bytes=11)}
-        fp8_peak, bf16_peak = 4000e12, 2000e12
-        captured = []
-        def peak_fn(dt):
-            captured.append(dt)
-            return (fp8_peak if dt == "F8_E4M3" else
-                    bf16_peak if dt == "BF16" else None)
-        rows = _compute_timing(
-            leaves, access_bytes,
-            peak_flops_per_sec=bf16_peak,
-            peak_hbm_bw_bytes_per_sec=3e12,
-            peak_flops_for_op_fn=peak_fn)
-        self.assertEqual(captured, ["F8_E4M3", "MXFP4", "BF16"])
-        self.assertEqual(rows[0]["act_dtype"], "BF16")
-        self.assertEqual(rows[0]["peak_flops_per_sec_for_op"], bf16_peak)
-        self.assertEqual(rows[0]["convert_bytes_per_rank"], 0)
+        for converts, act_dtype, peak, convert in (
+                (True, "F8_E4M3", fp8_peak, 11),
+                (False, "BF16", bf16_peak, 0)):
+            access = replace(_ab(
+                weight_dt=0.5, act_dt=1.0, act_dtype=act_dtype,
+                mma_dtypes=("F8_E4M3", "MXFP4"), edge_dtype="BF16",
+                promotion_ladder=True, convert_bytes=11), converts=converts)
+            rows = _compute_timing(
+                leaves, {"expert.gate_proj": access},
+                peak_flops_per_sec=bf16_peak,
+                peak_hbm_bw_bytes_per_sec=3e12,
+                peak_flops_for_op_fn=lambda dt: (
+                    bf16_peak if dt == "BF16" else
+                    fp8_peak if dt == "F8_E4M3" else None))
+            self.assertEqual(rows[0]["act_dtype"], act_dtype)
+            self.assertEqual(rows[0]["peak_flops_per_sec_for_op"], peak)
+            self.assertEqual(rows[0]["convert_bytes_per_rank"], convert)
 
     def test_h100_vllm_mxfp4_prices_through_its_selected_w4a16_launch(self):
         """The H100 answer is selected as a BF16 launch before pricing.

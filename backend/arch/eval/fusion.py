@@ -47,8 +47,8 @@ from backend.arch.ops import (
 
 from dataclasses import dataclass, field
 from typing import (
-    Any, ClassVar, Dict, FrozenSet, Iterator, List, Mapping, Optional,
-    Sequence, Tuple,
+    Any, ClassVar, Dict, FrozenSet, Iterator, List, Mapping, NamedTuple,
+    Optional, Sequence, Tuple,
 )
 
 import sympy as sp
@@ -58,9 +58,10 @@ from ..activation_formats import ACTIVATION_FORMATS
 from .analysis import OwnCopies
 from .cache import (Edges, cached_node_uids, is_view, main_port,
                     state_carrier_uids)
-from .dim import exact, is_whole, same_law, value_of, where
+from .dim import exact, is_whole, same_law, value_of, varies, where
 
 from .launch import FusedNode
+from .domain import Answers, Dependency, WalkDomain, within
 from .layer import Layer, Rewrite
 from .occurrence import Occurrence
 from .traffic import TensorReaders, reader_format
@@ -1416,6 +1417,38 @@ def _parallel_matches(form: Any, nodes: Sequence[Any],
 
 # -- when a framework runs a kernel ---------------------------------------
 
+class MatchAnswer(NamedTuple):
+    """What a graph condition answers of one match: whether every part it
+    could decide holds (`decided`), and the conjunction it could not — the
+    extents the walk left laws in the workload's counts, each in its values
+    (`domain.within`; true for none). The match holds where both do; a
+    build decides the second with the entry's card keys as one decision
+    (`Fusion.rewrite`, `domain.Answers`)."""
+    decided: bool
+    undecided: Any = sp.true
+
+    @property
+    def holds(self) -> bool:
+        """Whether the match holds on the walk as it stands: the undecided
+        part is taken as not holding."""
+        return self.decided and self.undecided is sp.true
+
+    @property
+    def dependencies(self) -> FrozenSet[Dependency]:
+        """The decision the walk took off what it did not fix, alone."""
+        if not self.decided or self.undecided is sp.true:
+            return frozenset()
+        return frozenset([Dependency.of(self.undecided, False)])
+
+    def __bool__(self) -> bool:
+        # A two-field tuple is always true: a reader that tests the answer
+        # rather than `holds` would admit every match.
+        raise TypeError("a match answer is read by `holds`, not as a bool")
+
+
+_REFUSED = MatchAnswer(False)
+
+
 @dataclass(frozen=True)
 class GraphCondition:
     """The part of a framework's dispatch condition the graph answers.
@@ -1446,8 +1479,11 @@ class GraphCondition:
       `compress_ratio` (sglang builds `C4Indexer` for 4 / 128 and
       `DeepseekV41Indexer` for 1 / 2), the step's verify width `n_verify`
       (1 is a step that does not speculate, `Workload.walked_as_number`; a
-      kernel compiled for 2-8 verified tokens lists them). A width the walk
-      left symbolic is in no list, so the entry does not bind.
+      kernel compiled for 2-8 verified tokens lists them). An extent the walk
+      left a law in the workload's counts (the batch, a speculative verify
+      width) is decided at no point of the walk: the entry does not bind,
+      and the match states that decision (`MatchAnswer.dependencies`), so a
+      reader where it holds asks another walk (`domain.WalkDomain`).
     * `phase` — the phase of the walk being rewritten (`Rule.phase`:
       prefill / decode / encode, `dims.PHASES`): a framework that runs one
       subgraph as a chunked kernel in prefill and as one recurrent launch
@@ -1545,7 +1581,8 @@ class GraphCondition:
         return any(vars(self)[name] for name in self.PROGRAM_FIELDS)
 
     def admits_match(self, bound: Mapping[str, Any], analysis: Any,
-                     output: Optional[Tuple[Any, str]] = None) -> bool:
+                     output: Optional[Tuple[Any, str]] = None
+                     ) -> "MatchAnswer":
         """`analysis` is the walk being rewritten. Its `node_dims` give the
         `dim` each node ran at, however the spec bound it — `dim: X`,
         `dims: {dim: X}`, or the enclosing component's frame — read alike
@@ -1560,18 +1597,18 @@ class GraphCondition:
             blocks = {analysis.program.block_of(uid) for uid in members}
             blocks.discard(None)
             if not blocks:
-                return False            # no block: answers neither way
+                return _REFUSED            # no block: answers neither way
             reads = {bool(analysis.program.blocks[b].meta.stream_reads)
                      for b in blocks}
             if reads != {self.block_reads_stream}:
-                return False
+                return _REFUSED
         if self.routed is not None and {
                 analysis.program.node_is_routed(node)
                 for node in members.values()} != {self.routed}:
-            return False
+            return _REFUSED
         if self.readers_eat is not None and not self._readers_eat(
                 output, members, analysis):
-            return False
+            return _REFUSED
         for name, allowed in self.roles:
             asked = bound.get(name)
             if asked is None:
@@ -1579,7 +1616,7 @@ class GraphCondition:
                     f"a binding asks the role of pattern node {name!r}, "
                     f"which this match does not bind")
             if analysis.roles.values.get(asked.uid) not in allowed:
-                return False
+                return _REFUSED
         if self.world_local is not None:
             world, dim, local_in = self.world_local
             degree = analysis.rule.world_degree(world)
@@ -1587,30 +1624,36 @@ class GraphCondition:
                       for node in members.values()
                       if dim in node_dims.get(node, ())]
             if not values or any(v % degree for v in values):
-                return False
+                return _REFUSED
             if local_in and any(v // degree not in local_in for v in values):
-                return False
+                return _REFUSED
+        undecided: List[Tuple[Any, Tuple[int, ...]]] = []
         for name, values in self.dims:
-            ran = [node_dims[node][name] for node in members.values()
+            ran = [value_of(node_dims[node][name]) for node in members.values()
                    if name in node_dims.get(node, ())]
-            if not ran or any(value not in values for value in ran):
-                return False
+            if not ran:
+                return _REFUSED
+            for law in ran:
+                if varies(law):
+                    undecided.append((law, tuple(values)))
+                elif law not in values:
+                    return _REFUSED
         for node in members.values():
             spec = OP_REGISTRY.get(node.op)
             if spec is None or not spec.rotary_position_axes:
                 continue
             width = node_dims[node].get("dim")
             if self.head_dim and width not in self.head_dim:
-                return False
+                return _REFUSED
             if self.rotation_covers_head is not None:
                 read = [members[ref.src.uid] for ref in node.inputs_obj
                         if ref.src is not None and ref.src.uid in members]
                 widths = [node_dims[r].get("dim") for r in read]
                 if width is None or not widths or None in widths:
-                    return False        # unknown answers neither way
+                    return _REFUSED        # unknown answers neither way
                 if all(w == width for w in widths) != self.rotation_covers_head:
-                    return False
-        return True
+                    return _REFUSED
+        return MatchAnswer(True, within(undecided))
 
 
     def _readers_eat(self, output: Optional[Tuple[Any, str]],
@@ -1685,11 +1728,17 @@ class Fusion:
     #: binding entry; `BoundaryView`). None: one component instance, as
     #: every plan matched before boundary-crossing kernels existed.
     crosses: Optional[str] = None
+    #: The part of the condition a card answers, as a predicate over the
+    #: card's variables (the binding's `card_predicate`); true for none. It
+    #: is decided per match whose graph part held, with what the walk left
+    #: undecided, through the build's answerer (`rewrite`).
+    card: Any = sp.true
 
     @classmethod
     def named(cls, scheme_name: str, schemes: Mapping[str, Any],
               condition: Optional[GraphCondition] = None,
-              crosses: Optional[str] = None) -> "Fusion":
+              crosses: Optional[str] = None,
+              card: Any = sp.true) -> "Fusion":
         # The scheme registry lives in `backend/inference/fusion_plans`;
         # this package must not import it, so the caller passes it in.
         scheme = schemes.get(scheme_name)
@@ -1709,18 +1758,24 @@ class Fusion:
             raise ValueError(
                 f"fusion scheme {scheme_name!r}: `crosses: {crosses!r}` is "
                 f"not a boundary; declared: {list(CROSSES)}")
-        return cls(scheme_name, scheme, condition, crosses)
+        return cls(scheme_name, scheme, condition, crosses, card)
 
     def rewrite(self, program: Any, analysis: Any,
                 local_shapes: Any = None,
-                graft: Any = None) -> Tuple[Any, Rewrite]:
+                graft: Any = None,
+                answers: Optional[Answers] = None) -> Tuple[Any, Rewrite]:
         """`analysis` is the walk `program` was evaluated in; a graph
         condition reads the dims each matched node ran at from it.
         `local_shapes` is its per-rank shape layer, which a distributed
         walk's caller materialises (`ViewChains.of`). `graft` is the
         rewrite that made `program` (before any fusion) from the walked
         graph — the serving graph's casts on edges no node writes
-        (`inference.CastGraft.rewrite`) — None for none."""
+        (`inference.CastGraft.rewrite`) — None for none. `answers` is the
+        build's recording answerer, over the card's environment. Without
+        one, an answerer over no environment: an entry with no card keys
+        decides as before, and one with card keys is refused (`Answers`
+        binds no card variable) — a caller that holds a card passes it."""
+        answers = Answers({}) if answers is None else answers
         if (self.condition is not None
                 and not self.condition.admits_program(program, analysis)):
             return program, Rewrite()
@@ -1752,16 +1807,33 @@ class Fusion:
                    else _dag_bindings(pattern, nodes, scopes,
                                       OperandRoles.of(program), edges, views,
                                       seams))
-        if self.condition is not None:
+        # Per match whose graph part held, one decision: the entry's card
+        # keys with what the walk left undecided, through the build's
+        # answerer — where an environment takes it otherwise, a reader asks
+        # another walk (`WalkDomain`).
+        taken: List[Dependency] = []
+        if self.condition is not None or self.card is not sp.true:
             head, _, port = str(pattern.io_mapping.get("output", "")
                                 ).partition(".")
-            matches = [match for match in matches
-                       if self.condition.admits_match(
-                           match.bound, analysis,
-                           output=_walked_output(pattern, match.bound, head,
-                                                 port))]
+            kept = []
+            for match in matches:
+                answer = (MatchAnswer(True) if self.condition is None
+                          else self.condition.admits_match(
+                              match.bound, analysis,
+                              output=_walked_output(pattern, match.bound,
+                                                    head, port)))
+                if not answer.decided:
+                    continue
+                truth, dependency = answers.decision(
+                    sp.And(self.card, answer.undecided))
+                if dependency is not None:
+                    taken.append(dependency)
+                if truth:
+                    kept.append(match)
+            matches = kept
+        domain = WalkDomain.of(taken)
         if not matches:
-            return program, Rewrite()
+            return program, Rewrite(domain=domain)
 
         consumers = _consumers(nodes, edges)
         for producer, readers in seams.consumers().items():
@@ -1967,14 +2039,15 @@ class Fusion:
             next_uid += 1
 
         if not fused:
-            return program, Rewrite()
+            return program, Rewrite(domain=domain)
         # `dropped` is not redundant with `origins`: `origins` says where a NEW
         # node's value comes from, `dropped` says which old ones stop existing.
         # Leaving it empty keeps the absorbed nodes in every layer alongside the
         # node that replaced them, which double-counts any consumer that sums
         # leaves.
         rewrite = Rewrite(origins=origins, dropped=frozenset(absorbed),
-                          inputs=inputs, taken=taken, homes=homes)
+                          inputs=inputs, taken=taken, homes=homes,
+                          domain=domain)
         return (FusedProgram(base=program, fused=tuple(fused),
                              absorbed=frozenset(absorbed), rewrite=rewrite),
                 rewrite)
@@ -2044,34 +2117,51 @@ class Framework:
 
     name: str
     fusions: Tuple[Fusion, ...] = ()
+    #: The card the caller names beside the binding, as the environment a
+    #: rewrite with no answerer of its own asks (`inference.
+    #: framework_bindings.CardEnvironment`).
+    card: Mapping[str, Any] = field(kw_only=True)
 
     @classmethod
-    def of(cls, binding: Any, schemes: Mapping[str, Any]) -> "Framework":
+    def of(cls, binding: Any, schemes: Mapping[str, Any],
+           card: Mapping[str, Any]) -> "Framework":
         """From a binding OBJECT the caller already holds, plus the scheme
         registry the caller holds alongside it. Both live in `inference`
         (`framework_bindings` / `fusion_plans`); this package never imports
         the registries, so the caller — pipeline, a test — passes them in.
 
         `binding.dispatched()` is the binding's answer for its deployment:
-        `(scheme, GraphCondition | None)` in specificity-sorted order, an
-        entry whose server flag, activation dtype or device the deployment
-        does not satisfy already left out. The kernel name and its source
-        anchor are evidence about the framework rather than about the graph,
-        so only the scheme and the graph's part of the condition come here.
+        `(scheme, GraphCondition | None, crosses, card predicate)` in
+        specificity-sorted order, an entry whose server flag or activation
+        dtype the deployment does not satisfy already left out; the card
+        keys stay a predicate the rewrite decides per match. The kernel name
+        and its source anchor are evidence about the framework rather than
+        about the graph, so only the scheme and the condition come here.
+        `card` is the card the rewrite runs on (an environment over the card
+        variables, `inference.framework_bindings.CardEnvironment`; its
+        `UNKNOWN_CARD` for none) — named by the caller, never carried by the
+        binding, and never defaulted here: this package does not know what
+        "no card" binds the card variables to.
         """
         return cls(binding.framework,
-                   tuple(Fusion.named(op, schemes, condition, crosses)
-                         for op, condition, crosses in binding.dispatched()))
+                   tuple(Fusion.named(op, schemes, condition, crosses, gated)
+                         for op, condition, crosses, gated
+                         in binding.dispatched()),
+                   card=card)
 
     def rewrite(self, program: Any, analysis: Any,
                 local_shapes: Any = None,
-                graft: Any = None) -> Tuple[Any, Rewrite]:
+                graft: Any = None,
+                answers: Optional[Answers] = None) -> Tuple[Any, Rewrite]:
+        """Every fusion in turn. `answers` is the build's recording answerer
+        (`domain.Answers`); none asks the card `of` was named."""
+        answers = Answers(self.card) if answers is None else answers
         rewrite = Rewrite()
         for index, fusion in enumerate(self.fusions):
             refuse_tied_preemption(self.name, self.fusions, index, program,
-                                   analysis, local_shapes, graft)
+                                   analysis, local_shapes, graft, answers.env)
             program, step = fusion.rewrite(program, analysis, local_shapes,
-                                           graft)
+                                           graft, answers)
             rewrite = rewrite.then(step)
         return program, rewrite
 

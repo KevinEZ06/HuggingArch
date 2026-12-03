@@ -2522,6 +2522,11 @@ export function ScalingPanel(props: {
                 <option value="target">{SPEC_COUNT_LABELS.target}</option>
                 <option value="draft" disabled={!draft?.available}>{SPEC_COUNT_LABELS.draft}</option>
               </OnePick>
+              {draft && !draft.available ? (
+                <span id="infer-scaling-spec-reason" className="text-xs text-gray-400">
+                  {SPEC_COUNT_LABELS.draft} unavailable: {draft.reason}
+                </span>
+              ) : null}
             </>
           ) : null}
         </div>

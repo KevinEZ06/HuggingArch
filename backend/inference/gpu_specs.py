@@ -515,8 +515,8 @@ def check_memory_bandwidth(spec: GPUSpec) -> None:
 
 def peak_families(gpu: GPUSpec) -> Tuple[str, ...]:
     """The MMA families the card lists a peak column for (`PEAK_COLUMNS`),
-    sorted — the sheet's half of a card's walk class
-    (`framework_bindings.CardClass`): a leaf whose dtype has no column is
+    sorted — the sheet's half of a card's environment
+    (`framework_bindings.CardEnvironment`): a leaf whose dtype has no column is
     walked weight-only and a deployment-chosen dtype without one is refused
     (`NoPeakForDtype`), so two cards listing different families walk
     different rows."""

@@ -46,7 +46,7 @@ def _step(model: str, parallel: ParallelConfig):
             resolve_snapshot(model), parallel=parallel,
             framework_binding=get_binding("vllm"),
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-            phase="decode", breakdown=True,
+            phase="decode", breakdown=True, gpu=None,
         )
     return _STEPS[key]
 

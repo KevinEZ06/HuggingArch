@@ -464,7 +464,8 @@ def _build_jobs_over_points(
     from backend.arch.precision_profile import AS_SHIPPED, PrecisionProfile
     from backend.arch.eval.precision import ResolvedPrecision
     from backend.arch.eval.program import Program
-    from backend.inference.framework_bindings import (ServingDeployment,
+    from backend.inference.framework_bindings import (CardEnvironment,
+                                                      ServingDeployment,
                                                       get_binding)
     from backend.inference.gpu_specs import get_gpu
     from backend.inference.parallel_config import ParallelConfig
@@ -485,32 +486,20 @@ def _build_jobs_over_points(
         resolved = SpecLoader().match(config, model_id=model_id)
     if resolved is None:
         raise RuntimeError(f"no spec matches {model_id!r}; run the spec generator first.")
-    if binding is None:
+    fetched = binding is None
+    if fetched:
         binding = get_binding(framework)
     if binding is None:
         raise RuntimeError(
             f"no framework binding for {framework!r}."
         )
     card = get_gpu(gpu) if gpu else None
-    described = binding.deployment
-    if (described.device is not None
-            or described.compute_capability is not None) and not gpu:
-        raise ValueError(
-            "a deployed binding is card-aware, so its plan names that card "
-            "(`gpu=`); an undeployed, card-free plan is shape inspection "
-            "only and every job it emits says `plan_scope=cardless-shapes`")
-    if (card is not None and described.device is not None
-            and (described.device != card.device
-                 or described.compute_capability != card.compute_capability)):
-        raise ValueError(
-            f"the deployed binding describes {described.device or 'its card'} "
-            f"at capability {described.compute_capability or '?'}, not "
-            f"{card.sku}; pass the card that binding was deployed for")
-    if gpu and described.device is None:
-        # The same deployment the sweep plans with: card facts answer the
-        # binding's dispatches, including the mixed-precision launch table.
+    if fetched and card is not None:
+        # The binding this plan fetched itself, deployed as a sweep deploys
+        # it (`sweep._deployed_binding`); a caller's binding is the caller's.
+        # The card (`gpu=`, never the binding) answers its dispatches,
+        # including the mixed-precision launch table.
         binding = binding.deployed(ServingDeployment.at(
-            gpu_sku=gpu,
             activation_dtype=ResolvedPrecision(
                 precision if precision is not None else AS_SHIPPED,
                 Program.of(resolved)).model_dtype))
@@ -520,8 +509,8 @@ def _build_jobs_over_points(
     # so a different cell (`pipeline.leaf_peak`, `phases.compute_per_op_timing`).
     # Without it the plan emitted the key of a launch the box cannot perform
     # and the estimate on that box looked up the weight-only one, so the two
-    # sides of the corpus asked for different rows. It is the same card the
-    # deployed binding already carries, which is why a sweep has it in hand.
+    # sides of the corpus asked for different rows. It is the card the sweep
+    # deploys the binding for, which is why a sweep has it in hand.
     # Only launch selection and its dtype consequences are read from it: the
     # plan still asks for no times, so a card keeps every other number out of
     # the key (`PhysicalKey` stamps the card a row was measured on). With no
@@ -740,12 +729,13 @@ def _build_jobs_over_points(
     from backend.inference.calibration_overlay import parallel_signature
     parallel_str = parallel_signature(parallel)
     # The deployment the rows are keyed under. The physical point keys still
-    # name no GPU; the run's card is stamped later
-    # (`driver.physical_key_for`). The dtype environment nevertheless follows
-    # this plan's card, because framework launch dispatch can change it.
+    # name no GPU (`gpu_sku=""`; the run's card is stamped later,
+    # `driver.physical_key_for`); their kernels dispatch on this plan's card
+    # (`card`), as the walk does (`analyze(gpu=card)`) — the estimate's rows
+    # on that card name the same providers.
     deployment = build_deployment_context(
         framework=framework, framework_binding=binding, parallel=parallel,
-        gpu_sku="", phase=phase)
+        gpu_sku="", card=CardEnvironment.of(card), phase=phase)
     def _step_seq(point: PlanPoint) -> int:
         """The query block a point's workload is stated at, as the estimate
         states it (`overlay_walk`): one request's media for an encoder."""
@@ -1479,6 +1469,15 @@ def write_plan(jobs: Sequence[Dict[str, Any]], path: str, box: Any = None,
     Returns `(queued, gaps)`."""
     import os
 
+    # A box's queue measures on its card: a card-free plan (shape
+    # inspection, `plan_scope=cardless-shapes`) names keys no box asks with,
+    # so it never becomes one — the one place a plan turns into a queue.
+    cardless = sorted({job.get("node_spec_id", "?") for job in jobs
+                       if job.get("plan_scope") == "cardless-shapes"})
+    if box is not None and cardless:
+        raise ValueError(
+            f"a box plan names its card (`gpu=`): {len(cardless)} job(s) "
+            f"were planned on no card (e.g. {cardless[0]})")
     if box is None:
         queued, gaps = list(jobs), []
     else:

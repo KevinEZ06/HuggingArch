@@ -53,8 +53,8 @@ def stored_key(table: Mapping[str, Any], entry: int, *,
                gpu: str) -> tuple[Key, dict[str, Any]]:
     """Entry `entry` of a serving-law measure table (`sol_law`'s
     `measure-points` schema) as the key a card looks up, and what the
-    selection reads of it beside the key. The table is a walk class's and
-    names no card: the card is stamped here, at the read, and nowhere
+    selection reads of it beside the key. The table is a walk's, shared by
+    every card it is right on, and names no card: the card is stamped here, at the read, and nowhere
     else."""
     fields = [column[entry] for column in table["keyColumns"]]
     shape_row = table["shapes"][fields[1]]

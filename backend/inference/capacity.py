@@ -36,6 +36,7 @@ from backend.arch.eval.formats import quant_granularity
 from backend.arch.eval.precision import PrecisionProfile
 from backend.arch.eval.program import Program
 from backend.arch.eval.refusal import stage_context
+from backend.arch.eval.domain import AnotherWalk, WalkDomain, first_right
 from backend.arch.eval.transforms import Workload
 from backend.arch.layout.stages import StagePlacement
 from backend.arch.loader import get_default_loader
@@ -275,8 +276,8 @@ class _CapacityPreparation:
     """
     # GPU + cluster
     #: The card this preparation is priced on (`card.Card`): the one way it
-    #: names a card, and what every road that moves this walk to another
-    #: card asks (`Card.refuse_unless_one_class`). `gpu` and `gpu_sku` are
+    #: names a card, and what every road that reads a walk on this
+    #: preparation asks the walk about (`walks_on`). `gpu` and `gpu_sku` are
     #: its sheet row and its name, kept as fields because the response
     #: publishes the row and ~160 leaf accessors still read one column.
     card: Card
@@ -393,6 +394,10 @@ class _CapacityPreparation:
     #: The walks every step of this preparation shares, across all the
     #: points of a sweep (`step_eval.StepCells`).
     cells: StepCells = field(default_factory=StepCells)
+    #: The counts (by `Workload` field) every step of this preparation walks
+    #: as their numbers (`Workload.pinned`): a point the symbolic walk does
+    #: not dispatch as (`AnotherWalk`) is priced on such a preparation.
+    pinned: FrozenSet[str] = frozenset()
     #: Re-account the shared walk family after a producer has lazily grown it.
     account_cells: Any = None
 
@@ -429,7 +434,7 @@ class _CapacityPreparation:
             return {name: (width if Workload.walked_as_number("s_verify", width)
                            else None)
                     for name, width in prep.verify_widths().items()}
-        return walks(self) == walks(other)
+        return walks(self) == walks(other) and self.pinned == other.pinned
 
 
 @dataclass(frozen=True)
@@ -599,7 +604,7 @@ def _preparation_fields(price: CardPrice, *, model_dtype: str,
     how those bytes divide between weights and cache is a fact of this
     deployment. Stated once because it is asked twice — when a preparation
     is built on a card (`_capacity_preparation`) and when a prepared walk
-    is moved to another card of its class (`_restamp_gpu`). The second
+    is moved to another card it is right on (`_restamp_gpu`). The second
     statement of this arithmetic is how one card comes to be priced two
     ways.
     """
@@ -607,6 +612,12 @@ def _preparation_fields(price: CardPrice, *, model_dtype: str,
         price.usable_bytes, weight_bytes_per_rank, static, constant_state)
     gr = price.rooflines(model_dtype)
     return dict(
+        # Whether a request can run on this card at all: its weights and
+        # floors fit, or the one sentence it is refused with.
+        refusal_reason=(None if fits else _weight_overflow_reason(
+            gpu=price.card, weight_bytes=weight_bytes_per_rank,
+            usable_bytes=price.usable_bytes, static_bytes=static,
+            constant_state_bytes=constant_state)),
         card=price.card,
         gpu=price.gpu,
         gpu_sku=price.gpu_sku,
@@ -626,17 +637,50 @@ def _preparation_fields(price: CardPrice, *, model_dtype: str,
 
 
 def _restamp_gpu(p: _CapacityPreparation, card: Card) -> _CapacityPreparation:
-    """Same walk and weights, a different card's price
-    (`_preparation_fields`), on a card of this walk's own class
-    (`Card.refuse_unless_one_class`, which states why).
+    """The same deployment and weights on another card: that card's price
+    (`_preparation_fields`, its `card` with it — the card a kernel's
+    dispatch there is asked of; the binding carries none). Whether a walk taken on another card
+    reads here is not this move's to say: it is asked where the walk's rows
+    are read on this card (`walks_on`), of the decisions the
+    walk recorded.
     """
-    p.card.refuse_unless_one_class(card)
     return replace(p, **_preparation_fields(
-        card.price(gpu_memory_fraction=p.gpu_memory_fraction),
-        model_dtype=p.resolved_precision.model_dtype,
-        weight_bytes_per_rank=p.weight_bytes_per_rank,
-        static=p.kv_static_per_rank,
-        constant_state=p.kv_constant_state_per_rank))
+            card.price(gpu_memory_fraction=p.gpu_memory_fraction),
+            model_dtype=p.resolved_precision.model_dtype,
+            weight_bytes_per_rank=p.weight_bytes_per_rank,
+            static=p.kv_static_per_rank,
+            constant_state=p.kv_constant_state_per_rank))
+
+
+class OtherCard(ValueError):
+    """A walk read on a card that answers one of its recorded card
+    decisions otherwise (`walks_on`): that card walks its own."""
+
+
+def walks_on(walks: Mapping[str, Any], card: Card) -> Dict[str, Any]:
+    """These walks read on `card` — each as on that card (`OverlayWalk.
+    on_card`: its readers ask its domain there, its kernels dispatch
+    there) — or `OtherCard` unless every one of them is right there: no
+    card decision its build recorded is one `card` answers otherwise
+    (`WalkDomain.contradicts`).
+
+    The one gate from a walk to another card's numbers, and the only maker
+    of a walk read on a card: a road holds the walks it prices on a card
+    only by passing here, so "asked the gate" and "read it as that card's"
+    cannot come apart. The walk's rows, priced on the card's peaks and
+    fabric, are that card's exactly where this holds (`test_card_domain`);
+    elsewhere there is no sound recovery, both sides are plausible
+    numbers."""
+    env = card.environment
+    out: Dict[str, Any] = {}
+    for name, walk in walks.items():
+        domain = walk.analysis.rewrite.domain
+        if domain.contradicts(env):
+            raise OtherCard(
+                f"the {name} walk took {domain.to_json()}, which {card.sku} "
+                f"answers otherwise ({env}): walk {card.sku} to price it")
+        out[name] = walk.on_card(card)
+    return out
 
 
 def _point_batches(ceilings: CapacityCeilings, *,
@@ -744,18 +788,18 @@ def _point_rows(base: dict, p_dst: _CapacityPreparation, batches: Mapping[str, i
     here: no row peak, so `RowRoofline` takes the card's. A width the
     deployment CHOSE was already refused where the estimate was built.
 
-    `p_dst`'s card must be one the walk may be re-priced on
-    (`PendingEstimate.priced_on`, the one road from a walk to a card's
-    numbers). This is the pairing `_restamp_gpu` cannot see: it checks the
-    card a PREPARATION moves to, and the rows moved here come from
-    `pending`'s walk, which is a different fact. Handed a walk's rows and
-    another class's card, this function would substitute happily and
-    publish the walk card's row LIST — which ops ran, and in which
-    format — as the destination card's.
+    `p_dst`'s card must be one the walk is right on: the rows are read off
+    `pending` read on that card (`PendingEstimate.on`, through the one
+    gate `walks_on`; `priced_on` asks the stage beside it). Moving a
+    preparation (`_restamp_gpu`) asks nothing of a walk; handed a walk's
+    rows and a card that answers one of its decisions otherwise, this
+    function would otherwise publish the walk card's row LIST — which ops
+    ran, and in which format — as the destination card's.
 
     The rows carry no measurement key: a reader that looks measurements up
     asks for them (`PendingEstimate.keyed`)."""
     pending.priced_on(p_dst)
+    walks = pending.on(p_dst.card).walk_of_rows
     fabric = p_dst.fabric()
     launch_s = p_dst.launch_floor_s
     widths = p_dst.verify_widths()
@@ -801,7 +845,7 @@ def _point_rows(base: dict, p_dst: _CapacityPreparation, batches: Mapping[str, i
         out[key] = rows_at(
             moved_from, Point({**point.counts, "B": batch,
                                "s_verify": widths[key]}),
-            cell=pending.walk_of_rows[key].analysis, peak_flops=p_dst.peak_flops,
+            cell=walks[key].analysis, peak_flops=p_dst.peak_flops,
             peak_bw=p_dst.peak_bw, fabric=fabric, breakdown=breakdown,
             launch_s=launch_s, costs=costs, _bared=bared)
     return out
@@ -1196,7 +1240,6 @@ def _stamp_gpu_on_result(
     base: dict,
     p_dst: _CapacityPreparation,
     ceilings: CapacityCeilings,
-    walked_on: Card,
     *,
     batches: Mapping[str, int],
     rows: Mapping[str, list],
@@ -1217,11 +1260,10 @@ def _stamp_gpu_on_result(
     no rank's answer. The caller picks a `base` per bound stage; a mismatch
     here is refused rather than re-priced.
 
-    `walked_on` is the walk's IDENTITY — whose class its rows are — and is
-    deliberately not the laws source below. It asks the class here
-    (`Card.refuse_unless_one_class`); the destination ceilings ask the stage
-    (`CapacityCeilings.refuse_unless_one_stage`). A caller that supplies rows
-    directly therefore cannot bypass the class road.
+    `walks` are read on `p_dst`'s card through the gate (`walks_on`); the
+    destination ceilings ask the stage
+    (`CapacityCeilings.refuse_unless_one_stage`). A caller that supplies
+    rows directly therefore cannot bypass the card road.
 
     `batches` is each phase's batch at this point (`_point_batches`,
     `_direct_batches`), `rows` the per-op rows there (`_point_rows`),
@@ -1235,14 +1277,14 @@ def _stamp_gpu_on_result(
     TEXT, and re-reading them needs a book of their own and no walk
     (`row_roofline.LawBook`, `tests/sweep_parity.response_cell`) — which is
     the property that lets a response be re-priced in a process that never
-    walked anything. The walk's IDENTITY (whose class, whose stage) and the
+    walked anything. The walk's IDENTITY (whose environment, whose stage) and the
     laws' SOURCE are two facts, and merging them loses that one. The phases are summed from them, unmeasured — the
     measured track is applied over the sweep's one lookup
     (`batch_sweep.apply_measured`) — and the result carries them.
     `breakdown` as `batch_sweep.phase_at`'s.
     """
     _c = ceilings
-    walked_on.refuse_unless_one_class(p_dst.card)
+    walks = walks_on(walks, p_dst.card)
     _c.refuse_unless_one_stage(base["memory"]["pp_stage"], p_dst.gpu_sku)
 
     fabric = p_dst.fabric()
@@ -1552,7 +1594,6 @@ def _capacity_preparation(
         measurement_scope=knobs.measurement_scope,
         calibration_rows=knobs.calibration_rows,
         deployment=ServingDeployment.at(
-            gpu_sku=gpu_sku,
             activation_dtype=resolved_precision.model_dtype,
             server_flags=knobs.framework_options),
     )
@@ -1755,19 +1796,14 @@ def _capacity_preparation(
         weight_bytes_per_rank=weight_bytes_per_rank,
         static=kv_static_per_rank,
         constant_state=kv_constant_state_per_rank)
-    # Whether a request can run here at all. A refused card runs no phase
-    # walk — that is `_capacity_pending`'s `refused_estimate`, and it is where
-    # the saving is (the walks are the minutes; the tree below is milliseconds).
-    # The preparation itself is built the same way either way: a refused rank
+    # Whether a request can run here at all (`refusal_reason`, among the
+    # card's fields). A refused card runs no phase walk — that is
+    # `_capacity_pending`'s `refused_estimate`, and it is where the saving is
+    # (the walks are the minutes; the tree below is milliseconds). The
+    # preparation itself is built the same way either way: a refused rank
     # still answers every budget question a feasible one does — which modules
     # its weights are, how many bytes each holds — and those answers have one
     # producer (`_weight_tree`), whatever the verdict on fitting them.
-    refusal_reason = (
-        None if card_fields["fits"] else _weight_overflow_reason(
-            gpu=card, weight_bytes=weight_bytes_per_rank,
-            usable_bytes=price.usable_bytes,
-            static_bytes=kv_static_per_rank,
-            constant_state_bytes=kv_constant_state_per_rank))
 
     # The tree is built for the stage the numbers beside it describe.
     wb = _weight_tree(pp_stage)
@@ -1840,7 +1876,6 @@ def _capacity_preparation(
         acceptance_rate=knobs.acceptance_rate,
         ep_load_factor=knobs.ep_load_factor,
         draft=draft,
-        refusal_reason=refusal_reason,
         cells=cells,
         account_cells=account_cells,
     )
@@ -2067,8 +2102,10 @@ class CapacitySweepPlan:
       `Point` counts `s_input` / `s_prefix`;
     * batch — `points` here (`gridded`: a batch grid or the single pair),
       resolved per card by `_point_batches` / `_direct_batches`;
-    * the card within a walk class — `parallel_sweep.class_cards` names
-      them and `the class sweep kept` keeps them;
+    * the card within one environment — `parallel_sweep.environment_cards`
+      names them and their kept bundle keeps them, and a card of another
+      environment reads the walk where its recorded decisions are right
+      there (`walks_on`);
     * K, the speculative width — `s_verifies` here
       (`CapacityKnobs.s_verify`), walked as the symbol wherever it is wider
       than one;
@@ -2224,6 +2261,7 @@ class ContextAnchor:
     length: int
     prefix: int
     avg_output_tokens: int
+    schedule: PrefillChunkSchedule
     refused: bool = False
     _base: Optional[dict] = None
 
@@ -2242,21 +2280,63 @@ class ContextAnchor:
                     for name, phase in anchor["phases"].items() if phase}}
         return self._base
 
+    def read(self, batches: Mapping[str, int]) -> "PointRead":
+        """The context's point at `batches` (`_point_batches`): its rows
+        off the context's walk — or, where that walk does not dispatch as
+        the point (`AnotherWalk`, its domain), off a walk of the point with
+        the counts its refused decisions read pinned (`Workload.pinned`):
+        the point is then that walk's own."""
+        pw, base = self.preparation, self.base()
+        try:
+            return PointRead(pw, self.pending, base, self.point, _point_rows(
+                base, pw, batches, self.pending, self.point, breakdown=False))
+        except AnotherWalk as refused:
+            pinned = replace(pw, pinned=pw.pinned | Workload.counts_read(
+                refused.refused))
+        pending = _capacity_pending(
+            pinned, avg_input_tokens=self.length,
+            avg_output_tokens=self.avg_output_tokens,
+            prefill_batch_override=batches.get("per_op_timing", 1),
+            decode_batch_override=batches.get("per_op_timing_decode"),
+            prefill_chunk_schedule=self.schedule,
+            fold_prefill_chunks=False, breakdown=False)
+        base = pending.finish()
+        return PointRead(pinned, pending, base, Point({}), _point_rows(
+            base, pinned, batches, pending, Point({}), breakdown=False))
+
+
+class PointRead(NamedTuple):
+    """One point of a context as `ContextAnchor.read` priced it: the
+    preparation and walk its rows are of (the context's, or the point's
+    own pinned walk), the estimate they stamp from, the counts that move
+    that walk to the point, and the rows there."""
+
+    preparation: "_CapacityPreparation"
+    pending: "PendingEstimate"
+    base: dict
+    point: Point
+    rows: Dict[str, list]
+
 
 @dataclass
 class ContextAnchors:
-    """The walks a sweep's contexts on one card class are read off, and the
-    rule for which one a context reads: per pipeline stage its ceilings
-    bind, the first walk taken there at a verify width walked alike
-    (`_CapacityPreparation.walks_alike`) — taken at the first context that
-    needs it, at batch 1 — and every later context substitutes its length
-    and cached prefix into that walk's laws.
+    """The walks a sweep's contexts are read off, and the rule for which one
+    a context on a card reads: per pipeline stage its ceilings bind, the
+    first walk taken there at a verify width walked alike
+    (`_CapacityPreparation.walks_alike`) on a card whose recorded
+    decisions this card answers alike (`PendingEstimate.admits`) — taken at
+    the first context that needs it, at batch 1 — and every later context
+    substitutes its length and cached prefix into that walk's laws.
 
     The one statement of that rule, read by both sweeps that price several
     contexts off one walk: the direct row cell (`_sweep_cell`) and the
-    parallel sweep's layouts (`parallel_sweep._estimate_layout`), which asks
-    it once per card class and hands it each card of the class (a card
-    restamped onto the class's walk, `_restamp_gpu`)."""
+    parallel sweep's layouts (`parallel_sweep._estimate_layout`), which
+    hands it every card of its series (each restamped off the first,
+    `_restamp_gpu`): a card walks only where no walk taken already is
+    right on it. Of several walks right on a card, the one `first_right`
+    reads — a choice that moves no number: two walks a card admits have the
+    same rows at every point both admit, and a point one refuses is routed
+    (`AnotherWalk`)."""
 
     avg_output_tokens: int
     _walked: Dict[Optional[int],
@@ -2278,7 +2358,8 @@ class ContextAnchors:
                 fold_prefill_chunks=False, breakdown=False)
             return ContextAnchor(pw, pending.ceilings, pending,
                                  pending.finish(), Point({}), int(length),
-                                 int(prefix), out_tokens, refused=True)
+                                 int(prefix), out_tokens, schedule,
+                                 refused=True)
         refusal = prefix_refusal(pw.parallel, phase="prefill",
                                  input_tokens=length, s_prefix_cached=prefix)
         if refusal is not None:
@@ -2287,14 +2368,18 @@ class ContextAnchors:
                                      avg_output_tokens=out_tokens,
                                      prefill_chunk_schedule=schedule)
         stage_walks = self._walked.setdefault(ceilings.pp_stage, [])
-        shared_walk = next((entry for entry in stage_walks
-                            if pw.walks_alike(entry[0])), None)
+        # A walk of this stage taken alike (`walks_alike`) whose recorded
+        # decisions this card answers alike (`first_right`): its rows are
+        # this card's, priced here.
+        shared_walk = first_right(
+            [entry for entry in stage_walks if pw.walks_alike(entry[0])],
+            pw.card.environment, domain_of=lambda entry: entry[1].domain)
         if shared_walk is None:
             pending = _capacity_pending(
                 pw, avg_input_tokens=length, avg_output_tokens=out_tokens,
                 prefill_batch_override=1, decode_batch_override=1,
                 prefill_chunk_schedule=schedule,
-                fold_prefill_chunks=False, breakdown=False)
+                fold_prefill_chunks=False, anchor=True, breakdown=False)
             shared_walk = (pw, pending, pending.finish())
             if pw.account_cells is not None:
                 pw.account_cells()
@@ -2307,10 +2392,10 @@ class ContextAnchors:
                                   {"s_input": int(length),
                                    "s_prefix": int(prefix)})
         if counts:
-            for walk in pending.walk_of_rows.values():
+            for walk in pending.on(pw.card).walk_of_rows.values():
                 Point(counts).admit(walk.analysis)
         return ContextAnchor(pw, ceilings, pending, anchor, Point(counts),
-                             int(length), int(prefix), out_tokens)
+                             int(length), int(prefix), out_tokens, schedule)
 
 
 def _sweep_cell(p: _CapacityPreparation, cell: Cell,
@@ -2372,8 +2457,8 @@ def _sweep_cell(p: _CapacityPreparation, cell: Cell,
             yield index, [{"sol": at.anchor, "measures": {}}
                           for _point in cell.points]
             continue
-        ceilings, pending, base = at.ceilings, at.pending, at.base()
-        shared = {k: v for k, v in base.items() if k != "vs_naive_delta"}
+        ceilings = at.ceilings
+        shared = {k: v for k, v in at.base().items() if k != "vs_naive_delta"}
         points = []
         # This context's chunked prefills, folded once per endpoint
         # (`_fold_chunked_prefill_sol`, `_point_measures_with_chunks`): on
@@ -2396,23 +2481,22 @@ def _sweep_cell(p: _CapacityPreparation, cell: Cell,
                 # alias, not a second substitution, fold or measurement.
                 points.append(by_batches[signature])
                 continue
-            rows = _point_rows(base, pw, batches, pending, at.point,
-                               breakdown=False)
-            rows, keys = pending.keyed_at(rows, gpu_sku=pw.gpu_sku)
+            p_point, p_pending, p_base, moved, rows = at.read(batches)
+            rows, keys = p_pending.keyed_at(rows, gpu_sku=pw.gpu_sku)
             point = without_step({**shared, **_stamp_gpu_on_result(
-                base, pw, ceilings, pending.walked_on, batches=batches,
-                rows=rows,
-                walks=pending.walk_of_rows, point=at.point,
-                breakdown=False)}, pending.walk_of_rows)
+                p_base, p_point, ceilings,
+                batches=batches, rows=rows,
+                walks=p_pending.walk_of_rows, point=moved,
+                breakdown=False)}, p_pending.walk_of_rows)
             endpoint_schedule = base_schedule.with_endpoint_batch(
                 batches["per_op_timing"])
             if not point.get("infeasibility_reason"):
                 point = _fold_chunked_prefill_sol(
-                    point, pw, pending, endpoint_schedule, endpoints)
+                    point, p_point, p_pending, endpoint_schedule, endpoints)
             entry = {"sol": point, "measures": {}
                      if keys is None or point.get("infeasibility_reason")
                      else _point_measures_with_chunks(
-                         rows, keys, pw, pending, point["phases"],
+                         rows, keys, p_point, p_pending, point["phases"],
                          schedule=endpoint_schedule, endpoints=endpoints)}
             by_batches[signature] = entry
             points.append(entry)
@@ -2496,10 +2580,10 @@ def max_batch_rung(ceiling: Optional[int]) -> int:
     """The `max` sentinel's resolution — THE one rule, for both phases.
 
     The largest power-of-two rung at or below the ceiling (the batch
-    grids' own keys), 1 when nothing above it fits: a class's SKUs
-    converge on the same rungs (measured: H100-SXM and H20 identical,
-    H200 agreeing on 7 of 8), so the cell a `max` point names is
-    class-shareable. The ceiling itself still ARITHMETICALLY decides
+    grids' own keys), 1 when nothing above it fits: the SKUs one walk
+    serves converge on the same rungs (measured: H100-SXM and H20
+    identical, H200 agreeing on 7 of 8), so the cell a `max` point names
+    is shared across them. The ceiling itself still ARITHMETICALLY decides
     feasibility — `max_batch_per_gpu` keeps reporting it exactly — and
     only the point the panels draw moves: the claimed max understates
     the true ceiling by a median 20%, worst 49% of batch (measured over
@@ -2600,9 +2684,9 @@ class CapacityCeilings:
         """Refuse rows of pipeline stage `rows_stage` unless this card's
         ceilings bind that stage.
 
-        The one statement of that rule, the sibling of
-        `card.Card.refuse_unless_one_class` on the other axis a walk
-        depends on a card by. Under `pp` the rows are one stage's, and a
+        The one statement of that rule, the sibling of `walks_on` (the
+        card decisions a walk recorded) on the other axis a walk depends
+        on a card by. Under `pp` the rows are one stage's, and a
         card with less HBM can run out on a different stage than the card
         the rows were walked on (MiMo-V2-Flash at pp=4: stage 0 on an
         H200, stage 1 on an H100) — one stage's rows under another stage's
@@ -2917,6 +3001,7 @@ def capacity_ceilings(
             parallel=parallel,
             step=activation_step,
             framework_binding=p.framework_binding,
+            card=p.card.environment,
         )
         est_frac = estimated_max_fraction(
             peak_activation_bytes=peak_act["peak_activation_bytes_per_rank"],
@@ -3240,63 +3325,68 @@ def _capacity_fields(p: _CapacityPreparation, _c: "CapacityCeilings",
     }
 
 
-#: One overlay per (class, phase, model, context, config): the walk's structure
-#: is a class property — 54 of the overlay rows' 60 fields measured
-#: card-invariant across same-class SKUs, the six priced columns
-#: substituting at read time. The first SKU of a class walks; its
-#: siblings read the same overlay and price per SKU at each point
+#: Overlays per (phase, model, context, config), each right on its own
+#: domain (`WalkDomain`): the walk's structure is a function of the card
+#: decisions it recorded — 54 of the overlay rows' 60 fields measured
+#: card-invariant across SKUs that answer them alike, the six priced columns
+#: substituting at read time. The first SKU walks; every SKU the walk is
+#: right on (`walks_on`) reads the same overlay and prices per SKU at each point
 #: (`rows_at`, where the card enters as values). The anchor's own priced
 #: columns carry the walking SKU's card — the roomiest, per
-#: `class_cards`' ordering — and are re-derived per SKU at each point
+#: `environment_cards`' ordering — and are re-derived per SKU at each point
 #: by the same road. Measured on Qwen3-30B's families: the overlay is
-#: 1.14s a call, and 15 SKUs on 5 classes pay it 5 times, not 15.
+#: 1.14s a call, and 15 SKUs on 5 environments pay it at most 5 times, not 15.
 #: The registry is an LRU, not an unbounded dict: a warm touches every model,
 #: and overlays for models already finished are garbage, not reusable state.
-#: 64 entries cover a model's live class/phase/context/config working set.
-_CLASS_OVERLAYS: "OrderedDict[Tuple, Any]" = OrderedDict()
-_CLASS_OVERLAYS_MAX = 64
-_CLASS_OVERLAYS_LOCK = threading.RLock()
+#: 64 entries cover a model's live phase/context/config working set.
+_KEPT_OVERLAYS: "OrderedDict[Tuple, Any]" = OrderedDict()
+_KEPT_OVERLAYS_MAX = 64
+_KEPT_OVERLAYS_LOCK = threading.RLock()
 
 
-def _remember_class_overlay(key: Tuple, walk: Any) -> None:
-    """Keep one class overlay, dropping the least recently used."""
-    with _CLASS_OVERLAYS_LOCK:
-        _CLASS_OVERLAYS[key] = walk
-        _CLASS_OVERLAYS.move_to_end(key)
-        while len(_CLASS_OVERLAYS) > _CLASS_OVERLAYS_MAX:
-            _CLASS_OVERLAYS.popitem(last=False)
+def _remember_kept_overlay(key: Tuple, walk: Any) -> None:
+    """Keep an overlay beside the others of its key — each walk right
+    on its own domain (`WalkDomain`) — dropping the least recently used
+    key."""
+    with _KEPT_OVERLAYS_LOCK:
+        _KEPT_OVERLAYS[key] = [*_KEPT_OVERLAYS.get(key, ()), walk]
+        _KEPT_OVERLAYS.move_to_end(key)
+        while len(_KEPT_OVERLAYS) > _KEPT_OVERLAYS_MAX:
+            _KEPT_OVERLAYS.popitem(last=False)
 
 
-def _class_overlay(
+def _kept_overlay(
     p: _CapacityPreparation, phase: str, parallel_str: str,
     anchor_batch: int, context: int, *,
     overlay_kwargs: Dict[str, Any],
 ) -> Any:
-    """`overlay_walk` for one (class, phase, model, context, config), walked once.
+    """`overlay_walk` for one (phase, model, context, config), walked once
+    per answer to the card decisions it records.
 
-    The key names the card CLASS, not the SKU: same-class SKUs share the
-    walk (the probe-measured card-invariant structure), and price at
-    their own points. The first caller — the roomiest card, by
-    `class_cards`' ordering — walks; the rest read.
+    The key names no card: a card reads a kept walk whose recorded card
+    decisions it answers alike (`WalkDomain.restrict`), priced at its own
+    point; a card that answers one otherwise walks its own.
     """
-    from .card import Card
-    class_key = Card.of(p.gpu_sku).klass.key()
     # The comm latency and launch floor are REQUEST parameters (a caller
     # can override them per request, as the step-sum tests do with every
     # floor pair): they price the overlay's t_comm_s and t_launch_s, so
-    # they name the walk as much as the class does.
-    key = (class_key, phase, parallel_str, context,
+    # they name the walk as much as the rest of the key does.
+    key = (phase, parallel_str, context,
            p.s_verify, p.s_prefix_cached,
            p.comm_latency_s, p.launch_floor_s,
            p.ep_load_factor, p.precision, p.kv_block_size,
            p.framework, p.model_id,
            overlay_kwargs.get("stage"),
            overlay_kwargs.get("pipeline_stages", 1),
-           hash(p.framework_binding) if p.framework_binding is not None else None,
+           (hash(p.framework_binding)
+            if p.framework_binding is not None else None),
            p.resolved.identity_hash(),
            overlay_kwargs.get("avg_output_tokens"),
            overlay_kwargs.get("breakdown"),
-           overlay_kwargs.get("want_module_rows", True))
+           overlay_kwargs.get("want_module_rows", True),
+           # An anchor's walk is the one its points move from; a published
+           # point's is the one right there (`pipeline.analyze(anchor=)`).
+           bool(overlay_kwargs.get("anchor")))
     # A code-trace recording names every function the result depends on;
     # a cache hit skips the walk, so its trace would be short of the
     # producer's. Bypass the cache while a recording is active beyond the
@@ -3304,42 +3394,57 @@ def _class_overlay(
     from backend.code_trace.provider import provider as _trace_provider
     _recording = _trace_provider().traced
     if not _recording:
-        with _CLASS_OVERLAYS_LOCK:
-            cached = _CLASS_OVERLAYS.get(key)
+        with _KEPT_OVERLAYS_LOCK:
+            def origin(walk: Any) -> dict:
+                anchored = (walk.analysis.per_op_timing
+                            or walk.analysis.pre_per_op_timing)
+                return anchored[0]["point_law"]["point"] if anchored else {}
+
+            def target(walk: Any) -> dict:
+                return {**origin(walk), "B": max(1, int(anchor_batch or 1)),
+                        "s_input": int(context)}
+
+            # The kept walk every reader of the point reads (`first_right`):
+            # right on this card and, unless the caller anchors there, its
+            # domain there admitting the point.
+            cached = first_right(
+                _KEPT_OVERLAYS.get(key, ()), p.card.environment,
+                domain_of=lambda walk: walk.analysis.rewrite.domain,
+                admits=(None if overlay_kwargs.get("anchor") else
+                        lambda walk, there: there.admits(target(walk))))
             if cached is not None:
-                _CLASS_OVERLAYS.move_to_end(key)
-                anchored = (cached.analysis.per_op_timing
-                            or cached.analysis.pre_per_op_timing)
-                origin = (anchored[0]["point_law"]["point"]
-                          if anchored else {})
-                target = {**origin,
-                          "B": max(1, int(anchor_batch or 1)),
-                          "s_input": int(context)}
+                (here,) = walks_on({phase: cached}, p.card).values()
+                _KEPT_OVERLAYS.move_to_end(key)
+                at = target(cached)
                 if (cached.deployment.gpu_sku == p.gpu_sku
-                        and origin == target):
+                        and origin(cached) == at):
                     return cached
-                # The walk is the class's; the point and priced columns are
-                # the caller's. Read the one walk there through `rows_at`,
-                # the road every moved point takes.
-                return _reprice_overlay(cached, p, target, overlay_kwargs)
+                # The walk is the kept one, read on this card; the point
+                # and the priced columns are the caller's. Read it there
+                # through `rows_at`, the road every moved point takes.
+                return _reprice_overlay(
+                    here, p, Point(at, anchor=bool(
+                        overlay_kwargs.get("anchor"))), overlay_kwargs)
     walk = overlay_walk(phase=phase, **overlay_kwargs)
     if not _recording:
-        _remember_class_overlay(key, walk)
+        _remember_kept_overlay(key, walk)
     return walk
 
-def _reprice_overlay(walk: Any, p: _CapacityPreparation,
-                     target: Mapping[str, Any],
+def _reprice_overlay(walk: Any, p: _CapacityPreparation, point: Point,
                      overlay_kwargs: Mapping[str, Any]) -> Any:
-    """A class's cached overlay walk on this SKU.
+    """A cached overlay walk, already read on this card (`walks_on`),
+    priced on this SKU.
 
     The probe measured 54 of the overlay rows' 60 fields card-invariant
-    across same-class SKUs. The columns that differ are not re-derived here:
+    across SKUs that answer the walk's recorded decisions alike. The columns that differ are not re-derived here:
     `rows_at` reads the walk's own laws at `target` on this SKU's card,
-    exactly as it reads a moved point, so one road prices both.
+    exactly as it reads a moved point, so one road prices both. An anchor's
+    walk is read as the anchor it is (`Point.anchor`).
     """
     from .batch_sweep import pipeline_step_at, rows_at
 
-    point = Point(target)
+    target = point.counts
+    on = walk.analysis
 
     def on_card(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         stamped = []
@@ -3351,14 +3456,14 @@ def _reprice_overlay(walk: Any, p: _CapacityPreparation,
         if not stamped:
             return stamped
         return rows_at(
-            stamped, point, cell=walk.analysis,
+            stamped, point, cell=on,
             peak_flops=p.peak_flops, peak_bw=p.peak_bw, fabric=p.fabric(),
             breakdown=bool(overlay_kwargs.get("breakdown")),
             launch_s=p.launch_floor_s)
 
     rows = on_card(walk.analysis.per_op_timing)
     analysis = replace(
-        walk.analysis,
+        on,
         point=dict(target),
         per_op_timing=rows,
         pre_per_op_timing=on_card(walk.analysis.pre_per_op_timing))
@@ -3376,10 +3481,9 @@ def _reprice_overlay(walk: Any, p: _CapacityPreparation,
                                for stage in pipeline["stage_laws"]]}
         _step, pipeline = pipeline_step_at(
             laws, rows, point, p.peak_flops, p.peak_bw, p.fabric(),
-            cell=walk.analysis, launch_s=p.launch_floor_s)
-    deployment = replace(walk.deployment, gpu_sku=p.gpu_sku)
+            cell=on, launch_s=p.launch_floor_s)
     return replace(walk, analysis=analysis, pipeline_time=pipeline,
-                   model_id=p.model_id, deployment=deployment)
+                   model_id=p.model_id)
 
 
 def _capacity_pending(
@@ -3406,6 +3510,10 @@ def _capacity_pending(
     prefill_chunk_schedule: Optional[PrefillChunkSchedule] = None,
     fold_prefill_chunks: bool = True,
     prefill_capacity: bool = True,
+    # A sweep's anchor (`ContextAnchors`): its rows are moved to the sweep's
+    # points, each through the walk's domain, and none is published here
+    # (`pipeline.analyze(anchor=)`).
+    anchor: bool = False,
     breakdown: bool,
 ) -> "PendingEstimate":
     """Per-seq second half of `estimate_capacity` — applies the
@@ -3498,8 +3606,8 @@ def _capacity_pending(
     # times against that reason, rather than having this line shrink the batch
     # to 0 so the phase can infer the same verdict back out of it.
     # The anchor the overlay is materialized at resolves its sentinel
-    # through the rung like every other `max` point — the class-shared
-    # overlay of `docs/sweep_card_class.md` §2.A anchors here.
+    # through the rung like every other `max` point — the shared overlay of
+    # `docs/sweep_card_class.md` §2.A anchors here.
     eff_prefill_batch = (
         max_batch_rung(max_prefill_batch)
         if prefill_batch_override == -1
@@ -3590,7 +3698,7 @@ def _capacity_pending(
                 output_tokens=avg_output_tokens,
                 s_prefix_cached=p.s_prefix_cached, s_verify=p.s_verify,
                 ep_load_factor=p.ep_load_factor,
-                precision=p.precision, cells=p.cells)
+                precision=p.precision, cells=p.cells, pinned=p.pinned)
             if _phase == "prefill":
                 prefill_step_eval = _ev
             else:
@@ -3638,6 +3746,7 @@ def _capacity_pending(
         # per-op rows are that rank's.
         stage=_c.pp_stage,
         pipeline_stages=parallel.pp,
+        anchor=anchor,
         breakdown=breakdown,
     )
     # Per-phase overlay anchors: decode at its KV-bound max (or user
@@ -3654,10 +3763,10 @@ def _capacity_pending(
     # analysis and must abort the request rather than publish a communication-
     # free closed form.
     parallel_str = str(parallel)
-    prefill_walk = _class_overlay(
+    prefill_walk = _kept_overlay(
         p, "prefill", parallel_str, eff_prefill_batch, avg_input_tokens,
         overlay_kwargs=prefill_overlay_kwargs)
-    decode_walk = _class_overlay(
+    decode_walk = _kept_overlay(
         p, "decode", parallel_str, eff_decode_batch, avg_input_tokens,
         overlay_kwargs=decode_overlay_kwargs)
 
@@ -3920,18 +4029,18 @@ class PendingEstimate:
     measurement_rows: Mapping[str, list] = field(default_factory=dict)
     #: The encode phase's plan (its stacks' walks and `PointRow`s), or None.
     encode: Any = None
-    #: The card this walk was TAKEN on — one card per walk class, the
     #: A point's starting rows, by (preparation, row list): every point
     #: of one preparation moves the SAME base rows, and the copy a point
     #: starts from reads nothing of the point — cached so a sweep's
     #: many points don't re-copy them (`_point_rows`).
     _point_rows_pre: Dict[Tuple, Tuple] = field(default_factory=dict)
-    #: class's representative (`parallel_sweep.class_cards` picks the
-    #: roomiest). A fact about the walk, not a leak: the walk's laws keep
-    #: the card's symbols unsubstituted, and naming the card it was taken
-    #: on is what makes the one road checkable: `priced_on` can only ask
-    #: "is your class and your bound stage mine?" because the walk says
-    #: whose class and whose stage it is.
+    #: This estimate read on each card asked (`on`), by SKU.
+    _on_cards: Dict[str, "PendingEstimate"] = field(default_factory=dict)
+    #: The card this walk was TAKEN on. A fact about the walk, not a leak:
+    #: the walk's laws keep the card's symbols unsubstituted, and its
+    #: measurements are looked up on it (`measures`, read on that card
+    #: alone). Whether it reads on another card is its recorded decisions'
+    #: to say (`on`).
     walked_on: Card = None  # type: ignore[assignment]
     selection_mode: str = "theoretical_only"
     kernel_mix: Optional[dict] = None
@@ -3948,6 +4057,33 @@ class PendingEstimate:
     #: Stage timings, published beside an estimate (`s`).
     timings: Dict[str, Any] = field(default_factory=dict)
 
+    def on(self, card: Card) -> "PendingEstimate":
+        """This estimate read on `card`: every walk its rows are read off,
+        through the gate (`walks_on`; `OtherCard` where one is not right
+        there). Kept per card: a sweep asks it per point."""
+        view = self._on_cards.get(card.sku)
+        if view is None:
+            view = replace(self, walk_of_rows=walks_on(self.walk_of_rows,
+                                                        card),
+                           _on_cards={})
+            self._on_cards[card.sku] = view
+        return view
+
+    @property
+    def domain(self) -> WalkDomain:
+        """Where every walk its rows are read off is right (`WalkDomain.
+        meet`): a card that contradicts it reads them nowhere (`on`)."""
+        out = WalkDomain()
+        for walk in self.walk_of_rows.values():
+            out = out.meet(walk.analysis.rewrite.domain)
+        return out
+
+    def admits(self, card: Card) -> bool:
+        """Whether this estimate's rows read on `card`: its `domain` there —
+        what `ContextAnchors` asks (`first_right`) and what `on` refuses
+        otherwise (`walks_on`)."""
+        return not self.domain.contradicts(card.environment)
+
     def priced_on(self, p_dst: Any, ceilings: Any = None, *,
                   rows_stage: Optional[int] = None) -> None:
         """The one road from this walk to a card's numbers: whether
@@ -3956,25 +4092,23 @@ class PendingEstimate:
         Two facts, asked in one place because a walk is a function of both
         and a caller that checked one published the other's answer:
 
-        * the card's walk CLASS. This walk was taken on one card — its
-          class's representative (`walked_on`) — and reads on another card
-          of that class and no further
-          (`Card.refuse_unless_one_class`, which states why and names the
-          two times a crossing shipped);
+        * the card. This walk was taken on one card (`walked_on`) and
+          reads on another exactly where that card answers every card
+          decision its builds recorded alike (`on`, `walks_on`);
         * the pipeline stage the destination card's HBM BINDS, by the one
           statement of that rule (`CapacityCeilings.refuse_unless_one_
           stage`). `ceilings` are the destination card's; `rows_stage` is
           the stage the rows being moved describe, which is this walk's own
           except where a caller moved an anchor to another context first. A
-          caller with no `ceilings` in hand is asking the class question
-          alone — which is the rows road, where the destination's stage is
+          caller with no `ceilings` in hand is asking the recorded-decisions
+          question alone — which is the rows road, where the destination's stage is
           not yet bound.
 
         No answer but yes or a refusal. There is no sound recovery from a
         mismatch: both sides are plausible numbers, and the one thing that
         must not happen is this walk's rows published as the other card's.
         """
-        self.walked_on.refuse_unless_one_class(p_dst.card)
+        self.on(p_dst.card)
         if ceilings is not None:
             ceilings.refuse_unless_one_stage(
                 self.ceilings.pp_stage if rows_stage is None else rows_stage,
@@ -3996,11 +4130,10 @@ class PendingEstimate:
             return out_rows, None
         started = time.perf_counter()
         points: Dict[str, list] = {}
-        for name, walk in self.walk_of_rows.items():
+        for name, walk in self.on(Card.of(gpu_sku)).walk_of_rows.items():
             listed = key_columns(rows.get(name) or [], walk.analysis)
             points[name] = point_keys(
-                walk.analysis, listed, walk.workload,
-                replace(walk.deployment, gpu_sku=gpu_sku),
+                walk.analysis, listed, walk.workload, walk.deployment,
                 model_id=walk.model_id, spec_hash=walk.spec_hash)
             out_rows[name] = [{**r, **identity_columns(pt)}
                               for r, pt in zip(listed, points[name], strict=True)]

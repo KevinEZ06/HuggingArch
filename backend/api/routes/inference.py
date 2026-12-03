@@ -26,7 +26,7 @@ from backend.arch.media_processor import ProcessorRefusal, processed_media
 from backend.arch.snapshots import load_processor
 from backend.arch.eval.transforms import Deployment
 from backend.arch.layout.stages import StagePlacement
-from backend.inference.gpu_specs import load_gpu_specs
+from backend.inference.gpu_specs import get_gpu, load_gpu_specs
 from backend.inference.module_rows import served
 from backend.inference.capacity import (
     estimate_pending,
@@ -616,8 +616,8 @@ async def inference_estimate_parallel_sweep(req: InferenceParallelSweepRequest,
     type, at every context of `contexts`, reporting PER-GPU prefill
     throughput. `modes` batches several axes into one process-pool pass (env
     resolved once). Each deployment is one cell (parallel is part of the
-    seq-invariant preparation); inside it one walk per card class prices every
-    card and context. Decode is the sweep's decode point cloud, kept on the
+    seq-invariant preparation); inside it one walk prices every card its
+    recorded decisions are right on, and every context. Decode is the sweep's decode point cloud, kept on the
     server and read through `/inference/parallel-sweep/frontier`. Each
     `by_mode` point also carries the cell's max `sol` row, so KV storage is a
     local slice rather than a second POST.
@@ -1027,10 +1027,10 @@ def _compute_graph(
             detail=f"No framework binding for {framework!r}.",
         )
     # The kernels the framework runs only under conditions (`when:`) are
-    # answered for this deployment: the GPU's device, the model's
-    # activation dtype under the profile, and the server flags turned on.
+    # answered for this deployment: the model's activation dtype under the
+    # profile and the server flags turned on here, the GPU (its device,
+    # compute capability, peaks) as `analyze`'s `gpu=` below.
     binding = binding.deployed(ServingDeployment.at(
-        gpu_sku=gpu_sku,
         activation_dtype=ResolvedPrecision(precision, Program.of(resolved)).model_dtype,
         server_flags={f.strip(): True
                       for f in framework_flags.split(",") if f.strip()}))
@@ -1064,6 +1064,9 @@ def _compute_graph(
                 resolved,
                 parallel=parallel,
                 framework_binding=binding,
+                # The card the kernels dispatch on: the binding carries
+                # none.
+                gpu=get_gpu(gpu_sku) if gpu_sku else None,
                 batch_size=max(1, int(batch_size)),
                 phase=phase,
                 step_eval=evaluate_encode(
@@ -1079,6 +1082,9 @@ def _compute_graph(
                 resolved,
                 parallel=parallel,
                 framework_binding=binding,
+                # The card the kernels dispatch on: the binding carries
+                # none.
+                gpu=get_gpu(gpu_sku) if gpu_sku else None,
                 batch_size=max(1, int(batch_size)),
                 avg_input_tokens=avg_input_tokens,
                 avg_output_tokens=avg_output_tokens,

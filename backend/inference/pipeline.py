@@ -8,19 +8,23 @@ its own combine law.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from backend.arch.eval import cache as cache_mod
 from backend.arch.eval.access import LeafAccess
 from backend.arch.eval.analysis import Point
+from backend.arch.eval.domain import AnotherWalk
 from backend.arch.eval.dim import value_of
 from backend.arch.eval.layer import Layer, Rewrite
 from backend.arch.eval.values import Cost, Shape
 from backend.arch.dtypes import peak_kind
 from backend.arch.spec_tree import SpecIRTree
 
-from .framework_bindings import FrameworkBinding
+from backend.arch.eval.domain import WalkDomain
+from backend.code_trace.memo import memo_property
+
+from .framework_bindings import CardEnvironment, FrameworkBinding
 from . import gpu_specs as _gpu_specs
 from .gpu_specs import NoPeakForDtype, peak_flops_for_dtype
 from .parallel_config import ParallelConfig
@@ -86,6 +90,25 @@ class AnalysisResult:
     #: for every point read off it (`calibration_overlay.point_keys`).
     identities: Dict[Any, Any] = field(default_factory=dict)
 
+    def on_card(self, card: Mapping[str, Any]) -> "AnalysisResult":
+        """This walk read on the card `card` (an environment): its rows'
+        readers ask its domain there (`domain`). The caller has asked
+        whether the walk is right on that card at all
+        (`capacity.walks_on`)."""
+        if self.laws is None or self.laws.card == card:
+            return self
+        return replace(self, laws=replace(self.laws, card=card))
+
+    @memo_property
+    def domain(self) -> WalkDomain:
+        """Where this walk is right on the card it was built on: its
+        build's domain (`rewrite.domain`) with that card fixed
+        (`WalkDomain.restrict`) — over the point alone, what a reader that
+        moves its rows to a point of the same card asks."""
+        if self.laws is None:
+            return self.rewrite.domain
+        return self.rewrite.domain.restrict(self.laws.card)
+
     def fusion_delta(self) -> Dict[str, float]:
         """What the framework's fusions change in this step's time, in
         theory on both sides: the rows before fusion and after, each
@@ -141,12 +164,16 @@ def leaf_peak(gpu: Any, dtype: str) -> Optional[float]:
 def serving_layers(step_eval: Any, *,
                    framework_binding: Optional[FrameworkBinding],
                    stage: Optional[int],
-                   timed: FrozenSet[str]) -> ServingLayers:
+                   timed: FrozenSet[str],
+                   gpu: Optional[Any]) -> ServingLayers:
     """The layers a step's rows are read from (`ServingLayers`), off its
-    walk: its cell's for this reader configuration (`step_eval.Cell.
-    serving`), so the points of a cell share them."""
+    walk on the card `gpu` (a sheet row; None: no card, on which no
+    card-gated kernel runs — the binding carries none): its cell's for this
+    reader configuration (`step_eval.Cell.serving`), so the points of a
+    cell share them."""
     step_eval.walk  # noqa: B018 — the cell's walk, built before it is read
-    return step_eval.cell.serving(framework_binding, stage, timed)
+    return step_eval.cell.serving(framework_binding, stage, timed,
+                                  CardEnvironment.of(gpu))
 
 
 def analyze(
@@ -158,7 +185,10 @@ def analyze(
     precision: Any = None,
     peak_flops_per_sec: Optional[float] = None,
     peak_hbm_bw_bytes_per_sec: Optional[float] = None,
-    gpu: Optional[Any] = None,
+    # The card the step is walked, dispatched and priced on (a sheet row) —
+    # required: None is no card, said by the caller (no card-gated kernel
+    # then runs), never a default a caller forgot.
+    gpu: Optional[Any],
     intra_bw_bytes_per_sec: Optional[float] = None,
     inter_bw_bytes_per_sec: Optional[float] = None,
     # The node size is the SKU's declaration (`gpu_specs.csv`), read off
@@ -184,6 +214,7 @@ def analyze(
     step_eval: Optional[Any] = None,
     include_aux_timing: bool = False,
     timed_stacks: Optional[Collection[str]] = None,
+    anchor: bool = False,
     breakdown: bool,
 ) -> AnalysisResult:
     """Run physical serving analysis and return layer views plus wire rows.
@@ -199,6 +230,14 @@ def analyze(
     kernel_bench turns it on so those stacks are measurable. An encoder is
     no part of a language-model step: its encode step names it in
     `timed_stacks`.
+
+    `anchor` reads the step as a sweep's anchor (`Point.anchor`): rows
+    another reader moves to its points (`batch_sweep.rows_at`, each through
+    the walk's domain), whose own numbers are published nowhere — so the
+    step is read at its point whatever the walk's domain says there, and
+    never routed. Otherwise a
+    point the walk does not dispatch as (`AnotherWalk`) is walked with the
+    counts its decision reads pinned (`StepEvaluation.pinning`).
 
     `timed_stacks` names the stacks whose leaves are timed, and replaces the
     choice above when given: a speculative draft prices its MTP stack alone
@@ -237,11 +276,22 @@ def analyze(
             include_aux=include_aux_timing)
     )
     layers = serving_layers(step_eval, framework_binding=framework_binding,
-                            stage=stage, timed=timed)
+                            stage=stage, timed=timed, gpu=gpu)
+    reading = (replace(step_eval.reading, anchor=True) if anchor
+               else step_eval.reading)
+    try:
+        layers.admit(reading)
+    except AnotherWalk as refused:
+        # The walk's dispatch is not this point's (`WalkDomain`): the step
+        # is walked with the counts its decision reads pinned.
+        step_eval = step_eval.pinning(refused)
+        layers = serving_layers(step_eval, framework_binding=framework_binding,
+                                stage=stage, timed=timed, gpu=gpu)
+        reading = step_eval.reading
     # The rows are read at this step's point: every layer above is the
     # walk's laws, and this is where they become this point's numbers.
     return step_rows(
-        layers, step_eval.reading,
+        layers, reading,
         peak_flops_per_sec=peak_flops_per_sec,
         peak_hbm_bw_bytes_per_sec=peak_hbm_bw_bytes_per_sec, gpu=gpu,
         intra_bw_bytes_per_sec=intra_bw_bytes_per_sec,

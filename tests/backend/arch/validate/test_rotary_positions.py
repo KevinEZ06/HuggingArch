@@ -26,8 +26,11 @@ from backend.arch.eval.transforms import Deployment
 from backend.arch.ops import OP_REGISTRY
 from backend.arch.validate._rotary_positions import (
     config_position_axes, config_rotation, run_rotary_position_check)
-from backend.inference.framework_bindings import ServingDeployment, get_binding
+from backend.inference.framework_bindings import (UNKNOWN_CARD, CardEnvironment,
+                                                  ServingDeployment,
+                                                  get_binding)
 from backend.inference.fusion_plans import FUSION_SCHEMES
+from backend.inference.gpu_specs import get_gpu
 from tests.snapshots import shared_loader
 
 SNAPSHOTS = PROJECT_ROOT / "backend" / "arch" / "snapshots"
@@ -49,10 +52,11 @@ def _fused_rotations(program: Program, framework: str):
     of the checkpoint (the language model's and each encoder's)."""
     binding = get_binding(framework)
     binding = binding.deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="BF16",
+        activation_dtype="BF16",
         server_flags={name: True for name in binding.server_flag_names()}))
     analysis = Deployment(program).at(input_tokens=128).checkpoint()
-    fused, _ = Framework.of(binding, FUSION_SCHEMES).rewrite(
+    fused, _ = Framework.of(binding, FUSION_SCHEMES,
+                            CardEnvironment.of(get_gpu("H100-SXM"))).rewrite(
         analysis.program, analysis)
     return {n.op for n in fused.walked_nodes()
             if not n.children and "rope" in n.op}
@@ -148,9 +152,10 @@ def test_the_gated_prologue_kernel_is_cuda_only():
     is the multimodal rotary kernel again."""
     program = Program.of(_resolved("Qwen__Qwen3.8-27B"))
     binding = get_binding("vllm").deployed(
-        ServingDeployment.of(activation_dtype="BF16", device="rocm"))
+        ServingDeployment.of(activation_dtype="BF16"))
     analysis = Deployment(program).at(input_tokens=128).analyze()
-    fused, _ = Framework.of(binding, FUSION_SCHEMES).rewrite(
+    fused, _ = Framework.of(binding, FUSION_SCHEMES,
+                            CardEnvironment(0, "rocm", frozenset())).rewrite(
         analysis.program, analysis)
     ops = {n.op for n in fused.nodes() if not n.children}
     assert "fused_qk_mrope" in ops
@@ -335,7 +340,7 @@ def test_a_vision_tower_rotates_by_its_grid():
         assert encoder == ops, stem
         analysis = Deployment(program).at(input_tokens=128).checkpoint()
         fused, _ = Framework.of(get_binding("vllm"),
-                                FUSION_SCHEMES).rewrite(analysis.program, analysis)
+                                FUSION_SCHEMES, UNKNOWN_CARD).rewrite(analysis.program, analysis)
         assert "rope_2d" in {n.op for n in fused.nodes()
                              if not n.children and n.uid in fused.encoder_uids}, stem
 

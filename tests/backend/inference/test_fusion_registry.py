@@ -7,6 +7,7 @@ registry semantics (`get_binding`, etc.).
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
@@ -25,17 +26,19 @@ from backend.inference.fusion_plans import (
     FUSION_SCHEMES,
     reload_fusion_schemes,
 )
+from backend.arch.eval.domain import Answers
 from backend.inference.framework_bindings import (
     FRAMEWORK_BINDINGS,
     AuditedAt,
     DispatchCondition,
     FrameworkBinding,
+    CardEnvironment,
     ServingDeployment,
     SourceAnchor,
+    UNKNOWN_CARD,
     SourceLocation,
+    _card_walk_columns,
     _check_dispatch_vocabulary,
-    card_class,
-    card_dispatch_facts,
     get_binding,
     reload_framework_bindings,
 )
@@ -495,16 +498,16 @@ class TestShippedBindingsLoad(unittest.TestCase):
                          {"B": (1,), "n_verify": (1,),
                           "n_hidden_copies": (4,), "d_model": (2560,)})
 
-        def runs(deployment):
+        def runs(deployment, card):
             return "hc_combine_norm" in {
-                op for op, _c, _x in b.deployed(deployment).dispatched()}
+                op for op, _c, _x, gated in b.deployed(deployment).dispatched()
+                if Answers(card).decide(gated)}
 
-        self.assertTrue(runs(ServingDeployment.at(
-            gpu_sku="B200", activation_dtype="BF16")))
-        self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16")))
-        self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku="B200", activation_dtype="FP16")))
+        bf16 = ServingDeployment.at(activation_dtype="BF16")
+        self.assertTrue(runs(bf16, _card("B200")))
+        self.assertFalse(runs(bf16, _card("H100-SXM")))
+        self.assertFalse(runs(ServingDeployment.at(activation_dtype="FP16"),
+                              _card("B200")))
 
     def test_a_capability_threshold_is_asked_as_the_framework_asks_it(self):
         """`when.min_compute_capability` is a threshold over the SKU sheet's
@@ -518,15 +521,14 @@ class TestShippedBindingsLoad(unittest.TestCase):
         self.assertEqual(when.min_compute_capability, (10, 0))
         self.assertEqual(when.as_dict()["min_compute_capability"], "10.0")
 
-        def at(sku):
-            return ServingDeployment.at(gpu_sku=sku, activation_dtype="BF16")
-
-        self.assertFalse(when.holds_for(at("H100-SXM")))
-        self.assertTrue(when.holds_for(at("B200")))
-        self.assertTrue(when.holds_for(at("GB300")))
-        self.assertTrue(when.holds_for(ServingDeployment.of(
-            device="cuda", compute_capability="12.0")))
-        self.assertFalse(when.holds_for(ServingDeployment.of(device="cuda")))
+        bf16 = ServingDeployment.at(activation_dtype="BF16")
+        self.assertFalse(_holds_on(when, bf16, _card("H100-SXM")))
+        self.assertTrue(_holds_on(when, bf16, _card("B200")))
+        self.assertTrue(_holds_on(when, bf16, _card("GB300")))
+        self.assertTrue(_holds_on(when, ServingDeployment(),
+                                  CardEnvironment(120, "cuda", frozenset())))
+        self.assertFalse(_holds_on(when, ServingDeployment(),
+                                   CardEnvironment(0, "cuda", frozenset())))
         with self.assertRaises(ValueError):
             DispatchCondition.parse({"min_compute_capability": "10"}, "test")
         with self.assertRaises(ValueError):
@@ -544,14 +546,14 @@ class TestShippedBindingsLoad(unittest.TestCase):
         self.assertEqual(when.graph.readers_eat, "fp8_token_group32_ue8m0")
         self.assertEqual(when.graph.dims, ())
 
-        def runs(deployment):
+        def runs(deployment, card):
             return "fused_q_kv_rmsnorm_quant" in {
-                op for op, _c, _x in b.deployed(deployment).dispatched()}
+                op for op, _c, _x, gated in b.deployed(deployment).dispatched()
+                if Answers(card).decide(gated)}
 
-        self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16")))
-        self.assertTrue(runs(ServingDeployment.at(
-            gpu_sku="B200", activation_dtype="BF16")))
+        bf16 = ServingDeployment.at(activation_dtype="BF16")
+        self.assertFalse(runs(bf16, _card("H100-SXM")))
+        self.assertTrue(runs(bf16, _card("B200")))
 
     def test_capability_bounds_and_roles_are_load_checked(self):
         """`below_compute_capability` is the exclusive upper bound beside
@@ -561,11 +563,11 @@ class TestShippedBindingsLoad(unittest.TestCase):
         when = DispatchCondition.parse(
             {"below_compute_capability": "10.0",
              "roles": {"norm": ["attention_indexer"]}}, "t")
-        self.assertTrue(when.holds_for(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16")))
-        self.assertFalse(when.holds_for(ServingDeployment.at(
-            gpu_sku="B200", activation_dtype="BF16")))
-        self.assertFalse(when.holds_for(ServingDeployment.of(device="cuda")))
+        bf16 = ServingDeployment.at(activation_dtype="BF16")
+        self.assertTrue(_holds_on(when, bf16, _card("H100-SXM")))
+        self.assertFalse(_holds_on(when, bf16, _card("B200")))
+        self.assertFalse(_holds_on(when, ServingDeployment(),
+                                   CardEnvironment(0, "cuda", frozenset())))
         self.assertEqual(when.graph.roles,
                          (("norm", ("attention_indexer",)),))
         self.assertEqual(when.as_dict()["roles"],
@@ -627,8 +629,8 @@ class TestShippedBindingsLoad(unittest.TestCase):
         `compress_ratio` is 4 or 128 and `DeepseekV41Indexer` for 1 or 2,
         whatever the checkpoint's class string: the entry asks the matched
         layer's walked dim, not the architecture."""
-        graph = {op: c for op, c, _x in get_binding("sglang").deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16")
+        graph = {op: c for op, c, _x, _card in get_binding("sglang").deployed(
+            ServingDeployment.at(activation_dtype="BF16")
         ).dispatched()}["fused_indexer_q_rope_quant"]
         self.assertEqual(graph.dims, (("compress_ratio", (4, 128)),))
         self.assertEqual(graph.architectures, ())
@@ -637,7 +639,7 @@ class TestShippedBindingsLoad(unittest.TestCase):
         """sglang's causal-conv kernel takes no dilation: its entry asks the
         conv's declared `dilation`, and vLLM's (whose dilated Qwen PLE conv
         folds the SiLU in too) asks nothing."""
-        graph = {f: {op: c for op, c, _x in get_binding(f).dispatched()}["causal_conv1d"]
+        graph = {f: {op: c for op, c, _x, _card in get_binding(f).dispatched()}["causal_conv1d"]
                  for f in ("vllm", "sglang")}
         self.assertIsNone(graph["vllm"])
         self.assertEqual(graph["sglang"].dims, (("dilation", (1,)),))
@@ -648,14 +650,14 @@ class TestShippedBindingsLoad(unittest.TestCase):
         asks for grouped top-k even with one group and runs a torch chain.
         Its softmax kernel also takes no selection bias, so the biased
         softmax router (LongCat) is vLLM's alone."""
-        h100 = ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16")
-        sglang = {op: c for op, c, _x in get_binding("sglang").deployed(h100).dispatched()}
+        h100 = ServingDeployment.at(activation_dtype="BF16")
+        sglang = {op: c for op, c, _x, _card in get_binding("sglang").deployed(h100).dispatched()}
         self.assertIn("Qwen3MoeForCausalLM",
                       sglang["moe_topk_softmax"].architectures)
         self.assertNotIn("DeepseekV2ForCausalLM",
                          sglang["moe_topk_softmax"].architectures)
         self.assertNotIn("moe_topk_softmax_bias", sglang)
-        vllm = {op: c for op, c, _x in get_binding("vllm").deployed(h100).dispatched()}
+        vllm = {op: c for op, c, _x, _card in get_binding("vllm").deployed(h100).dispatched()}
         self.assertIsNone(vllm["moe_topk_softmax"])
         self.assertIsNone(vllm["moe_topk_softmax_bias"])
 
@@ -761,7 +763,7 @@ class TestShippedBindingsLoad(unittest.TestCase):
         """sglang's DeepSeek-V4 class (which also serves V4.1 checkpoints)
         never rotates q and the latent KV in one shared-rotary call, so the
         paired-rope entries exclude both checkpoint classes."""
-        sglang = {op: c for op, c, _x in get_binding("sglang").dispatched()}
+        sglang = {op: c for op, c, _x, _card in get_binding("sglang").dispatched()}
         for op in ("fused_qk_rope", "fused_qk_rope_partial_q"):
             self.assertEqual(
                 sglang[op].excluded_architectures,
@@ -769,7 +771,7 @@ class TestShippedBindingsLoad(unittest.TestCase):
         # vLLM likewise never rotates DeepSeek-V4.1's q and latent KV in one
         # rotary call (below SM100 the q/KV insert does both; on SM10x the
         # mega attention takes the q rotation).
-        vllm = {op: c for op, c, _x in get_binding("vllm").dispatched()}
+        vllm = {op: c for op, c, _x, _card in get_binding("vllm").dispatched()}
         for op in ("fused_qk_rope", "fused_qk_rope_partial_q"):
             self.assertEqual(vllm[op].excluded_architectures,
                              ("DeepseekV41ForCausalLM",))
@@ -789,26 +791,29 @@ class TestShippedBindingsLoad(unittest.TestCase):
         self.assertIs(when.graph.rotation_covers_head, True)
         self.assertEqual((when.activation_dtype, when.device), (("bf16",), ("cuda",)))
 
-        def runs(deployment) -> bool:
+        def runs(deployment, card) -> bool:
             return "fused_qk_norm_rope" in {
-                op for op, _c, _x in b.deployed(deployment).dispatched()}
+                op for op, _c, _x, gated in b.deployed(deployment).dispatched()
+                if Answers(card).decide(gated)}
 
         flag = {"enable_fused_qk_norm_rope": True}
-        self.assertFalse(runs(ServingDeployment()))
+        h100 = _card("H100-SXM")
+        flagged = ServingDeployment.at(activation_dtype="BF16",
+                                       server_flags=flag)
+        self.assertFalse(runs(ServingDeployment(), UNKNOWN_CARD))
+        self.assertFalse(runs(ServingDeployment(), h100))
+        self.assertFalse(runs(ServingDeployment.at(activation_dtype="BF16"),
+                              h100))
+        self.assertTrue(runs(flagged, h100))
         self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16")))
-        self.assertTrue(runs(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16", server_flags=flag)))
-        self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="F32", server_flags=flag)))
-        self.assertFalse(runs(ServingDeployment.of(
-            server_flags=flag, activation_dtype="BF16", device="rocm")))
+            activation_dtype="F32", server_flags=flag), h100))
+        self.assertFalse(runs(flagged,
+                              CardEnvironment(0, "rocm", frozenset())))
         # Without a described GPU the device is unknown: not claimed.
-        self.assertFalse(runs(ServingDeployment.at(
-            gpu_sku=None, activation_dtype="BF16", server_flags=flag)))
+        self.assertFalse(runs(flagged, UNKNOWN_CARD))
         # An unconditional entry is dispatched for every deployment.
         self.assertIn("fused_qk_rope",
-                      {op for op, _c, _x in b.dispatched()})
+                      {op for op, _c, _x, _card in b.dispatched()})
 
     def test_a_binding_chooses_no_algorithm_and_prices_nothing(self):
         """A binding holds what the FRAMEWORK decides and nothing else: its
@@ -860,19 +865,20 @@ class TestShippedBindingsLoad(unittest.TestCase):
         self.assertEqual(scheme.naive_pattern.io_mapping["k_out"], "k_rope.out")
 
 
-class TestTheCardsWalkClassIsTheDispatchsCardKeys(unittest.TestCase):
-    """A card's walk class (`framework_bindings.card_class`) is the card
-    facts a framework's dispatch reads (`DispatchCondition.CARD_KEYS`, read
-    off the sheet by `card_dispatch_facts`) plus the peak columns the sheet
-    lists — not a second list of them. So:
+class TestTheCardsEnvironmentIsTheDispatchsCardKeys(unittest.TestCase):
+    """A card's environment (`framework_bindings.CardEnvironment`) is the
+    card facts a framework's dispatch reads (`DispatchCondition.CARD_KEYS`,
+    the sheet columns it binds `cc` and `device_<d>` off) plus the peak
+    columns the sheet lists — not a second list of them. So:
 
       - every `when:` key is classified at load as a fact of the card, of
         the deployment or of the walk, and one classified nowhere is a load
         error rather than a key only `holds_for` reads;
-      - two cards of one class are dispatched alike by every shipped
-        binding. A card fact a condition reads and the class does not would
-        break that, which is what the third test shows by dropping one card
-        key from the classification.
+      - two cards of one environment (one `CardEnvironment.key`, what a
+        store of walks is partitioned by) are dispatched alike by every
+        shipped binding. A card fact a condition reads and the environment
+        does not would break that, which is what the last test shows by
+        dropping the capability from the environment.
     """
 
     def _conditions(self):
@@ -882,51 +888,54 @@ class TestTheCardsWalkClassIsTheDispatchsCardKeys(unittest.TestCase):
                 for when in impl.whens]
 
     def _dispatch(self, when, sku, dtype):
-        return when.holds_for(ServingDeployment.at(
-            gpu_sku=sku, activation_dtype=dtype))
+        return _holds_on(when, ServingDeployment.at(activation_dtype=dtype),
+                         _card(sku))
 
-    def _by_class(self):
+    def _by_environment(self, environment=CardEnvironment.of):
         out = {}
         for gpu in load_gpu_specs():
-            out.setdefault(card_class(gpu).key(), []).append(gpu.sku)
+            out.setdefault(environment(gpu).key(), []).append(gpu.sku)
         return out
 
     def test_the_shipped_conditions_read_the_card_through_the_card_keys(self):
         """The card keys are not dead: some shipped condition tests each of
-        them, and the facts they name are the ones a card answers with."""
+        them, and the columns they name are the ones a card's environment
+        is bound off — blanking any of them moves it."""
         read = {key for _name, _op, when in self._conditions()
                 for key, field in DispatchCondition.CARD_KEYS.items()
                 if getattr(when, key)}
         self.assertEqual(read, set(DispatchCondition.CARD_KEYS))
-        self.assertEqual(
-            [name for name, _value in card_dispatch_facts(get_gpu("H100-SXM"))],
-            sorted(set(DispatchCondition.CARD_KEYS.values())))
+        h100 = get_gpu("H100-SXM")
+        for column in sorted(set(DispatchCondition.CARD_KEYS.values())):
+            self.assertNotEqual(
+                CardEnvironment.of(dataclasses.replace(h100, **{column: ""})),
+                CardEnvironment.of(h100), column)
 
     def test_a_when_key_classified_nowhere_is_refused_at_load(self):
         """A new card condition — `when: {nvlink_domain: ...}` — is a load
-        error until it is classified, because the class reads a card
-        through the classified keys alone."""
+        error until it is classified, because the environment binds a card
+        through the classified keys' columns alone."""
         with mock.patch.object(DispatchCondition, "KEYS",
                                DispatchCondition.KEYS | {"nvlink_domain"}), \
                 self.assertRaises(ValueError) as caught:
             _check_dispatch_vocabulary()
         self.assertIn("nvlink_domain", str(caught.exception))
         self.assertIn("CARD_KEYS", str(caught.exception))
-        # A card key naming a fact no deployment carries is refused too: the
-        # dispatch reads a card through a `ServingDeployment` field.
+        # A card key naming a fact the sheet has no column of is refused
+        # too: the dispatch reads a card off its sheet row.
         with mock.patch.object(
                 DispatchCondition, "CARD_KEYS",
                 {**DispatchCondition.CARD_KEYS, "device": "nvlink_domain"}), \
                 self.assertRaises(ValueError) as caught:
-            _check_dispatch_vocabulary()
+            _card_walk_columns()
         self.assertIn("nvlink_domain", str(caught.exception))
         # The shipped vocabulary passes.
         self.assertIsNone(_check_dispatch_vocabulary())
 
-    def test_cards_of_one_class_are_dispatched_alike_by_every_binding(self):
-        """Every sheet card, every shipped `when:`: cards of one walk class
+    def test_cards_of_one_environment_are_dispatched_alike_by_every_binding(self):
+        """Every sheet card, every shipped `when:`: cards of one environment
         answer it the same way, so one walk of them serves all of them."""
-        groups = self._by_class()
+        groups = self._by_environment()
         self.assertTrue(any(len(skus) > 1 for skus in groups.values()), groups)
         for key, skus in groups.items():
             for name, op, when in self._conditions():
@@ -935,17 +944,17 @@ class TestTheCardsWalkClassIsTheDispatchsCardKeys(unittest.TestCase):
                     self.assertEqual(len(answers), 1,
                                      (key, skus, name, op, dtype))
 
-    def test_a_card_key_the_class_drops_splits_the_dispatch(self):
-        """The check above bites: with the capability dropped from the card
-        keys — a class that ignores a fact the dispatch reads — cards of one
-        class are dispatched differently, which is the silent wrong walk."""
-        with mock.patch.object(DispatchCondition, "CARD_KEYS",
-                               {"device": "device"}):
-            groups = self._by_class()
-            split = [(skus, op) for skus in groups.values()
-                     for _name, op, when in self._conditions()
-                     if len({self._dispatch(when, sku, "BF16")
-                             for sku in skus}) > 1]
+    def test_a_card_fact_the_environment_drops_splits_the_dispatch(self):
+        """The check above bites: with the capability dropped from the
+        environment — a key that ignores a fact the dispatch reads — cards
+        of one key are dispatched differently, which is the silent wrong
+        walk."""
+        groups = self._by_environment(
+            lambda gpu: dataclasses.replace(CardEnvironment.of(gpu), cc=0))
+        split = [(skus, op) for skus in groups.values()
+                 for _name, op, when in self._conditions()
+                 if len({self._dispatch(when, sku, "BF16")
+                         for sku in skus}) > 1]
         self.assertTrue(split, "no shipped condition tests the capability")
 
 
@@ -1248,10 +1257,14 @@ kernel_dispatches:
     source_anchor: "the framework's auto linear path calls F.linear (src/linear.py:10-12)"
 """)
         binding = reload_framework_bindings(str(self.tmp))["good"]
-        self.assertEqual(binding.dispatch_for("linear").state, "no_active")
+        self.assertEqual(binding.dispatch_for("linear", answers=Answers(UNKNOWN_CARD)).state, "no_active")
+        # The card is the read's, not the deployment's: the same deployed
+        # binding read on no card claims nothing.
         deployed = binding.deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16"))
-        decision = deployed.dispatch_for("linear")
+            activation_dtype="BF16"))
+        self.assertEqual(deployed.dispatch_for(
+            "linear", answers=Answers(UNKNOWN_CARD)).state, "no_active")
+        decision = deployed.dispatch_for("linear", answers=Answers(_card("H100-SXM")))
         self.assertEqual((decision.state, decision.library, decision.impl_id),
                          ("declared", "torch", "torch_cublas_linear"))
         self.assertEqual(deployed.dispatched(), ())
@@ -1266,8 +1279,8 @@ kernel_dispatches:
   - {op: linear, library: torch, impl_id: torch_b, when: {device: [cuda]}, source_anchor: "src/b.py:2"}
 """)
         binding = reload_framework_bindings(str(self.tmp))["good"].deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16"))
-        decision = binding.dispatch_for("linear")
+            ServingDeployment.at(activation_dtype="BF16"))
+        decision = binding.dispatch_for("linear", answers=Answers(_card("H100-SXM")))
         self.assertEqual((decision.state, decision.reason),
                          ("ambiguous", "ambiguous_kernel_dispatch"))
 
@@ -1290,12 +1303,12 @@ op_implementations:
       when: {architectures: [A], phase: [decode]}
 """)
         binding = reload_framework_bindings(str(self.tmp))["good"].deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16"))
+            ServingDeployment.at(activation_dtype="BF16"))
         self.assertEqual(len(binding.implementations_for("causal_conv1d")), 2)
         with self.assertRaises(ValueError):
             binding.get("causal_conv1d")
 
-        graph = Framework.of(binding, FUSION_SCHEMES)
+        graph = Framework.of(binding, FUSION_SCHEMES, _card("H100-SXM"))
         self.assertEqual([fusion.scheme_name for fusion in graph.fusions],
                          ["causal_conv1d", "causal_conv1d"])
         program = SimpleNamespace(architectures=("A",), resolved=None)
@@ -1576,12 +1589,16 @@ op_implementations:
         self.assertEqual(len(entry.whens), 2)
         with self.assertRaises(ValueError):
             _ = entry.when
-        cuda = binding.deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16")).dispatched()
-        self.assertEqual([(op, c.architectures, c.phase) for op, c, _x in cuda],
+        h100 = ServingDeployment.at(activation_dtype="BF16")
+        cuda = binding.deployed(h100).dispatched()
+        self.assertEqual([(op, c.architectures, c.phase)
+                          for op, c, _x, gated in cuda
+                          if Answers(_card("H100-SXM")).decide(gated)],
                          [("causal_conv1d", ("A",), ("decode",))])
+        # The card half of each alternative is the build's to ask: both are
+        # dispatched, each with its own card predicate.
         undescribed = binding.dispatched()
-        self.assertEqual(len(undescribed), 1)
+        self.assertEqual(len(undescribed), 2)
         self._write("good.yaml", """\
 framework: good
 audited_at: { repo: acme/fw, tag: v1.0, commit: "0000000000000000000000000000000000000000" }
@@ -1838,3 +1855,17 @@ class TestAnEstimateConsumesItsFusions(unittest.TestCase):
         (result,) = finish_estimates(
             [estimate_pending(avg_input_tokens=1024, **env)])
         self.assertTrue(result)
+
+
+def _card(sku):
+    """The card a sheet SKU names, as the environment a build asks."""
+    return CardEnvironment.of(get_gpu(sku))
+
+
+def _holds_on(when, deployment, card, launch=None):
+    """A condition's deployment and card halves on `deployment` and the card
+    `card` named beside it (its card asked through an answerer, as a build
+    asks it; the deployment carries no card)."""
+    return (when.holds_for(deployment, launch)
+            and Answers(card).decide(when.card_predicate()))
+

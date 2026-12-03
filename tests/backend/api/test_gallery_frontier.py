@@ -111,8 +111,9 @@ def _serving_law_record(*, max_batch=100, draft_max_batch=None,
                         speculative=False, measure=False):
     """A minimal current serving-law record: a real law graph (so projection
     is the path under test) over stub capacity facts, with no measure law.
-    A speculative record always states its drafted capacity, as the walk
-    does (`draft_max_batch`, else plain decode's)."""
+    Plain decode's walk at verify width 1, beside its speculating walk at a
+    speculative width (`_layout_law`); a model with a draft states its
+    drafted capacity there (`draft_max_batch`, else plain decode's)."""
     if speculative and draft_max_batch is None:
         draft_max_batch = max_batch
     graph = {
@@ -121,44 +122,43 @@ def _serving_law_record(*, max_batch=100, draft_max_batch=None,
         "outputs": {"t_sol_s": "s_input*s_verify/1000000000000",
                     "term_0": "s_input*s_verify/1000000000000"},
     }
-    return {
-        "schema": f.walkRecordSchema,
-        "walked_on": "B200",
-        "framework": "vllm",
-        "parallel": ParallelConfig(tp_attention=2).to_dict(),
-        "speculative": speculative,
-        "gpu_memory_fraction": 0.9,
-        "max_context_tokens": max(GALLERY_SEQ_LENS),
-        "parallel_warnings": [],
-        "phases": {
-            name: {"law": graph, "collectives": [], "terms": [],
-                   **({"measurePoints": {}} if measure else {})}
-            for name in ("prefill", "decode")
-        },
-        "capacity": [
+
+    def capacity(batch):
+        return [
             {
                 "gpu_sku": "B200",
                 "context": seq,
-                "max_decode_batch": max_batch,
+                "max_decode_batch": batch,
                 "max_prefill_batch": 1,
                 "beyond_max_context": seq == GALLERY_SEQ_LENS[-1],
                 "infeasibility_reason": None,
             }
             for seq in GALLERY_SEQ_LENS
-        ],
-        **({} if draft_max_batch is None else {
-            "draft_capacity": [
-                {
-                    "gpu_sku": "B200",
-                    "context": seq,
-                    "max_decode_batch": draft_max_batch,
-                    "max_prefill_batch": 1,
-                    "beyond_max_context": seq == GALLERY_SEQ_LENS[-1],
-                    "infeasibility_reason": None,
-                }
-                for seq in GALLERY_SEQ_LENS
-            ]}),
-    }
+        ]
+
+    def walk(verify_width, drafted):
+        return {
+            "schema": f.walkRecordSchema,
+            "framework": "vllm",
+            "parallel": ParallelConfig(tp_attention=2).to_dict(),
+            "speculative": drafted,
+            "verifyWidth": verify_width,
+            "gpu_memory_fraction": 0.9,
+            "max_context_tokens": max(GALLERY_SEQ_LENS),
+            "parallel_warnings": [],
+            "phases": {
+                name: {"law": graph, "collectives": [], "terms": [],
+                       "domain": [], "draftDomain": [], "cardDomain": [],
+                       "dispatchDomain": [],
+                       **({"measurePoints": {}} if measure else {})}
+                for name in ("prefill", "decode")
+            },
+            "cards": {"capacity": capacity(max_batch),
+                      **({"draft_capacity": capacity(draft_max_batch)}
+                         if drafted else {})},
+        }
+
+    return {**walk(1, False), "speculating": walk(2, speculative)}
 
 
 def _projecting_record(monkeypatch, calls, *, fail=None, fail_k=None,
@@ -645,7 +645,7 @@ def test_every_k_is_one_projection_of_every_context(monkeypatch):
     assert all(c["contexts"] == list(GALLERY_SEQ_LENS) for c in calls)
     assert res["draft_errors"] == []
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
-    for forms in ("verify", "draft"):
+    for forms in ("target", "draft"):
         assert sorted(point[forms]) == sorted(
             str(k) for k in SPEC_DRAFT_TOKENS), forms
 
@@ -665,7 +665,7 @@ def test_a_model_with_no_draft_has_every_k_of_the_verify_alone(monkeypatch):
                             ParallelConfig(tp_attention=2))
     assert calls == [(0, False), *((k, False) for k in SPEC_DRAFT_TOKENS)]
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
-    assert sorted(point["verify"]) == sorted(str(k) for k in SPEC_DRAFT_TOKENS)
+    assert sorted(point["target"]) == sorted(str(k) for k in SPEC_DRAFT_TOKENS)
     assert "draft" not in point
     k = SPEC_DRAFT_TOKENS[1]
     verify = f._at_view(point, f.FrontierView("B200", draft_tokens=k))
@@ -785,7 +785,7 @@ def test_one_k_that_fails_is_that_ks_error(monkeypatch):
             for e in res["draft_errors"]] == [
         (bad, False, "verify width refused"), (bad, True, "verify width refused")]
     point = _theory_at(res, GALLERY_SEQ_LENS[0])[0]
-    for forms in ("verify", "draft"):
+    for forms in ("target", "draft"):
         assert sorted(point[forms]) == sorted(
             str(k) for k in SPEC_DRAFT_TOKENS if k != bad), forms
 
@@ -836,7 +836,7 @@ def _built_entry(monkeypatch, cards=("B200",), calls=None):
     monkeypatch.setattr(f, "draft_refusal", lambda mid: None)
 
     def restamp(_walked, _gpu_sku, cfg, _walk_key=None, _view=None,
-                recordDigest=None):
+                recordDigest=None, speculatingDigest=None):
         return {
             "theory": [
                 _timed_item(str(seq), measure_record="test-record",
@@ -859,7 +859,7 @@ def test_a_kept_view_is_read_without_its_entry(monkeypatch, tmp_path):
     _entries, reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    built = f._finish_frontier("test/Model", view, plan, results)
+    built = f._finish_frontier("test/Model", view, plan, list(results))
     assert built["frontier_measured"][str(GALLERY_SEQ_LENS[0])]
     reads.clear()
     got = f._frontier_read("test/Model", view)
@@ -896,7 +896,9 @@ def test_floors_reuse_the_fold_and_each_k_folds_its_own_formula(
         reads.clear()
         got = f._frontier_read(model, view)
         assert "drawn" in got
-        assert reads == [stored.entry_key(view)]
+        # The entry, and at K the part holding that K's steps alone.
+        assert reads == [stored.entry_key(view)] + (
+            [stored.steps_key(view)] if view.draft_tokens else [])
         assert len(record_reads) == reader_reads
         record_reads.clear()
     assert len(folds) == 3
@@ -935,9 +937,9 @@ def test_an_entry_missing_its_measure_record_draws_sol(monkeypatch, tmp_path):
     assert "drawn" in f._frontier_read(model, f.FrontierView("B200", count_draft=True, draft_tokens=1))
 
 
-def test_another_gpu_of_the_class_is_priced_off_the_kept_walk(monkeypatch, tmp_path):
-    """Switching GPU within a walk class walks nothing: the first GPU's
-    request walked the model for every card of the class and kept it; the
+def test_another_gpu_of_the_bundle_is_priced_off_the_kept_walk(monkeypatch, tmp_path):
+    """Switching to a GPU the kept walk serves walks nothing: the first GPU's
+    request walked the model for every card of its bundle and kept it; the
     other card's entry is priced off that walk — its own capacity, its own
     price — kept, and drawn."""
     entries, _reads, _folds = _kept(monkeypatch, tmp_path)
@@ -950,10 +952,10 @@ def test_another_gpu_of_the_class_is_priced_off_the_kept_walk(monkeypatch, tmp_p
     assert len(calls) == walked
     assert entries.get(f._Stored("test/Model", "v1").entry_key(
         f.FrontierView("GB200"))) is not None
-    # A view at another HBM fraction does not read the class walk: it walks
+    # A view at another HBM fraction does not read the kept walk: it walks
     # its own card alone.
     monkeypatch.setattr(f, "frontier_layouts", lambda caps, gpu: [ParallelConfig()])
-    monkeypatch.setattr(f, "class_frontier_layouts", lambda caps, cards: [ParallelConfig()])
+    monkeypatch.setattr(f, "frontier_layouts_on", lambda caps, cards: [ParallelConfig()])
     monkeypatch.setattr(f, "sweep_caps", lambda *a, **k: {})
     got = f._frontier_read("test/Model", f.FrontierView("GB200", 0.8))
     assert got["walk"]["cards"] == ["GB200"]
@@ -961,10 +963,10 @@ def test_another_gpu_of_the_class_is_priced_off_the_kept_walk(monkeypatch, tmp_p
 
 def test_the_lakes_answer_reaches_the_pricing_and_never_the_walk(
         monkeypatch, tmp_path):
-    """A class walk is theory: its key carries no measurement scope, and a
+    """A kept walk is theory: its key carries no measurement scope, and a
     card priced off a kept walk is priced under whatever the lake answered
     this request — down or up — without walking again. So a lake outage
-    never re-walks a class, and never keeps a walk under an outage's key."""
+    never re-walks a bundle, and never keeps a walk under an outage's key."""
     _entries, _reads, folds = _kept(monkeypatch, tmp_path)
     calls: list = []
     plan, results = _built_entry(monkeypatch, cards=("GB200", "B200"),
@@ -1167,7 +1169,7 @@ def test_a_fold_the_lake_drops_mid_request_draws_sol_only(
             "answer (ReadTimeout)")
 
     monkeypatch.setattr(f, "measure_points", unavailable)
-    built = f._finish_frontier(model, view, plan, results)
+    built = f._finish_frontier(model, view, plan, list(results))
     assert built["measured_track"] == {"state": "unavailable"}
     assert built["frontier"][sk]
     assert built["frontier_measured"][sk] == []
@@ -1207,7 +1209,7 @@ def test_a_flapping_lake_reads_both_drawings_back(monkeypatch, tmp_path):
     plan, results = _built_entry(monkeypatch)
     model, view = "test/Model", f.FrontierView("B200")
     sk = str(GALLERY_SEQ_LENS[0])
-    measured = f._finish_frontier(model, view, plan, results)
+    measured = f._finish_frontier(model, view, plan, list(results))
     _track(monkeypatch, "unavailable")
     first = f._frontier_read(model, view)["drawn"]
     assert first["measured_track"] == {"state": "unavailable"}
@@ -1237,7 +1239,7 @@ def test_a_fold_the_lake_drops_keeps_the_sol_drawing(monkeypatch, tmp_path):
         raise MeasurementsUnavailable("measurements unavailable: ReadTimeout")
 
     monkeypatch.setattr(f, "measure_points", unavailable)
-    built = f._finish_frontier(model, view, plan, results)
+    built = f._finish_frontier(model, view, plan, list(results))
     _track(monkeypatch, "unavailable")
     reads.clear()
     assert f._frontier_read(model, view) == {"drawn": built}
@@ -1265,7 +1267,7 @@ def test_a_fold_mismatch_is_an_engine_error_not_a_lake_outage(
                     i: [1, 1, []] for i in plain[1:]}}}
 
     monkeypatch.setattr(f, "_measured_rates", incomplete)
-    built = f._finish_frontier(model, view, plan, results)
+    built = f._finish_frontier(model, view, plan, list(results))
     assert built["measured_track"]["state"] == "engine_error"
     assert "did not cover" in built["measured_track"]["error"]
     assert built["frontier"][sk]
@@ -1330,7 +1332,7 @@ def test_a_kept_view_carries_its_coverage_and_floors_reuse_the_fold(
     _entries, _reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    first = f._finish_frontier("test/Model", view, plan, results)
+    first = f._finish_frontier("test/Model", view, plan, list(results))
     sk = str(GALLERY_SEQ_LENS[0])
     cov = first["measured_track"]["coverage"][sk]
     assert cov["points"] == len(first["frontier"][sk]) > 0
@@ -1519,7 +1521,7 @@ def test_the_kept_read_prices_nothing(monkeypatch, tmp_path):
     _entries, reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    first = f._finish_frontier("test/Model", view, plan, results)
+    first = f._finish_frontier("test/Model", view, plan, list(results))
     track = f._view_scope(view)
     n_folds, n_reads = len(folds), len(reads)
     assert f._kept_drawings(["test/Model"], view, track) == {
@@ -1621,7 +1623,7 @@ def test_a_measured_request_publishes_sol_before_the_fold(monkeypatch):
 
 def test_a_layout_the_walk_does_not_deploy_projects_as_its_answer():
     """A walk's refusal, error or missing peak is that layout's answer on
-    every card of the class (`_restamp_layout`), never an absent one; a record
+    every card that reads the walk (`_restamp_layout`), never an absent one; a record
     that is not a current serving law is an error, not a silent None."""
     cfg = ParallelConfig()
     assert f._restamp_layout({"error": "boom"}, "B200", cfg) == {"error": "boom"}
@@ -1629,3 +1631,95 @@ def test_a_layout_the_walk_does_not_deploy_projects_as_its_answer():
     assert no_peak == {"error": str(f.NoPeakForDtype("H100-SXM", "fp4", "mma"))}
     with pytest.raises(ValueError, match="not a serving-law"):
         f._restamp_layout({"schema": "serving-law-v1"}, "B200", cfg)
+
+
+def test_an_entry_keeps_each_ks_steps_apart_from_plain_decode():
+    """Plain decode's view parses no K's steps, and a K view only its own
+    (`_splitSteps`): every point's step at that K and count comes back as
+    it was (`_withSteps`)."""
+    sk = str(GALLERY_SEQ_LENS[0])
+    item = _timed_item(sk, drafts={1: 0.012, 3: 0.014})
+    item["target"] = {"1": _one_term(0.011)}
+    entry = {"model_id": "m", "layouts": [], "error": None,
+             "_theory": [item, _timed_item(sk, batch=8)]}
+    plain, parts = f._splitSteps(entry)
+    assert not any("target" in p or "draft" in p for p in plain["_theory"])
+    assert set(parts) == {(1, False), (1, True), (3, True)}
+    for k, count in parts:
+        view = f.FrontierView("B200", count_draft=count, draft_tokens=k)
+        whole = f._at_view(entry["_theory"][0], view)
+        kept = f._at_view(f._withSteps(plain, view, parts[(k, count)])[
+            "_theory"][0], view)
+        assert kept["sol"] == whole["sol"]
+        assert f._at_view(f._withSteps(plain, view, parts[(k, count)])[
+            "_theory"][1], view) is None
+    # A part is put back on the points it was split off, never on another
+    # build's: a part whose points differ is a miss.
+    other = {**plain, "_theory": plain["_theory"][:1]}
+    view = f.FrontierView("B200", count_draft=True, draft_tokens=1)
+    assert f._withSteps(other, view, parts[(1, True)]) is None
+
+
+def test_a_views_fold_reads_the_record_its_walk_kept_for_that_view():
+    """`walkRecords` keeps each law and each of its measure tables (one per
+    view) apart; a view's fold names exactly that view's record
+    (`_measureRecordOf`) — off the one law when it answers every K, off the
+    speculating walk at K when plain decode is a walk of its own."""
+    from backend.inference.card import Card
+    from backend.inference.sol_data import ServingWalkKey, measureViewRecordName
+    from backend.inference.sol_law import measureView
+    walk_key = ServingWalkKey.of_card("v1", model="m", card=Card.of("B200"))
+    table = {"schema": "measure-points-v9", "points": []}
+
+    def law(width, views):
+        return {"schema": f.walkRecordSchema, "speculative": True,
+                "verifyWidth": width,
+                "phases": {"decode": {"measurePoints": {"views": {
+                    view: table for view in views}}}}}
+
+    every = [measureView(0, False)] + [
+        measureView(k, count) for k in SPEC_DRAFT_TOKENS
+        for count in (False, True)]
+    step = f.StepLawKey.of_layout(walk_key, _TP2)
+    for result, kViewsOff in (
+            (law(2, every), step.record_name),
+            ({**law(1, [measureView(0, False)]),
+              "speculating": law(2, every)}, step.speculating_record_name)):
+        records = dict(f.walkRecords(walk_key, _TP2, result))
+        assert all("measurePoints" not in r["walk"]["phases"]["decode"]
+                   for name, r in records.items()
+                   if name in (step.record_name, step.speculating_record_name))
+        point = {"measureRecord": step.record_name,
+                 "speculatingRecord": kViewsOff}
+        assert f._measureRecordOf(point, f.FrontierView("B200")) == (
+            measureViewRecordName(step.record_name, measureView(0, False)))
+        for k in SPEC_DRAFT_TOKENS:
+            for count in (False, True):
+                name = f._measureRecordOf(point, f.FrontierView(
+                    "B200", draft_tokens=k, count_draft=count))
+                assert name == measureViewRecordName(
+                    kViewsOff, measureView(k, count))
+                assert set(records[name]["walk"]["phases"]["decode"][
+                    "measurePoints"]["views"]) == {measureView(k, count)}
+
+
+def test_plain_decode_never_rests_on_the_draft(monkeypatch):
+    """A layout where only the speculating walk is refused — the MTP
+    draft's weights do not fit beside the backbone — still has its plain
+    decode: walked at width 1, the speculating walk's refusal kept beside
+    it, so only the speculative views are absent."""
+    plain = _serving_law_record()
+    plain = {k: v for k, v in plain.items() if k != "speculating"}
+    refusal = {"refused": "weights + draft stack exceed usable HBM"}
+    monkeypatch.setattr(f, "resolve_estimate_environment", lambda req: {})
+    monkeypatch.setattr(f, "servingLawCapacity", lambda *a, **k: [])
+    monkeypatch.setattr(f, "servingLawRecord", lambda *a, **k: refusal)
+    monkeypatch.setattr(f, "draft_refusal", lambda mid: None)
+    monkeypatch.setattr(f, "_layout_law", lambda item: plain)
+    law = f._layout_laws(("test/Model", ["B200"], 0.9, {}, _TP2))
+    assert law["schema"] == f.walkRecordSchema
+    assert law["speculating"] == refusal
+    res = f._restamp_layout(law, "B200", ParallelConfig.from_dict(_TP2))
+    assert res["theory"]                     # plain decode is drawn
+    assert res["draft_errors"] and all(
+        "exceed usable HBM" in e["error"] for e in res["draft_errors"])

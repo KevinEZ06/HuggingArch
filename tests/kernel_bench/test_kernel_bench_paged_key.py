@@ -360,6 +360,7 @@ class TestTheFrameworkOwnsTheDefault(unittest.TestCase):
     def test_the_request_overrides_the_binding(self):
         from backend.inference.calibration_overlay import (
             build_deployment_context, deployment_kv_block_size)
+        from backend.inference.framework_bindings import UNKNOWN_CARD
         binding = get_binding("vllm")
         self.assertEqual(deployment_kv_block_size(binding), 16)
         self.assertEqual(deployment_kv_block_size(binding, 128), 128)
@@ -368,7 +369,8 @@ class TestTheFrameworkOwnsTheDefault(unittest.TestCase):
         self.assertIsNone(deployment_kv_block_size(None))
         ctx = build_deployment_context(
             framework="vllm", framework_binding=binding, parallel=None,
-            gpu_sku="H100-SXM", phase="decode", kv_block_size=64)
+            gpu_sku="H100-SXM", card=UNKNOWN_CARD, phase="decode",
+            kv_block_size=64)
         self.assertEqual(ctx.kv_block_size, 64)
 
 

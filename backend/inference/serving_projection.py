@@ -17,7 +17,7 @@ from backend.inference.sol_data import (
     ServingWalkKey,
     StepLawKey,
 )
-from backend.inference.sol_law import servingLawPoints
+from backend.inference.sol_law import servedCapacity, servingLawPoints
 from backend.inference.sweep_grid import (
     FRONTIER_BATCH_GRID,
     GALLERY_SEQ_LENS,
@@ -92,15 +92,13 @@ def _recordCovers(record: Mapping[str, Any], request: PublicServingLawRequest,
 
     A canonical public record carries every shared context. A narrower test
     or hand-built record may not; widening it would turn a Gallery request the
-    record can answer into an error, so that record keeps its exact axes. A
-    record with no capacity block is a projection test double — the law owner
-    decides what it covers.
+    record can answer into an error, so that record keeps its exact axes.
+    Every served record states its cards' facts (`cards`): one without them
+    is no record, and no answer of what it covers.
     """
-    capacity = (
-        record.get("draft_capacity") if request.count_draft
-        else record.get("capacity"))
-    if capacity is None:
-        return True
+    cards = record["cards"]
+    capacity = servedCapacity(cards["capacity"], cards.get("draft_capacity"),
+                              request.count_draft)
     available = {
         int(item["context"]) for item in capacity
         if item.get("gpu_sku") == request.card
@@ -112,7 +110,7 @@ def _recordCovers(record: Mapping[str, Any], request: PublicServingLawRequest,
 class PublicServingLawRequest:
     """One request a canonical serving law can answer by substitution.
 
-    The pool owns model/version, card class, precision and producer workload
+    The pool owns model/version, card environment, precision and producer workload
     facts. A request may choose any positive law point — including non-default
     floors and batch — as long as the record carries capacity facts for its
     contexts. Measurement folding is not a SOL projection and remains the
@@ -140,10 +138,6 @@ class PublicServingLawRequest:
         if layout.get("pp", 1) != 1:
             raise ValueError(
                 "a serving request does not price pipeline stages")
-        if Card.of(self.card).klass.key() != self.walk.card_class:
-            raise ValueError(
-                f"card {self.card} is not in serving law's walk class "
-                f"{self.walk.card_class}")
         if len(self.prefill_batches) != len(self.decode_batches):
             raise ValueError(
                 "a serving request needs one prefill batch per decode batch")
@@ -193,7 +187,7 @@ class PublicServingLawRequest:
     def projection_identity(self, *, recordDigest: str) -> ResultIdentity:
         """The identity of this request's projected rows.
 
-        The record half comes from ``law_key`` (model, version, card class,
+        The record half comes from ``law_key`` (model, version, card environment,
         layout and producer facts) and the pool slot digest the caller read.
         The content half is exactly what
         ``projectServingLawPoints`` substitutes: the card, contexts, paired

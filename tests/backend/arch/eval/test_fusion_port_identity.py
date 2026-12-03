@@ -119,7 +119,7 @@ def test_every_fused_port_sits_on_the_member_its_name_declares(
         resolved, parallel=ParallelConfig.from_dict(MESHES[mesh]),
         framework_binding=get_binding(framework), batch_size=1,
         avg_input_tokens=16, avg_output_tokens=0, phase=phase,
-        breakdown=False)
+        breakdown=False, gpu=None)
     problems += [f"{mesh} {phase} {p}" for p in _violations(result, framework)]
     assert not problems, "\n".join(sorted(set(problems)))
 
@@ -130,7 +130,7 @@ def test_the_rope_pair_is_told_apart_by_what_it_feeds():
     resolved = resolve_snapshot("deepseek-ai/DeepSeek-V3", shared_loader())
     result = analyze(resolved, parallel=ParallelConfig.from_dict({}),
                      framework_binding=get_binding("vllm"),
-                     batch_size=1, avg_input_tokens=16, avg_output_tokens=0, phase="decode", breakdown=False)
+                     batch_size=1, avg_input_tokens=16, avg_output_tokens=0, phase="decode", breakdown=False, gpu=None)
     pairs = {
         tuple(sorted((port, result.pre_program.by_uid(uid).name)
                      for uid, port in node.output_ports.items()))

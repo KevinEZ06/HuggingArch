@@ -34,13 +34,15 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, FrozenSet, List, Mapping, Optional, Tuple
 
 from backend.arch.eval.analysis import Point
+from backend.arch.eval.domain import first_right
 from backend.arch.layout.physical_cost import physical_flops
 
 from .activation_peak import (FRAMEWORK_OVERHEAD_BYTES, ActivationLiveness,
                               activation_peak_at)
+from .framework_bindings import CardEnvironment
 from .parallel_config import ParallelConfig
 from .serving import build_serving_layers
 
@@ -98,6 +100,9 @@ class StepEvaluation:
     #: (`Workload.media`); a language-model step names neither.
     stack: Optional[str] = None
     media: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    #: The counts (by field name) the step's walk takes as its numbers
+    #: (`Workload.pinned`): a point a walk's dispatch depends on.
+    pinned: FrozenSet[str] = frozenset()
     #: The walk this step shares with every other point of it (`Cell`).
     cell: Optional["Cell"] = None
 
@@ -133,12 +138,31 @@ class StepEvaluation:
             s_verify=self.s_verify,
             ep_load_factor=self.ep_load_factor,
             logit_positions=self.logit_positions,
+            pinned=frozenset(self.pinned),
         )
         if self.phase != "prefill":
             deployment = deployment.during(self.phase)
         if self.precision is not None:
             deployment = deployment.with_precision(self.precision)
         return deployment.with_dims(dp_attention=self.dp_attention)
+
+    def pinning(self, refused: Any) -> "StepEvaluation":
+        """This step walked with the counts `refused` reads pinned
+        (`domain.AnotherWalk`: its walk's dispatch is not this point's), in
+        another cell of the same registry — refused itself where it already
+        pins them all (the point is no walk's)."""
+        from backend.arch.eval.transforms import Workload
+
+        counts = Workload.counts_read(refused.refused)
+        if counts <= set(self.pinned):
+            raise refused
+        return evaluate_step(
+            self.cell.spec, self.parallel, phase=self.phase,
+            batch=self.batch, input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            s_prefix_cached=self.s_prefix_cached, s_verify=self.s_verify,
+            ep_load_factor=self.ep_load_factor, precision=self.precision,
+            cells=self.cell.registry, pinned=frozenset(self.pinned) | counts)
 
     @property
     def point(self) -> Mapping[str, int]:
@@ -261,10 +285,16 @@ class Cell:
     precision: Any = None
     stack: Optional[str] = None
     media: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
-    #: Whether the cell's steps speculate (verify width above 1). A step
-    #: that does not walks its verify width as the number 1
-    #: (`Workload.symbolic`), so the two never share a walk.
-    speculative: bool = False
+    #: The counts the cell's walk takes as numbers, by symbol name, at their
+    #: numbers (`Workload.pins`): a verify width of 1 — a step that does not
+    #: speculate — and any count a point pins. Steps that pin differently
+    #: never share a walk.
+    pins: Tuple[Tuple[str, Any], ...] = ()
+    #: The registry the cell is one of (`StepCells`): a point its walk
+    #: does not answer is walked in another cell of it (`StepEvaluation.
+    #: pinning`).
+    registry: Optional["StepCells"] = field(default=None, repr=False,
+                                            compare=False)
     _walk: Optional[Any] = field(default=None, init=False, repr=False)
     #: The spec rebound to the forms the phase runs
     #: (`rebind_decode_variants`), as a one-tuple once asked (its content
@@ -322,15 +352,14 @@ class Cell:
         point asks first."""
         with self.lock:
             if self._walk is None:
-                from backend.arch.eval.transforms import ENCODE, Workload
+                from backend.arch.eval.transforms import ENCODE
 
-                if (self.phase != ENCODE and self.speculative
-                        == Workload.walked_as_number("s_verify",
-                                                     step.s_verify)):
+                pins = tuple(sorted(
+                    step.as_deployment().workload.pins().items()))
+                if self.phase != ENCODE and self.pins != pins:
                     raise ValueError(
-                        f"a step at verify width {step.s_verify} cannot walk "
-                        f"the cell of steps that "
-                        f"{'do' if self.speculative else 'do not'} speculate")
+                        f"a step pinning {dict(pins)} cannot walk the cell of "
+                        f"steps pinning {dict(self.pins)}")
                 deployment = step.as_deployment()
                 workload, _point = deployment.workload.symbolic()
                 if self.phase != ENCODE:
@@ -364,28 +393,53 @@ class Cell:
             return self._physical_flops
 
     def serving(self, framework_binding: Any, stage: Optional[int],
-                timed: Any) -> Any:
+                timed: Any, card: CardEnvironment) -> Any:
         """The serving layers the walk is read through under
-        `framework_binding`, for pipeline stage `stage` (None: the whole
-        model), timing the stacks `timed` (`serving.ServingLayers`), built
-        once, by the one builder of them (`serving.build_serving_layers`):
-        what is kept under a key is what that key builds."""
-        with self.lock:
-            return _kept(self._serving, (framework_binding, stage, timed),
-                         lambda: build_serving_layers(
-                             self, framework_binding=framework_binding,
-                             stage=stage, timed=timed))
+        `framework_binding` on the card `card` (an environment;
+        `UNKNOWN_CARD` for a read on no card — the binding carries none),
+        for pipeline
+        stage `stage` (None: the whole model), timing the stacks `timed`
+        (`serving.ServingLayers`), built by the one builder of them
+        (`serving.build_serving_layers`).
 
-    def liveness(self, framework_binding: Any, timed: Any) -> Any:
-        """The walk's activation liveness under `framework_binding`, timing
-        the stacks `timed` (`activation_peak.ActivationLiveness`): folded
-        once off the whole model's serving layers under the same key
-        (`serving`), its laws in the cell's book."""
+        Kept per binding, stage and timing scope, each
+        build with the card decisions it recorded (`WalkDomain`): a card
+        whose environment contradicts none of them reads that build — the
+        rows another card's build has where this card answers every
+        decision alike — and any other card builds its own. Of several,
+        the one `first_right` reads, so every process reads the same
+        build. A build on no card asks the card nothing and
+        records nothing of it, so it answers no card's read, nor a card's
+        build a read on none: whether a card was described keys them
+        apart."""
+        key = (framework_binding, stage, timed, card.known)
         with self.lock:
-            return _kept(self._liveness, (framework_binding, timed),
-                         lambda: ActivationLiveness(
-                             self.serving(framework_binding, None, timed),
-                             self.laws))
+            builds = _kept(self._serving, key, list)
+            layers = first_right(builds, card,
+                                 domain_of=lambda kept: kept.rewrite.domain)
+            if layers is not None:
+                # The same layers, read on this card: a point is admitted
+                # with this card's answers beside its counts.
+                return (layers if layers.card == card
+                        else replace(layers, card=card))
+            layers = build_serving_layers(
+                self, framework_binding=framework_binding, stage=stage,
+                timed=timed, card=card)
+            builds.append(layers)
+            return layers
+
+    def liveness(self, framework_binding: Any, timed: Any,
+                 card: CardEnvironment) -> Any:
+        """The walk's activation liveness under `framework_binding` on the
+        card `card` (`serving`), timing the stacks `timed`
+        (`activation_peak.ActivationLiveness`): folded once off the whole
+        model's serving layers it reads, its laws in the cell's book."""
+        with self.lock:
+            layers = self.serving(framework_binding, None, timed, card)
+            key = (framework_binding, timed, layers.card.known,
+                   layers.rewrite.domain)
+            return _kept(self._liveness, key,
+                         lambda: ActivationLiveness(layers, self.laws))
 
     def built_walk(self) -> Any:
         """The walk, which a step built (`walk`)."""
@@ -406,7 +460,7 @@ class StepCells:
     def cell(self, spec: Any, parallel: Any, *, phase: str,
              precision: Any = None, stack: Optional[str] = None,
              media: Optional[Mapping[str, Mapping[str, int]]] = None,
-             speculative: bool = False) -> Cell:
+             pins: Tuple[Tuple[str, Any], ...] = ()) -> Cell:
         """The cell of these, one registry-wide: the `CELLS_KEPT` most
         recently asked are kept."""
         media = dict(media or {})
@@ -415,12 +469,12 @@ class StepCells:
                 if (cell.spec is spec and cell.parallel == parallel
                         and cell.phase == phase and cell.precision == precision
                         and cell.stack == stack and cell.media == media
-                        and cell.speculative == speculative):
+                        and cell.pins == pins):
                     self._cells.append(self._cells.pop(i))
                     return cell
             cell = Cell(spec=spec, parallel=parallel, phase=phase,
                         precision=precision, stack=stack, media=media,
-                        speculative=speculative)
+                        pins=pins, registry=self)
             self._cells.append(cell)
             del self._cells[:-CELLS_KEPT]
             return cell
@@ -432,6 +486,7 @@ def evaluate_step(resolved_spec: Any, parallel: Any, *, phase: str, batch: int,
                   ep_load_factor: Any = 1,
                   precision: Any = None,
                   cells: Optional[StepCells] = None,
+                  pinned: FrozenSet[str] = frozenset(),
                   ) -> StepEvaluation:
     """Bind one (workload, deployment, phase) to the graph it describes.
 
@@ -444,7 +499,9 @@ def evaluate_step(resolved_spec: Any, parallel: Any, *, phase: str, batch: int,
     the walk — a caller does not resolve them first and hand them in.
 
     `cells` are the walks the caller's steps share (`StepCells`); a step
-    with none walks its own.
+    with none walks its own. `pinned` are the counts its walk takes as their
+    numbers (`Workload.pinned`): a point the symbolic walk's domain leaves
+    out (`domain.AnotherWalk`) is walked with them.
     """
     spec = resolved_spec
     deployment_described = parallel is not None
@@ -457,9 +514,14 @@ def evaluate_step(resolved_spec: Any, parallel: Any, *, phase: str, batch: int,
         raise ValueError(refusal)
     from backend.arch.eval.transforms import Workload
     s_verify = int(s_verify or 1)
+    pins = tuple(sorted(Workload(
+        batch=int(batch), input_tokens=int(input_tokens),
+        output_tokens=int(output_tokens),
+        s_prefix_cached=int(s_prefix_cached), s_verify=s_verify,
+        ep_load_factor=ep_load_factor,
+        pinned=frozenset(pinned)).pins().items()))
     cell = (cells if cells is not None else StepCells()).cell(
-        resolved_spec, parallel, phase=phase, precision=precision,
-        speculative=not Workload.walked_as_number("s_verify", s_verify))
+        resolved_spec, parallel, phase=phase, precision=precision, pins=pins)
     # vLLM / SGLang / TRT-LLM all decode through the absorbed MLA form
     # (kv_b_proj folded into the Q- and O-side per-head matmuls, cache held
     # in latent d_kv_lora+d_qk_rope), and prefill a sparse (top-k) MLA the
@@ -488,6 +550,7 @@ def evaluate_step(resolved_spec: Any, parallel: Any, *, phase: str, batch: int,
         mla_absorbed=mla_absorbed,
         pre_tree=cell.pre_tree(spec),
         precision=precision,
+        pinned=frozenset(pinned),
         cell=cell,
     )
 
@@ -561,12 +624,14 @@ def estimate_peak_activation(
     *,
     batch: int,
     seq_len: int,
+    card: CardEnvironment,
     parallel=None,
     framework_binding=None,
     overhead_bytes: int = FRAMEWORK_OVERHEAD_BYTES,
     step=None,
 ) -> dict:
-    """Compute per-rank peak activation bytes for the model's block.
+    """Compute per-rank peak activation bytes for the model's block, on the
+    card `card` (its fusions are that card's: `Cell.serving`).
 
     Strategy:
       - The prefill step's walk, folded once per cell
@@ -606,4 +671,4 @@ def estimate_peak_activation(
             input_tokens=seq_len, output_tokens=0,
         )
     return activation_peak_at(step, framework_binding=framework_binding,
-                              overhead_bytes=overhead_bytes)
+                              card=card, overhead_bytes=overhead_bytes)

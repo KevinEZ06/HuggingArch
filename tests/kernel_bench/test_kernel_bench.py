@@ -989,7 +989,7 @@ class TestPlanDropsUnshapeableGemm:
         ar = analyze(r, parallel=ParallelConfig(),
                      framework_binding=get_binding(DEFAULT_FRAMEWORK),
                      batch_size=1, avg_input_tokens=2048, avg_output_tokens=0,
-                     phase="decode", breakdown=True)
+                     phase="decode", breakdown=True, gpu=None)
         rows = {str(row.get("aggregation_id") or ""): row
                 for row in ar.per_op_timing}
         head = rows["lm_head"].get("weight_dtype")
@@ -1704,7 +1704,7 @@ class TestLibraryModelsAreSweepable:
         snaps = sorted(snap_dir.glob("*.json"))
         assert snaps, "no snapshots"
         binding = get_binding("vllm").deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16"))
+            activation_dtype="BF16"))
         op_to_signature = op_bindings()
         loader = SpecLoader()
         failures = []

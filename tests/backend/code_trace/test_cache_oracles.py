@@ -11,7 +11,7 @@ in fresh processes that share only the caches on disk:
     the same trace: what a computation names does not depend on who asked;
   * the compute pool — an engine function here, and in spawned workers
     (`measure.pool.run_parallel`: each worker's trace travels back);
-  * the SOL pool (regression) — one record walked as one of a class's
+  * the SOL pool (regression) — one record walked as one of a bundle's
     layouts after the ones before it warmed every memo, against the same
     layout walked alone in a process that did nothing else.
 

@@ -83,7 +83,9 @@ The `Dockerfile` builds in stages: the web app (`npm ci && npm run build` →
 (`python -m backend.warm_caches`, skippable with `--build-arg HA_SKIP_WARM=1`)
 that bakes the shared SOL record pool plus the Gallery and Scaling theory
 results into the image, outside the volume-mounted cache. The shared pool's
-canonical serving walks are produced once per model and card class; Gallery
+canonical serving walks are produced once per model and card environment
+(and their content shared across environments where a walk's recorded
+decisions are right on both); Gallery
 and Scaling project them rather than republishing parallel walk caches. The
 runtime fill joins Kernel Bench measurements but does not re-derive those
 theory halves.

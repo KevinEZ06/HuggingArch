@@ -148,7 +148,7 @@ def test_step_traffic_is_the_serving_steps(loader):
             avg_input_tokens=input_tokens, avg_output_tokens=0,
             phase=phase,
             precision=AS_SHIPPED,
-            breakdown=False,
+            breakdown=False, gpu=None,
         ).per_op_timing
         kv = sum(r["kv_read_bytes_per_rank"] for r in rows)
         step = got["phases"][phase]
@@ -200,7 +200,7 @@ def test_phase_flops_are_the_main_stacks_walk_plus_its_casts(
         int(row["flops_per_rank"]) for row in analyze(
             base, parallel=ParallelConfig(), batch_size=1,
             avg_input_tokens=L, avg_output_tokens=0, phase=phase,
-            precision=AS_SHIPPED, breakdown=False).pre_per_op_timing
+            precision=AS_SHIPPED, breakdown=False, gpu=None).pre_per_op_timing
         if row["op"] == CAST_OP)
     assert got["phases"][phase]["flops"] - casts == walked
 
@@ -655,7 +655,7 @@ def test_no_edit_compose_reports_decode_and_kv_sweep(offline, loader):
     spec = resolve_snapshot("meta-llama/Llama-3.2-3B", loader)
     decode = analyze(spec, parallel=ParallelConfig(), batch_size=1,
                      avg_input_tokens=L, avg_output_tokens=0, phase="decode",
-                     precision=AS_SHIPPED, breakdown=False)
+                     precision=AS_SHIPPED, breakdown=False, gpu=None)
     assert r["composed"]["phases"]["decode"]["flops"] == sum(
         row["flops_per_rank"] for row in decode.per_op_timing)
     assert r["contract"]["gpu_sku"] is None

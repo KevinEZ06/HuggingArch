@@ -329,29 +329,29 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
     if resolved is None:
         return {}
     version = result_version(resolved)
-    # One bundle per walk class (`ServingWalkKey.of_card`): a card is projected
-    # only off its own class's records, each named by that card's class.
-    classWalks: dict[str, Any] = {}
+    # One bundle per card environment (`ServingWalkKey.of_card`): a card is
+    # projected off its own environment's records, which state its facts.
+    envWalks: dict[str, Any] = {}
 
-    def classWalk(sku: str) -> Any:
+    def envWalk(sku: str) -> Any:
         card = Card.of(sku)
-        classKey = card.klass.key()
-        if classKey not in classWalks:
+        envKey = card.environment.key()
+        if envKey not in envWalks:
             walk_key = ServingWalkKey.of_card(
                 version, model=modelId,
                 card=card)
             manifest = sharedSolPool.manifest(walk_key.identity.key)
-            classWalks[classKey] = (
+            envWalks[envKey] = (
                 (walk_key, manifest.get("metadata") or {})
                 if walkManifestIsValid(manifest) else None)
-        return classWalks[classKey]
+        return envWalks[envKey]
 
     out: dict[int, Any] = {}
     cells = plan.cells() if callable(plan.cells) else plan.cells
 
     for index, cell in enumerate(cells):
         if sweep.kind == "sweep":
-            modelWalk = classWalk(plan.gpu_sku)
+            modelWalk = envWalk(plan.gpu_sku)
             if modelWalk is None:
                 break
             walk_key, metadata = modelWalk
@@ -377,6 +377,10 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                     recordDigest=recordDigest)
             except Exception:
                 break
+            if any(point is None for row in projectedRows for point in row):
+                # A point outside the law's walk domain is another walk's:
+                # the pool does not answer this cell, which walks itself.
+                break
             contexts = []
             for row in projectedRows:
                 # Drawing surfaces filter with `point_served`; the projection
@@ -391,10 +395,10 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
             continue
 
         projected: Any = None
-        byClass: dict[str, list[str]] = {}
+        byEnv: dict[str, list[str]] = {}
         for sku in plan.gpu_skus:
-            byClass.setdefault(Card.of(sku).klass.key(), []).append(sku)
-        walks = [(classWalk(skus[0]), skus) for skus in byClass.values()]
+            byEnv.setdefault(Card.of(sku).environment.key(), []).append(sku)
+        walks = [(envWalk(skus[0]), skus) for skus in byEnv.values()]
         if not walks or any(walk is None for walk, _skus in walks):
             break
         for (walk_key, metadata), skus in walks:
@@ -421,7 +425,7 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                          for sku in skus}
             if "refused" in law or "error" in law:
                 group = {"cards": cards}
-                projected = _mergeClassCards(projected, group)
+                projected = _mergeBundleCards(projected, group)
                 if projected is None:
                     break
                 continue
@@ -437,12 +441,16 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                         prefill_batches=(
                             1, *(1 for _ in SCALING_DECODE_LADDER)))
                     entries = []
+                    projectedRows = projectServingLawPoints(
+                        law, ladderRequest, publicEnvelope=True,
+                        recordDigest=recordDigest)
+                    if any(point is None for row in projectedRows
+                           for point in row):
+                        # Another walk's point (the law's walk domain):
+                        # the pool does not answer this cell.
+                        raise LookupError("a point outside the law's domain")
                     for context, projectedRow in zip(
-                            request.contexts,
-                            projectServingLawPoints(
-                                law, ladderRequest, publicEnvelope=True,
-                                recordDigest=recordDigest),
-                            strict=True):
+                            request.contexts, projectedRows, strict=True):
                         served = served_sweep_point(projectedRow[0])
                         byBatch = dict(zip(ladderRequest.decode_batches,
                                            projectedRow, strict=True))
@@ -470,12 +478,12 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
                     failed = True
                     break
             if failed:
-                # One class's card the grid cannot answer: the whole cell is
-                # estimated, never drawn with that class's cards missing.
+                # One bundle's card the grid cannot answer: the whole cell is
+                # estimated, never drawn with that bundle's cards missing.
                 projected = None
                 break
             group = {"cards": cards}
-            projected = _mergeClassCards(projected, group)
+            projected = _mergeBundleCards(projected, group)
             if projected is None:
                 break
         if projected is not None:
@@ -552,16 +560,16 @@ def _parallel_cells(plan: ParallelSweepPlan) -> list:
 
 def _absentCards(law: Mapping[str, Any], skus: Sequence[str],
                  contexts: int) -> dict[str, list[dict]]:
-    """A class whose walk refused, as the direct sweep shapes it: one absence
-    per context on each card, so another class's cards still merge."""
+    """A bundle whose walk refused, as the direct sweep shapes it: one
+    absence per context on each card, so another bundle's cards still merge."""
     refusal = "error" if "error" in law else "layout"
     reason = law.get("error") if refusal == "error" else law.get("refused")
     absent = {"refused": refusal, "reason": str(reason)}
     return {sku: [absent] * contexts for sku in skus}
 
 
-def _mergeClassCards(projected: Any, group: Mapping[str, Any]) -> Any:
-    """Merge one class's cards into a cell's answer, or None on a shape the
+def _mergeBundleCards(projected: Any, group: Mapping[str, Any]) -> Any:
+    """Merge one bundle's cards into a cell's answer, or None on a shape the
     sweep cannot assemble."""
     if projected is None:
         return dict(group)

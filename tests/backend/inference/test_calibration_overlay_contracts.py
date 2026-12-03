@@ -25,6 +25,8 @@ shape/structure assertions that survive any sensible refactor.
 """
 from __future__ import annotations
 
+from backend.inference.framework_bindings import UNKNOWN_CARD
+
 from types import SimpleNamespace
 
 from typing import Any
@@ -84,6 +86,7 @@ class TestDeploymentContextParallelSignature:
             framework_binding=None,
             parallel=ParallelConfig(),
             gpu_sku="H100-SXM",
+            card=UNKNOWN_CARD,
         )
         assert deployment.parallel_signature == "tp=1"
 
@@ -93,6 +96,7 @@ class TestDeploymentContextParallelSignature:
             framework_binding=None,
             parallel=ParallelConfig(tp_attention=4, ep_moe=2),
             gpu_sku="H100-SXM",
+            card=UNKNOWN_CARD,
         )
         # sorted alphabetically: ep_moe before tp_attention
         assert deployment.parallel_signature == "ep_moe=2,tp_attention=4"
@@ -439,6 +443,7 @@ class TestOverlayContract:
             framework_binding=None,
             parallel=ParallelConfig(),
             gpu_sku="H100-SXM",
+            card=UNKNOWN_CARD,
             # The page the attention cell is keyed at (an axis of every
             # cell that reads a paged cache); no binding states one here.
             kv_block_size=16,
@@ -1000,7 +1005,7 @@ class TestMoEActiveExpertSaturation:
             resolved, parallel=ParallelConfig(),
             batch_size=1, avg_input_tokens=1, avg_output_tokens=0,
             peak_flops_per_sec=989e12, peak_hbm_bw_bytes_per_sec=3350e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         # DSv3 has E=256 routed experts, K=8 top-active per token.
         # Walk must propagate K/E = 1/32 ≈ 0.03125 to expert-leaf rows.
@@ -1027,7 +1032,7 @@ class TestMoEActiveExpertSaturation:
             resolved, parallel=ParallelConfig(),
             batch_size=1, avg_input_tokens=1, avg_output_tokens=0,
             peak_flops_per_sec=989e12, peak_hbm_bw_bytes_per_sec=3350e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         # Non-MoE leaves (attention linears, etc.) must carry ratio=1.0
         # so the saturation min collapses to weight_total (full read).
@@ -1058,13 +1063,13 @@ class TestMoEActiveExpertSaturation:
             resolved, parallel=ParallelConfig(),
             batch_size=1, avg_input_tokens=1, avg_output_tokens=0,
             peak_flops_per_sec=989e12, peak_hbm_bw_bytes_per_sec=3350e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
         large = analyze(
             resolved, parallel=ParallelConfig(),
             batch_size=64, avg_input_tokens=2048, avg_output_tokens=0,
             peak_flops_per_sec=989e12, peak_hbm_bw_bytes_per_sec=3350e9,
-            breakdown=True,
+            breakdown=True, gpu=None,
         )
 
         from backend.arch.spec_id_compose import split_aggregation_id

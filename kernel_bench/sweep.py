@@ -306,9 +306,9 @@ def _feasible_batches(
 
 
 
-def _deployed_binding(framework: str, gpu: str, precision: Any,
-                      resolved: Any) -> Any:
-    """The framework binding a sweep plans under, answered for the card."""
+def _deployed_binding(framework: str, precision: Any, resolved: Any) -> Any:
+    """The framework binding a sweep plans under, answered for the
+    deployment; the card is named beside it (`plan(gpu=)`), never in it."""
     # The binding, answered for the deployment being measured. A `when:`
     # condition the binding cannot answer is a kernel the framework will not
     # run — and `device: cuda` is on nine of them, so an unanswered binding
@@ -322,7 +322,6 @@ def _deployed_binding(framework: str, gpu: str, precision: Any,
     from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
     return get_binding(framework).deployed(ServingDeployment.at(
-        gpu_sku=gpu,
         activation_dtype=ResolvedPrecision(precision,
                                            Program.of(resolved)).model_dtype))
 
@@ -633,7 +632,7 @@ def plan_points(model_id: str, gpu: str, parallel: Any, phase: str,
         model_id=model_id, points=list(points), phase=phase,
         avg_output_tokens=avg_output_tokens, parallel=parallel,
         framework=framework, precision=AS_SHIPPED, resolved=resolved,
-        binding=_deployed_binding(framework, gpu, AS_SHIPPED, resolved),
+        binding=_deployed_binding(framework, AS_SHIPPED, resolved),
         gpu=gpu, kv_block_sizes=served_kv_block_sizes())
 
 
@@ -780,7 +779,7 @@ def build_sweep_jobs(
                   seq_lens=seq_lens, avg_output_tokens=avg_output_tokens,
                   framework=framework, precision=precision, config=config,
                   resolved=resolved,
-                  binding=_deployed_binding(framework, gpu, precision,
+                  binding=_deployed_binding(framework, precision,
                                             resolved),
                   prefill_chunk_size=chunk_size)
 

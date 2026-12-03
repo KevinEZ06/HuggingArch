@@ -2,12 +2,13 @@
 
 The pool stores walk facts, not a page payload. This module is the one place
 that names those facts: a walk belongs to a model/engine version, a layout, a
-card class, a precision profile, and the workload anchor its rows were taken
+card environment, a precision profile, and the workload anchor its rows were taken
 at. Gallery, Scaling, and Compare may project such a record; none of them owns
 its spelling.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -25,16 +26,26 @@ from backend.measure.scope import ResultIdentity, of_walk
 
 #: The schema of a canonical law record and of the bundle manifest that lists
 #: it — one name for both. v2 named the card it was walked on (`walked_on`)
-#: and made a bundle one walk class's (`ServingWalkKey`). v3 made a record a
+#: and made a bundle one walk class's (`ServingWalkKey`; since card classes
+#: were retired, one card environment's, `CardEnvironment.key`). v3 made a record a
 #: real CSE graph. v4 carries the serving capacity view and the effective
 #: parallel config beside that graph. v7 names each step term in the graph
 #: (`term_<k>`): the decode floor form is kept per term, so a reader can
 #: swap a measured term out of it (`auto_sweep.blend`).
-# v8: a kept bundle carries every card of its class the Scaling series
+# v8: a kept bundle carries every card of its environment the Scaling series
 # prices (`FrontierView.walk_cards`), not only the Gallery's.
 # v9: its measure table (`measure-points-v8`) names no card — one entry per
-# point for the whole class, the card stamped by the reader.
-walkRecordSchema = "serving-law-v10"
+# point for the whole bundle, the card stamped by the reader.
+# v12: `draftDomain` is the draft walk's whole domain, asked at the draft's
+# own point (`SpeculativeDraft.forward_point`).
+# v13: a bundle states the layouts a Gallery view of each card draws
+# (`viewLayoutsByCard`) beside every layout it holds (`layoutsByCard`).
+# v14: an environment's bundle links each layout to a content bundle keyed by what
+# its laws are a function of (`ServingLawPool`, docs R6); a law states its
+# whole card domain (`cardDomain`) and its providers' (`dispatchDomain`).
+# v15: a record's card facts are one key (`cards`: capacity, draft_capacity),
+# which the pool moves; content bundles hold the record without it.
+walkRecordSchema = "serving-law-v15"
 servingContexts = tuple(ROUTINE_SEQ_LENS)
 defaultPrefillChunkSize = 8192
 
@@ -50,7 +61,17 @@ capacityBatchPoint = {
 
 @dataclass(frozen=True)
 class ServingWalkFacts:
-    """The workload facts a canonical serving walk is taken at.
+    """The workload facts a canonical serving record answers: each record's
+    law is read there through its walk's domain (`domain.WalkDomain`).
+
+    The walk behind a record need not be taken at them: a Gallery layout is
+    walked once at a speculative verify width, the speculative draft walked
+    beside it when the model has one, and that one law answers these facts
+    (verify width 1, no draft) wherever its domain admits them — plain decode
+    is walked at width 1 only where it does not (`gallery_frontier.
+    _layout_laws`). The record states what it was walked at (`verifyWidth`,
+    `speculative`); these facts state what every record of the bundle
+    answers.
 
     Floors, selection mode, measurement scope, and a card's own HBM are
     deliberately absent: they are read when a record is projected, not when
@@ -204,16 +225,16 @@ class ServingWalkFacts:
 
 @dataclass(frozen=True)
 class ServingWalkKey:
-    """The identity owner of one card class's serving-law bundle.
+    """The identity owner of one card environment's serving-law bundle.
 
-    A card enters here as its walk class and nowhere else in a projection
-    key. The facts and precision are checked against each other because the
+    A card enters here as its environment's key (`CardEnvironment.key`) and
+    nowhere else in a projection key. The facts and precision are checked against each other because the
     existing artifact carries precision in both places; a caller cannot
     assemble two spellings that disagree.
     """
     version: str
     model: str
-    card_class: str
+    card: str
     facts: ServingWalkFacts
 
     @property
@@ -227,7 +248,7 @@ class ServingWalkKey:
         return cls(
             version=version,
             model=model,
-            card_class=card.klass.key(),
+            card=card.environment.key(),
             facts=(facts if facts is not None
                    else ServingWalkFacts.producer()),
         )
@@ -238,7 +259,7 @@ class ServingWalkKey:
             self.version,
             model=self.model,
             layout=None,
-            card_class=self.card_class,
+            card=self.card,
             precision=self.precision,
             pp_stage=None,
             anchor=self.facts.to_anchor())
@@ -271,8 +292,16 @@ class StepLawKey:
 
     @property
     def record_name(self) -> str:
-        """The record's stable name inside its bundle (`SolPool`)."""
+        """The record's stable name inside its bundle (`SolPool`): the
+        layout's law that answers plain decode."""
         return recordId("layout", self.layout)
+
+    @property
+    def speculating_record_name(self) -> str:
+        """The name of the layout's speculating walk when plain decode is
+        another walk (`gallery_frontier._layout_laws`) — another walk, so
+        another record: a reader of plain decode never parses it."""
+        return recordId("layout", self.layout, "speculating")
 
     @property
     def bundle_key(self) -> str:
@@ -288,11 +317,18 @@ class StepLawKey:
             self.walk.version,
             model=self.walk.model,
             layout=self.layout,
-            card_class=self.walk.card_class,
+            card=self.walk.card,
             precision=self.walk.precision,
             pp_stage=None,
             anchor={"kind": "serving-law-step", "schema": self.schema,
                     **self.walk.facts.to_json()})
+
+
+def measureViewRecordName(law_record_name: str, view: str) -> str:
+    """One view's measure-table record beside a law's record
+    (`sol_law.splitMeasureViews`; `measureView` names the view), by the
+    law record's name — a point keeps that name, not the layout's key."""
+    return recordId(law_record_name, "measure", view)
 
 
 def walkManifestIsValid(manifest: Mapping[str, Any] | None) -> bool:
@@ -308,10 +344,145 @@ def walkManifestIsValid(manifest: Mapping[str, Any] | None) -> bool:
         metadata.get("recordSchema") == walkRecordSchema
         and facts == ServingWalkFacts.producer()
         and bool(metadata.get("layoutsByCard"))
+        and bool(metadata.get("viewLayoutsByCard"))
     )
+
+
+def contentDigest(walks: Mapping[str, Mapping[str, Any]]) -> str:
+    """What one layout's laws are a function of beyond the model, the layout
+    and the producer facts, by record name: every phase's whole recorded
+    domain (`cardDomain`, the card's decisions included), its stored
+    providers' (`dispatchDomain`) and the residual its points and tables are
+    (`domain`, `draftDomain`). Two cards that answer the first two alike and
+    leave the same residual read the same bytes (docs R6), so this names
+    them: whoever walks first writes the same content."""
+    text = json.dumps({
+        name: {phase: [part[field]
+                       for field in ("cardDomain", "dispatchDomain",
+                                     "domain", "draftDomain")]
+               for phase, part in sorted(walk["phases"].items()) if part}
+        for name, walk in sorted(walks.items())}, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+class ServingLawPool:
+    """The serving-law pool: an environment's bundle holds, per layout, a
+    link to the content bundle that answers it and the per-card facts of
+    the environment's cards (the record's `cards`, its producer's nesting of
+    them, `sol_law._lawCardFacts`); a content bundle holds one layout's
+    laws — plain decode, the speculating walk, their measure tables — keyed
+    by what they are a function of (`contentDigest`), so environments whose
+    cards answer a walk's recorded decisions alike share it, and a second
+    writer of the same content writes nothing new (docs R6).
+
+    The same reads and writes as the bare pool (`SolPool`): a record read
+    through an environment's bundle is the law with its cards' facts beside
+    it, as the producer made it. A layout whose records are not all served
+    laws (a refusal, an error) or whose layout is pipelined (its rows are
+    one stage's, which a card's HBM picks) is kept inline in the
+    environment's bundle."""
+
+    def __init__(self, pool: Any) -> None:
+        self.pool = pool
+
+    # -- writing ------------------------------------------------------------
+
+    def write(self, identity: ResultIdentity, records: Any, *,
+              traces: Mapping[str, Any] | None = None,
+              metadata: Mapping[str, Any] | None = None) -> bool:
+        records = list(records)
+        groups: dict[str, list[tuple[str, Any]]] = {}
+        for name, value in records:
+            groups.setdefault(json.dumps(value["parallel"], sort_keys=True),
+                              []).append((name, value))
+        out: list[tuple[str, Any]] = []
+        for group in groups.values():
+            out.extend(self._linked(identity, group, traces) or group)
+        return self.pool.write(identity, out, traces=traces,
+                               metadata=metadata)
+
+    def _linked(self, identity: ResultIdentity,
+                group: list[tuple[str, Any]],
+                traces: Mapping[str, Any] | None) -> list | None:
+        """One layout's records as links to its content bundle, the content
+        written; None to keep them inline."""
+        parallel = group[0][1]["parallel"]
+        laws = {name: value["walk"] for name, value in group
+                if "phases" in value["walk"]
+                and "cardDomain" in (value["walk"]["phases"].get("decode")
+                                     or {})}
+        served = all(value["walk"].get("schema") == walkRecordSchema
+                     for _name, value in group)
+        if (not served or not laws
+                or int(parallel.get("pp", 1) or 1) > 1):
+            return None
+        content = identity.content
+        contentIdentity = of_walk(
+            identity.version, model=content["model"], layout=parallel,
+            card="domain:" + contentDigest(laws),
+            precision=content["precision"], pp_stage=None,
+            anchor=content["anchor"])
+        body = [(name, {"parallel": parallel, "walk": {
+                     k: v for k, v in value["walk"].items() if k != "cards"}})
+                for name, value in group]
+        if not self.pool.write(contentIdentity, body, traces=traces):
+            return None
+        return [(name, {"parallel": parallel, "link": contentIdentity.key,
+                        **({"cards": value["walk"]["cards"]}
+                           if "cards" in value["walk"] else {})})
+                for name, value in group]
+
+    # -- reading ------------------------------------------------------------
+
+    def record_with_digest(self, key: str, recordId: str
+                           ) -> tuple[Any, str] | None:
+        stored = self.pool.record_with_digest(key, recordId)
+        if stored is None:
+            return None
+        value, digest = stored
+        if "link" not in value:
+            return value, digest
+        content = self.pool.record_with_digest(value["link"], recordId)
+        if content is None:
+            return None
+        law, lawDigest = content
+        joined = {**law, "walk": {**law["walk"], **({"cards": value["cards"]}
+                                                    if "cards" in value
+                                                    else {})}}
+        return joined, hashlib.sha256(
+            f"{lawDigest}:{digest}".encode()).hexdigest()
+
+    def record(self, key: str, recordId: str) -> Any:
+        answer = self.record_with_digest(key, recordId)
+        return None if answer is None else answer[0]
+
+    def record_digest(self, key: str, recordId: str) -> str | None:
+        answer = self.record_with_digest(key, recordId)
+        return None if answer is None else answer[1]
+
+    def content_key(self, key: str, recordId: str) -> str | None:
+        """The content bundle an environment's record links to; None for one kept
+        inline (or missing)."""
+        stored = self.pool.record(key, recordId)
+        return None if stored is None else stored.get("link")
+
+    def manifest(self, key: str) -> Any:
+        return self.pool.manifest(key)
+
+    def recordIds(self, key: str) -> Any:
+        return self.pool.recordIds(key)
+
+    def recordTrace(self, key: str, recordId: str) -> Any:
+        return self.pool.recordTrace(key, recordId)
+
+    @property
+    def root(self) -> Any:
+        """The bare pool's directory: content bundles live beside the
+        environment bundles that link them, so an artifact of the directory holds both."""
+        return self.pool.root
 
 
 # One process reads and writes one pool. Distinct wrappers around the same
 # directory would still be correct on disk, but they would split the hot record
 # cache and make the data layer harder to reason about.
-sharedSolPool = defaultPool()
+sharedSolPool = ServingLawPool(defaultPool())

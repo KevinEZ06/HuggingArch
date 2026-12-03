@@ -87,7 +87,7 @@ def _rows(resolved, *, pp: int, stage, phase: str = "decode", knobs=None):
         batch_size=BATCH,
         avg_input_tokens=SEQ, avg_output_tokens=0,
         phase=phase,
-        stage=stage, include_aux_timing=True, breakdown=False)
+        stage=stage, include_aux_timing=True, breakdown=False, gpu=None)
     return result
 
 

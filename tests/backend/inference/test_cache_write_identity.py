@@ -30,7 +30,7 @@ def test_the_latent_kv_store_launch_outputs_the_fp8_record():
     resolved = resolve_snapshot("deepseek-ai/DeepSeek-V4-Flash",
                                 shared_loader())
     binding = get_binding("sglang").deployed(ServingDeployment.at(
-        gpu_sku="B200", activation_dtype=ResolvedPrecision(
+        activation_dtype=ResolvedPrecision(
             AS_SHIPPED, Program.of(resolved)).model_dtype))
     result = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=64,
                      avg_output_tokens=0, phase="decode", batch_size=8,
@@ -51,7 +51,7 @@ def test_the_latent_kv_store_launch_outputs_the_fp8_record():
 def _rows(model, framework, *, precision=None, phase="decode"):
     resolved = resolve_snapshot(model, shared_loader())
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        gpu_sku="B200", activation_dtype=ResolvedPrecision(
+        activation_dtype=ResolvedPrecision(
             AS_SHIPPED, Program.of(resolved)).model_dtype))
     result = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=64,
                      avg_output_tokens=0 if phase == "prefill" else 64,

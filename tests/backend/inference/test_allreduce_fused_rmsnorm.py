@@ -102,7 +102,7 @@ class TestTPSwitchesBetweenNormFusions(unittest.TestCase):
             # other half).
             phase=phase,
             avg_input_tokens=128, avg_output_tokens=1,
-            breakdown=False,
+            breakdown=False, gpu=None,
         )
         # Launches within one layer: a launch across the layer seam pairs
         # the previous layer's FFN exit with this layer's input norm, and
@@ -180,7 +180,7 @@ class TestTPSwitchesBetweenNormFusions(unittest.TestCase):
             batch_size=1,
             phase="decode",
             avg_input_tokens=128, avg_output_tokens=1,
-            breakdown=False,
+            breakdown=False, gpu=None,
         )
         matches = Counter(m["fused_op"] for m in result.fusion_matches)
         # One launch on the attention side, one across the seam from the
@@ -214,7 +214,7 @@ class TestTPSwitchesBetweenNormFusions(unittest.TestCase):
             parallel=pc, framework_binding=self.binding,
             batch_size=1, phase="decode",
             avg_input_tokens=128, avg_output_tokens=1,
-            breakdown=False,
+            breakdown=False, gpu=None,
         )
 
         def walk(ns):

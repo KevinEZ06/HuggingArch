@@ -204,7 +204,7 @@ class PerOpRowsFollowTheStage(unittest.TestCase):
 
         def total(stage):
             a = _pipeline.analyze(resolved, parallel=ParallelConfig(pp=8),
-                                  batch_size=1, avg_input_tokens=128, avg_output_tokens=0, stage=stage, breakdown=False)
+                                  batch_size=1, avg_input_tokens=128, avg_output_tokens=0, stage=stage, breakdown=False, gpu=None)
             return sum(float(r.get("flops_per_rank") or 0)
                        for r in a.per_op_timing if r.get("template_name"))
 
@@ -258,7 +258,7 @@ class ModelLevelStepsRunOnTheirStage(unittest.TestCase):
         parallel = ParallelConfig(pp=2, tp_attention=4, tp_dense_ffn=4)
         a = _pipeline.analyze(
             _resolved(name), parallel=parallel, batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-            stage=stage, breakdown=False)
+            stage=stage, breakdown=False, gpu=None)
         return {r["aggregation_id"]: r for r in a.per_op_timing}
 
     def test_each_runs_once_on_its_stage(self):
@@ -299,7 +299,7 @@ class AFrameworkSelectionRefusesNothing(unittest.TestCase):
         rows = _pipeline.analyze(
             _resolved(name), parallel=ParallelConfig(pp=2), batch_size=1,
             avg_input_tokens=128, avg_output_tokens=0,
-            framework_binding=get_binding("sglang"), breakdown=False).per_op_timing
+            framework_binding=get_binding("sglang"), breakdown=False, gpu=None).per_op_timing
         self.assertTrue(any(r.get("comm_op") == "send_recv" for r in rows))
 
 

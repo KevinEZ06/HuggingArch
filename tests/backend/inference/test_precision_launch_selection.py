@@ -7,11 +7,13 @@ from typing import Any
 
 import pytest
 
+from backend.arch.eval.domain import Answers
 from backend.arch.eval.precision import AS_SHIPPED, ResolvedPrecision
 from backend.arch.eval.layer import Layer
 from backend.arch.eval.transforms import Deployment
 from backend.inference.gpu_specs import get_gpu, peak_flops_for_dtype
 from backend.inference.framework_bindings import (
+    CardEnvironment,
     ServingDeployment,
     get_binding,
 )
@@ -86,19 +88,20 @@ def _precision(stem: str, sku: str | None, *, peaks=(), flags=None,
                compute_capability: str | None = None):
     if sku is not None:
         deployment = ServingDeployment.at(
-            gpu_sku=sku, activation_dtype="BF16", server_flags=flags)
-        peaks = deployment.peak_families
+            activation_dtype="BF16", server_flags=flags)
+        card = CardEnvironment.of(get_gpu(sku))
     else:
-        deployment = ServingDeployment.of(
-            device="cuda" if compute_capability is not None else None,
-            compute_capability=compute_capability,
-            server_flags=flags,
-            peak_families=tuple(peaks))
+        major, _dot, minor = (compute_capability or "0.0").partition(".")
+        deployment = ServingDeployment.of(server_flags=flags)
+        card = CardEnvironment(
+            10 * int(major) + int(minor),
+            "cuda" if compute_capability is not None else None,
+            frozenset(peaks))
     binding = get_binding("vllm").deployed(deployment)
     precision = ResolvedPrecision(AS_SHIPPED, shared_program(stem))
-    return binding, precision.with_launches(
+    return binding, precision.on_card(
+        Answers(card)).with_launches(
         binding.precision_launches_for(),
-        peak_families=tuple(peaks),
         unavailable_launches=binding.unavailable_precision_launches_for())
 
 
@@ -280,8 +283,7 @@ def test_humming_ladder_prices_end_to_end_at_f8_on_h100():
     resolved, step = _gpt_oss_step_with_fp8_request()
     gpu = get_gpu("H100-SXM")
     binding = get_binding("vllm").deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="BF16",
-        server_flags={"moe_backend": "humming"}))
+        activation_dtype="BF16", server_flags={"moe_backend": "humming"}))
     result = analyze(
         resolved, parallel=step.parallel,
         framework_binding=binding, step_eval=step,
@@ -318,9 +320,7 @@ def test_humming_ladder_falls_back_when_no_rung_is_priced():
     gpu = replace(get_gpu("H100-SXM"),
                   fp8_tflops=None, fp4_tflops=None)
     deployment = ServingDeployment.of(
-        server_flags={"moe_backend": "humming"}, activation_dtype="BF16",
-        device="cuda", compute_capability="9.0",
-        peak_families=("bf16",))
+        server_flags={"moe_backend": "humming"}, activation_dtype="BF16")
     binding = get_binding("vllm").deployed(deployment)
     result = analyze(
         resolved, parallel=step.parallel,

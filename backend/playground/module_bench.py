@@ -104,6 +104,7 @@ from backend.inference.calibration_overlay import (
     build_deployment_context,
 )
 from backend.inference.framework_bindings import (
+    CardEnvironment,
     AuditedAt,
     FrameworkBinding,
     FusionImplementation,
@@ -721,7 +722,7 @@ def serving_step(
         step_eval=step,
         phase=phase,
         include_aux_timing=include_aux_timing,
-        breakdown=False,
+        breakdown=False, gpu=None,
     )
 
 
@@ -790,7 +791,7 @@ def phase_roofline(
         cells=cells)
     model_dtype = step.analysis.resolved_precision.model_dtype
     binding = _UNION_BINDING.deployed(ServingDeployment.at(
-        gpu_sku=gpu_sku, activation_dtype=model_dtype,
+        activation_dtype=model_dtype,
     ))
     analysis = serving_analyze(
         resolved,
@@ -827,6 +828,7 @@ def phase_roofline(
                 framework_binding=binding,
                 parallel=parallel,
                 gpu_sku=gpu_sku,
+                card=CardEnvironment.of(gpu),
                 phase=phase,
             )
             classified = CalibrationOverlay().apply(
