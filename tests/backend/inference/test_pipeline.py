@@ -410,6 +410,7 @@ class TestPerOpTimingShape(unittest.TestCase):
             # placed) that `ring_factor` prices it by; None on every other
             # collective and every compute row.
             "comm_route_fanout",
+            "comm_reducer",
             # Each tensor's dtype beside its shape: one per `shape_in` input,
             # one per `shape_outs` port, and the streamed weights no input
             # names (`LeafAccess.weights`).

@@ -600,6 +600,12 @@ def _comm_layers(
             "tensor_shape": [as_python(value_of(dim)) for dim in event.payload_shape],
             "tensor_symbolic": tensor_symbolic,
             "op": event.op,
+            # The reduction operator of a reducing collective. `op` alone
+            # cannot say it: an all_reduce(max) and an all_reduce(sum) move
+            # the same bytes at the same price and call different kernels,
+            # so the row carries which. "sum" on every non-reducing
+            # collective, which is the field's inert default.
+            "comm_reducer": event.reducer,
             "flow_in_shape": [as_python(value_of(dim)) for dim in shape_in],
             "collective_in_shape": [as_python(value_of(dim))
                                     for dim in event.collective_in_shape],

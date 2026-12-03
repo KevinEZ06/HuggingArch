@@ -1625,6 +1625,14 @@ def compute_per_op_timing(
             # that is not a routed exchange.
             comm_route_fanout = (m.get("comm_route_fanout") or None
                                  if is_comm else None)
+            # The reduction operator of a reducing collective, as the walk
+            # published it. `comm_op` says all_reduce; it cannot say whether
+            # that is ncclSum or ncclMax, which costs the same and is not
+            # the same kernel. "" for every non-reducing collective.
+            comm_reducer = (str(m.get("comm_reducer") or "")
+                            if is_comm and comm_op in ("all_reduce",
+                                                       "reduce_scatter")
+                            else "")
             # The payload as the emitter built it, one instance's, as the
             # walk's law.
             law_m = (law_comm_meta.values.get(uid) or {}
@@ -1637,7 +1645,8 @@ def compute_per_op_timing(
             facts = {"count_per_step": cnt, "act_dtype": adt_name, "is_comm": is_comm,
                      "comm_op": comm_op, "comm_world": comm_world,
                      "comm_base_stride": comm_base_stride,
-                     "comm_route_fanout": comm_route_fanout}
+                     "comm_route_fanout": comm_route_fanout,
+                     "comm_reducer": comm_reducer}
             written = law_written.setdefault((uid, converts), {})
             law = written.get("law") or written.setdefault("law", law_columns(build_row_exprs(
                 count=cnt, flops=flops_one, act_in=act_in_one,
@@ -2097,6 +2106,7 @@ def compute_per_op_timing(
                 # collective (a Ulysses CP exchange is flat, and that is a
                 # fact about it rather than a missing one).
                 "comm_route_fanout": comm_route_fanout,
+                "comm_reducer": comm_reducer,
                 "comm_collective_in_shape": (
                     [int(v) for v in m.get("collective_in_shape") or []]
                     if is_comm else []

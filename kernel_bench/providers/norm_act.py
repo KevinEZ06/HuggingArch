@@ -840,6 +840,7 @@ _register_unary("rmsnorm_unscaled", "torch_rmsnorm_unscaled",
                 lambda torch, F: lambda x: x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)
                                                            + 1e-6))
 _register_unary("sum_reduce", "torch_sum_reduce", lambda torch, F: lambda x: x.sum(-2))
+_register_unary("max_reduce", "torch_max_reduce", lambda torch, F: lambda x: x.amax(-2))
 _register_unary("normalize_sum_one", "torch_normalize_sum_one",
                 lambda torch, F: lambda x: x / (x.sum(-1, keepdim=True) + 1e-6))
 

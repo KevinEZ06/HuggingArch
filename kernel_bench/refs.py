@@ -4022,6 +4022,12 @@ def _sum_reduce_reference(inputs: Dict[str, Any]) -> Any:
     return inputs["x"].float().sum(-2)
 
 
+def _max_reduce_reference(inputs: Dict[str, Any]) -> Any:
+    # The same walk as the sum over the same middle axis, a compare
+    # instead of an add.
+    return inputs["x"].float().amax(-2)
+
+
 def _normalize_sum_one_reference(inputs: Dict[str, Any]) -> Any:
     x = inputs["x"].float()
     return x / (x.sum(-1, keepdim=True) + 1e-6)
@@ -4066,6 +4072,7 @@ register_ref("scale_const", RefSpec(_unary_inputs, _scale_const_reference))
 register_ref("rmsnorm_unscaled",
              RefSpec(_unary_inputs, _rmsnorm_unscaled_reference))
 register_ref("sum_reduce", RefSpec(_unary_inputs, _sum_reduce_reference))
+register_ref("max_reduce", RefSpec(_unary_inputs, _max_reduce_reference))
 register_ref("normalize_sum_one",
              RefSpec(_unary_inputs, _normalize_sum_one_reference))
 def _fused_inv_rope_inputs(inv: Invocation, device: str, gen: Any) -> Dict[str, Any]:

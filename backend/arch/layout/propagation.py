@@ -1205,8 +1205,15 @@ class LayoutPropagation(Rule):
         A plan-owned or unregistered statistic has no generic accumulator
         and must be handled by its execution plan.
         """
-        if not isinstance(axis, Replicated) and \
-                not use.admits_deferred_reduction:
+        if isinstance(axis, Replicated):
+            # Every rank already holds the whole axis: no debt, and the
+            # statistic never reaches the transfer matrix. Answered before
+            # the registration gate so that a contraction over a statistic
+            # with no registered accumulator — one an execution plan owns —
+            # stays free here instead of being refused for a reducer it
+            # does not need.
+            return None
+        if not use.admits_deferred_reduction:
             raise NotImplementedError(
                 f"{node.display_path}: sharded {what} is owned by "
                 f"execution plan {use.plan or '<none>'} / statistic "

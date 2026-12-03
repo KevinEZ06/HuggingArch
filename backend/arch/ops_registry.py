@@ -1945,11 +1945,15 @@ register_op(OpSpec("max_reduce",
     flops_fn=lambda d: d["B"] * d["s_ctx"] * d["in"],
     params_fn=_zero,
     shape_in=("B", "s_ctx", "in"),
-    # The per-head frame: MSA2 reduces the index-head axis of a
-    # [B, n_indexer_heads, s_query, n_blocks] score, not a last axis.
-    alt_shape_in=(("B", "n_heads", "s_ctx", "in"),),
     shape_out=("B", "s_ctx"),
-    # Drops the reduced axis (default last). Honors node.axis.
+    # Drops the reduced axis (default last). Honors node.axis. Declared
+    # at the canonical rank only, as `sum_reduce` is: the axis drop is
+    # rank-polymorphic, so a per-head caller (MSA2 reduces the index-head
+    # axis of a [B, n_indexer_heads, s_query, n_blocks] score with
+    # `axis: 1`, exactly as `csa2_index_score` sums it) arrives at rank 4
+    # and the explicit shape rule drops its named axis. An `alt_shape_in`
+    # for that frame would promise a rank-4 output this rank-2
+    # `shape_out` does not describe.
     shape_kind="explicit",
     formula="y = maxᵢ x[..., i]",
     description="Reduction maximum along a dim (default last).",

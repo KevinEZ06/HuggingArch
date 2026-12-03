@@ -35,6 +35,14 @@ GOLDEN = Path(__file__).resolve().parents[2] / "golden" / "payload_fields.json"
 
 #: Paths the payload gained on purpose: `{path: why}`.
 ADDED = {
+    "per_op_timing[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "per_op_timing_decode[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "phases.prefill.flops_by_module[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "phases.decode.flops_by_module[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
     "per_op_timing[*].operand_ports":
         "the ports of its plan each operand of a fused launch fills "
         "(`FusedNode.operand_ports`, None for a primitive op or a collective's "
