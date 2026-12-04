@@ -631,6 +631,61 @@ counts by reuse kind, environments vs. domain classes, storage, the first
 and last landing drawings, peak RSS — and the landing time measured apart
 from the walks the landing card needs before any scheduling change.
 
+**Cold warm, measured (item 6, 2026-12-04).** One full `warm_caches` of the
+63-model corpus on 12 workers, from empty caches:
+Gallery walks 3 h 24 m (189 of 189 environment bundles), Scaling walks
+1 h 56 m (315 of 315), the view chains 33 m 43 s, and the sweeps stage
+stopped by hand at 50 of 63. The landing card's first drawing lands 5 h 31 m
+in and its last at 5 h 42 m, while that card draws all 63 models in
+11 m 12 s: the view chains wait behind every walk. Nothing is changed for
+it — the warm runs offline and production installs the artifact, so those
+hours are release wall-clock, not a user's latency — but **5 h 31 m is the
+floor on a hot fix**: every engine-hash change invalidates the pool, and
+nothing can be published before a warm of that length.
+
+Reuse is near its floor: one model's 34 layouts over 3 environments walk
+40 times, not 102 — 1.18 walks a layout against a floor of 1.0. What is
+left to measure is not the reuse rate but the point set: of 10251 layouts
+held, a Gallery view draws 8487, and the other 1764 are the ladder's; that
+83% is a count, not a cost, until each of those 1764 is sorted into "needs
+its own walk" and "is a point on a walk already taken". The second thing to
+measure is walks against content buckets (`contentDigest`): where the
+buckets are fewer than the walks, some recorded dependency refuses a card
+whose rows it does not change, and that is a locatable defect rather than a
+budget. Both are computable from the bundles item 6 already wrote.
+
+**What a release keeps of the pool.** A release ships the bundles its code
+can READ — the environment bundles whose manifest is this schema's and out
+of which some record answers, plus the content those records link
+(`ServingLawPool.liveKeys`) — and the release box then deletes the rest
+(`prune`, run after the publish and the verify: the publish filters for
+itself, so pruning is the box's disk and no part of making a release).
+
+The judge is the reader, not the manifest. A manifest states the record
+schema and the producer's facts, and neither moves with the ENGINE version,
+while a record answers only the code that computed it. So an earlier
+engine's bundle has a valid manifest and not one readable record: judged by
+the manifest alone it shipped whole while the content it linked — which no
+record of it could name — was pruned beside it. The oracle for this goes
+through a reader rather than the directory: install the archive and read
+every record of every shipped bundle back.
+
+One follow-up the reviews recorded and this work has not done:
+
+* `ServingLawPool.prune` refuses only when nothing is live, which makes "is
+  anything live" the proxy for "did the warm finish" — and `warm_caches`
+  exits 0 when any model succeeded. Moving the prune after the publish
+  bounds the damage to the release box's own disk (the previous engine
+  version's bundles, local only — production pulls its own version's
+  artifact, and a published version is restored by pinning
+  `HA_SOL_POOL_ARTIFACT` and pulling, not by warming again). The rule
+  should still read the warm's own declared coverage per engine version,
+  which `prune`'s refusal, `publish`'s live set and `release.py verify()`
+  would then all read instead of a directory predicate.
+* `MemoryBackend._grown` is consumed at `put`. A tier is within budget as
+  of its last put; a long-lived server puts least often, so that is where
+  uncounted growth would show first.
+
 **Oracle.** A class record that points at another class's content bundle
 yields, through every reader (Gallery restamp, Scaling projection, measure
 lookup), what that class's own fresh walk yields — field for field, for a

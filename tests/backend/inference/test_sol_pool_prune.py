@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from backend.code_trace.provider import recording
 from backend.inference.sol_data import (ServingLawPool, ServingWalkFacts,
                                         walkRecordSchema)
+from backend.sol_pool_artifact import _expand_traces
 from backend.inference.sol_pool import SolPool
 from backend.measure.scope import of_walk
 
@@ -38,11 +39,17 @@ def pool(tmp_path):
     bare = SolPool(tmp_path)
     content, orphan = _identity("domain:a"), _identity("domain:b")
     current, stale = _identity("cc=90"), _identity("old-class")
+    # The shapes the pool itself writes (`ServingLawPool._linked`): a
+    # content record holds the law under "walk", an environment record
+    # links it and holds that environment's card facts.
+    law = {"parallel": {}, "walk": {"schema": walkRecordSchema,
+                                    "phases": {}}}
+    link = {"parallel": {}, "link": content.key,
+            "cards": {"capacity": [{"gpu_sku": "H100-SXM"}]}}
     with recording():
-        assert bare.write(content, [("law", {"phases": {}})])
-        assert bare.write(orphan, [("law", {"phases": {}})])
-        assert bare.write(current, [("law", {"parallel": {},
-                                             "link": content.key})],
+        assert bare.write(content, [("law", law)])
+        assert bare.write(orphan, [("law", law)])
+        assert bare.write(current, [("law", link)],
                           metadata=_metadata(walkRecordSchema))
         assert bare.write(stale, [("law", {"parallel": {}})],
                           metadata=_metadata("serving-law-v9"))
@@ -76,6 +83,28 @@ def test_prune_is_refused_before_this_code_has_warmed(tmp_path):
     assert list(Path(tmp_path).glob("*/*"))
 
 
+def test_a_bundle_no_record_reads_out_of_is_not_live(pool, monkeypatch):
+    """An earlier ENGINE version's bundle: its manifest is this schema's
+    (the manifest states the record schema and the producer's facts, and
+    neither moves with the engine) while its records answer only the code
+    that computed them (`SolPool.record`). Live by the manifest alone it
+    would ship whole, with the content it links pruned beside it — because
+    no record of it could name that content. The reader is the judge."""
+    laws, keys = pool
+    stale = _identity("cc=100")
+    with recording():
+        assert laws.pool.write(
+            stale, [("law", {"parallel": {}, "link": keys["content"]})],
+            metadata=_metadata(walkRecordSchema))
+        assert stale.key in laws.liveKeys()
+        # Every record of it reads as a miss, as a changed trace makes it.
+        monkeypatch.setattr(
+            laws.pool, "records",
+            lambda key: iter(()) if key == stale.key else [])
+        live = laws.liveKeys()
+    assert stale.key not in live, "a bundle nothing reads out of was live"
+
+
 def test_publish_ships_only_live_bundles(pool, tmp_path):
     import tarfile
 
@@ -89,3 +118,17 @@ def test_publish_ships_only_live_bundles(pool, tmp_path):
         shipped = {Path(name).parts[2] for name in tar.getnames()
                    if len(Path(name).parts) > 2}
     assert shipped == {keys["current"], keys["content"]}
+    # Oracle, by the reader rather than the directory: install the archive
+    # and every record of every shipped bundle reads back.
+    installed = tmp_path / "installed"
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(installed, filter="data")
+    _expand_traces(installed / "sol")
+    there = ServingLawPool(SolPool(installed / "sol"))
+    with recording():
+        for key in there.pool.bundleKeys():
+            ids = there.pool.recordIds(key) or ()
+            assert ids, f"{key}: shipped with no record"
+            for recordId in ids:
+                assert there.record(key, recordId) is not None, (
+                    f"{key}/{recordId}: shipped and unreadable")

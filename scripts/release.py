@@ -3,10 +3,11 @@
 
 A release is not a sequence of facts remembered by an operator.  It is:
 
-1. warm the local release caches, then delete the SOL bundles this code
-   does not read (`scripts/prune_sol_pool.py`);
+1. warm the local release caches;
 2. publish the three immutable Supabase artifacts;
-3. verify the indexes this deployment will read;
+3. verify the indexes this deployment will read, then delete the SOL
+   bundles this code does not read (`scripts/prune_sol_pool.py`: the
+   release is already published, this is the box's disk);
 4. push ``HEAD`` to ``main`` and wait for the tests -> release gate;
 5. wait for the self-hosted host to deploy it (it pulls main once the gate
    passed) and let the public content smoke fail the release.
@@ -107,10 +108,6 @@ def prepare(workers: int) -> None:
     _run([sys.executable, "-m", "backend.warm_caches",
           "--workers", str(workers), "--nice", "0"], mode=mode,
          env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
-    # The warm has written this code's bundles: what it does not read goes
-    # (earlier schemas and keys), before the pool is published.
-    _run([sys.executable, "scripts/prune_sol_pool.py",
-          "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_sol_pool.py",
           "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_gallery_cache.py",
@@ -118,6 +115,14 @@ def prepare(workers: int) -> None:
     _run([sys.executable, "scripts/publish_sweep_cache.py",
           "--cache-dir", str(sweep)], mode=mode)
     verify()
+    # Last, and only for this box's disk: `publish` already ships the live
+    # bundles alone (`ServingLawPool.liveKeys`), so pruning is no part of
+    # making a release — it is what the release box keeps afterwards. Before
+    # the publish it would have deleted the previous generation's bundles on
+    # the way to publishing a pool this warm had not finished (`warm_caches`
+    # exits 0 when any model succeeded), with nothing between.
+    _run([sys.executable, "scripts/prune_sol_pool.py",
+          "--pool-dir", str(sol)], mode=mode)
 
 
 def verify() -> None:

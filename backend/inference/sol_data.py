@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
-import shutil
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -486,21 +484,32 @@ class ServingLawPool:
     def liveKeys(self) -> set[str]:
         """The bundles a reader of this code can reach: every environment
         bundle whose manifest is the current canonical walk record
-        (`walkManifestIsValid`) and every content bundle one of its records
-        links to. Anything else in the directory is an earlier schema's, an
-        earlier key's, or a link no current record names: no reader asks for
-        it, and an artifact of the pool need not carry it
-        (`scripts/publish_sol_pool.py`)."""
+        (`walkManifestIsValid`) AND out of which some record reads, plus
+        every content bundle those records link to.
+
+        Both halves are needed, and the second is the one a directory
+        predicate cannot answer. A manifest states the record schema and
+        the producer's facts, neither of which moves with the ENGINE
+        version, while a record is answered only to the code that computed
+        it (`SolPool.record`: a trace that went stale reads as a miss). So
+        an earlier engine's bundle has a valid manifest and not one
+        readable record — live by the manifest alone, it would be shipped
+        whole while the content it links, which no record could name, was
+        pruned beside it. The reader is the judge of what a reader can
+        reach."""
         live: set[str] = set()
-        for manifest in sorted(pathlib.Path(self.root).glob("*/*/manifest.json")):
-            key = manifest.parent.name
-            # A bundle being swapped in sits beside its key (`<key>.<pid>…`).
-            if "." in key or not walkManifestIsValid(self.pool.manifest(key)):
+        for key in self.pool.bundleKeys():
+            if not walkManifestIsValid(self.pool.manifest(key)):
                 continue
-            live.add(key)
+            linked: set[str] = set()
+            read = False
             for _recordId, value in self.pool.records(key):
+                read = True
                 if isinstance(value, dict) and value.get("link"):
-                    live.add(value["link"])
+                    linked.add(value["link"])
+            if read:
+                live.add(key)
+                live |= linked
         return live
 
     def prune(self) -> tuple[int, int]:
@@ -512,12 +521,8 @@ class ServingLawPool:
             raise ValueError(
                 f"no current bundle under {self.root}: warm this code first, "
                 "then prune what it does not read")
-        removed = 0
-        for directory in sorted(pathlib.Path(self.root).glob("*/*")):
-            key = directory.name
-            if directory.is_dir() and "." not in key and key not in live:
-                shutil.rmtree(directory)
-                removed += 1
+        removed = sum(int(self.pool.delete(key))
+                      for key in self.pool.bundleKeys() if key not in live)
         return len(live), removed
 
 

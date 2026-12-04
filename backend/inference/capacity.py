@@ -40,6 +40,7 @@ from backend.arch.eval.domain import AnotherWalk, WalkDomain, first_right
 from backend.arch.eval.transforms import Workload
 from backend.arch.layout.stages import StagePlacement
 from backend.arch.loader import get_default_loader
+from backend.measure.cache import per_job
 
 from .activation_peak import estimated_max_fraction
 from .assumptions import deployment_assumptions
@@ -3338,10 +3339,24 @@ def _capacity_fields(p: _CapacityPreparation, _c: "CapacityCeilings",
 #: 1.14s a call, and 15 SKUs on 5 environments pay it at most 5 times, not 15.
 #: The registry is an LRU, not an unbounded dict: a warm touches every model,
 #: and overlays for models already finished are garbage, not reusable state.
-#: 64 entries cover a model's live phase/context/config working set.
+#: 64 entries cover a model's live phase/context/config working set — and
+#: nothing beyond it: the entries are ~28MB each (measured over one
+#: Qwen3-30B-A3B model-level sweep: 60 keys, 1.65GB), so a warm worker sits
+#: at that 1.8GB on top of its walk families until its job ends. It is
+#: therefore declared as one job's state (`cache.per_job`): the warm drops
+#: it between jobs, the server keeps it.
 _KEPT_OVERLAYS: "OrderedDict[Tuple, Any]" = OrderedDict()
 _KEPT_OVERLAYS_MAX = 64
 _KEPT_OVERLAYS_LOCK = threading.RLock()
+
+
+def _forget_kept_overlays() -> None:
+    """Drop every kept overlay walk (`per_job`)."""
+    with _KEPT_OVERLAYS_LOCK:
+        _KEPT_OVERLAYS.clear()
+
+
+per_job(_forget_kept_overlays)
 
 
 def _remember_kept_overlay(key: Tuple, walk: Any) -> None:

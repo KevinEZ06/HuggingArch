@@ -97,20 +97,27 @@ def test_deep_size_of_counts_working_objects_and_memory_backend_uses_it():
     assert be.get("huge") is None and be.get("other") is not None
 
 
-def test_memory_backend_reaccounts_a_value_that_grew_after_it_was_stored():
+def test_memory_backend_charges_a_value_that_grew_after_it_was_stored():
+    """A value that grew is charged what it grew to — at the next decision
+    this tier makes, not where it grew: measuring an object graph is the
+    expensive half of a walk (`resize`). One that no longer fits does not
+    stay; one that still fits is charged its new size."""
     value = {"payload": bytearray(100)}
-    be = MemoryBackend(max_bytes=deep_size_of(value) * 2,
+    be = MemoryBackend(max_bytes=deep_size_of(value) * 4,
                        size_of=deep_size_of)
     be.put("k", value)
     value["payload"] = bytearray(100_000)
-    assert not be.resize("k", value)
-    assert be.get("k") is None
+    be.resize("k", value)
+    assert be.get("k") is value          # still held: nothing decided yet
+    be.put("trigger", {"payload": bytearray(10)})
+    assert be.get("k") is None, "a value grown past the budget was kept"
     small = {"payload": bytearray(100)}
     be.put("small", small)
     small["other"] = bytearray(50)
-    assert be.resize("small", small)
+    be.resize("small", small)
+    be.put("another", {"payload": bytearray(10)})
     assert be.get("small") is small
-    assert be._bytes == deep_size_of(small)
+    assert be._sizes["small"] == deep_size_of(small)
 
 
 def test_a_promoted_value_is_sized_by_its_file_not_serialised_again(tmp_path, monkeypatch):

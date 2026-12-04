@@ -21,14 +21,15 @@ symbolic walk without being forced to expose the same row subset.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import threading
-from typing import (Any, Callable, Dict, FrozenSet, Mapping,
+from typing import (Any, Callable, FrozenSet, Mapping,
                    Optional, Tuple)
 
 from backend.code_trace.provider import Growing, provider
 from backend.fingerprint import data_version
-from backend.measure.cache import (KeyedCache, MemoryBackend,
+from backend.measure.cache import (KeyedCache, MemoryBackend, per_job,
                                         deep_size_of, reachable_ids)
 from backend.measure.scope import make_key
 
@@ -71,13 +72,15 @@ class SharedWalkCells:
     def reader(self, name: str, build: Callable[[], Any]) -> Any:
         """A named projection of this one walk family, built once."""
         with self._lock:
-            if name not in self._readers:
+            built = name not in self._readers
+            if built:
                 self._readers[name] = build()
             reader = self._readers[name]
-        # The reader may have walked and attached state to `cells`; the cache
-        # sized this entry before that lazy work existed. Re-account it once
-        # per completed reader build through the same byte budget.
-        self.account()
+        # The family grows when a reader is BUILT — it walked and attached
+        # state to `cells` that the cache sized this entry before. A read of
+        # a reader already built grows nothing, so it re-accounts nothing.
+        if built:
+            self.account()
         return reader
 
     def account(self) -> bool:
@@ -101,7 +104,20 @@ class SharedWalkCells:
 #: objects again — the accounting must not outweigh what it accounts for.
 #: `data_version` is the same content fingerprint the family key already
 #: names the spec by, measured at ~1ms.
-_SPEC_IDS: Dict[str, Tuple[Any, FrozenSet[int]]] = {}
+#: Bounded, and not only by the job it belongs to: the warm drops it
+#: between jobs (`per_job`) but a server installs no such hook, and one
+#: entry holds its model's whole spec (~19MB). A spec is reached by the
+#: families of one model, which a reader asks for together, so the few most
+#: recently asked cover the working set; the cap is the declared upper
+#: bound a lifetime alone does not give.
+_SPEC_IDS_MAX = 8
+_SPEC_IDS: "OrderedDict[str, Tuple[Any, FrozenSet[int]]]" = OrderedDict()
+#: One lock over get / insert / move / evict: `MemoryBackend` calls
+#: `size_of` outside its own lock, so two threads measure families at once
+#: and a `move_to_end` beside another thread's `popitem` would raise in the
+#: middle of the memory accounting. `_KEPT_OVERLAYS` holds its own the same
+#: way.
+_SPEC_IDS_LOCK = threading.RLock()
 
 
 def _family_size(entry: Any) -> int:
@@ -110,11 +126,21 @@ def _family_size(entry: Any) -> int:
     if resolved is None:
         return deep_size_of(entry)
     version = data_version(resolved)
-    held = _SPEC_IDS.get(version)
+    with _SPEC_IDS_LOCK:
+        held = _SPEC_IDS.get(version)
+        if held is not None:
+            _SPEC_IDS.move_to_end(version)
     if held is None:
         # The spec is held beside its ids: an id in the memo names this
-        # very object, whatever else equal content later replaces it.
-        _SPEC_IDS[version] = held = (resolved, reachable_ids(resolved))
+        # very object, whatever else equal content later replaces it. Walked
+        # outside the lock — it is the expensive half — and the loser of a
+        # race holds an equal answer, so either may stand.
+        held = (resolved, reachable_ids(resolved))
+        with _SPEC_IDS_LOCK:
+            _SPEC_IDS[version] = held
+            _SPEC_IDS.move_to_end(version)
+            while len(_SPEC_IDS) > _SPEC_IDS_MAX:
+                _SPEC_IDS.popitem(last=False)   # the least recently asked
     return deep_size_of(entry, ignore=held[1])
 
 
@@ -134,6 +160,20 @@ WALK_CELLS = KeyedCache(
                   max_bytes=WALK_CELLS_MEMORY_BYTES,
                   size_of=_family_size),
     single_flight=True)
+# Both registries are one job's model's: the families it walked, and the
+# spec whose objects they share (`per_job`, dropped between a warm worker's
+# jobs). A held spec is ~19MB and nothing but its own model's families reads
+# it.
+def _forget_spec_ids() -> None:
+    """Drop every held spec and its ids (`per_job`)."""
+    with _SPEC_IDS_LOCK:
+        _SPEC_IDS.clear()
+
+
+# Each registry declares the clear of what THIS PROCESS holds
+# (`clear_local`, never `clear`: the shared tier is every process's).
+per_job(WALK_CELLS.clear_local)
+per_job(_forget_spec_ids)
 
 
 def shared_walk_cells(resolved: Any, parallel: Any, precision: Any, *,

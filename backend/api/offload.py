@@ -91,14 +91,22 @@ def clear_offline_worker_caches() -> None:
     """Drop a warm worker's model-sized derivation registries.
 
     One job has finished; the next job is another model. The shared SOL pool
-    and the answer caches are the durable facts, so the in-process walk
-    registry is not reuse the next job needs — kept, it is the several-GB RSS
-    growth that eventually OOMs a 12-worker warm. The server never installs
-    this hook: its workers keep the memoisation requests reuse.
-    """
-    from backend.inference.walk_registry import WALK_CELLS
+    and the answer caches are the durable facts, so a registry of the job's
+    own derivations is not reuse the next job needs — kept, it is the
+    several-GB RSS growth that eventually OOMs a 12-worker warm. The server
+    never installs this hook: its workers keep the memoisation requests
+    reuse, and what they keep is bounded where it is declared (the walk
+    families by bytes, the overlays and the spec ids by count).
 
-    WALK_CELLS.clear()
+    Which registries those are is each registry's own declaration
+    (`measure.cache.per_job`, read here by `clear_per_job`), not a list of
+    names in this hook: the hook named the walk families alone, while the
+    kept overlay walks beside them (1.8GB a worker) went unnamed and
+    uncleared until a 12-worker warm reached 117.8GB of a 120GiB box.
+    """
+    from backend.measure.cache import clear_per_job
+
+    clear_per_job()
     gc.collect()
 
 # How long one request waits on its work before it answers "still

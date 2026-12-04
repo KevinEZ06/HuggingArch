@@ -257,6 +257,30 @@ class SolPool:
     def manifest(self, key: str) -> Optional[dict[str, Any]]:
         return self._manifest(key)
 
+    def bundleKeys(self) -> tuple[str, ...]:
+        """Every bundle this pool holds. A bundle being swapped in lives
+        beside its key (`_swapIn`: `<key>.<pid>.<thread>.new` / `.old`) and
+        a key itself has no dot, so those are not bundles — the one place
+        that reads the directory's shape, with `delete` and `_directory`. Not `keys`: this is no mapping, and a
+        reader of one record asks `record(key, recordId)`."""
+        return tuple(sorted(
+            path.name for path in self.root.glob("*/*")
+            if path.is_dir() and "." not in path.name
+            and (path / "manifest.json").exists()))
+
+    def delete(self, key: str) -> bool:
+        """Remove one bundle from the directory; whether it was there."""
+        directory = self._directory(key)
+        if not directory.is_dir():
+            return False
+        shutil.rmtree(directory, ignore_errors=True)
+        with self._lock:
+            for cacheKey in [k for k in self._hot if k[0] == key]:
+                del self._hot[cacheKey]
+                del self._hotSizes[cacheKey]
+                del self._hotDigests[cacheKey]
+        return True
+
     def recordIds(self, key: str) -> Optional[tuple[str, ...]]:
         index = self._index(key)
         return None if index is None else tuple(index["order"])
