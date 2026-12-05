@@ -248,18 +248,15 @@ async def ensureSharedWalks(models: list[str] | None,
     """
     representatives = (scaling_walk_cards(gpus) if walk_cards is None
                        else list(walk_cards))
-    return await ensureCardWalks(_scaling_models(models), representatives,
-                                  scaling=True)
+    return await ensureCardWalks(_scaling_models(models), representatives)
 
 
-async def ensureCardWalks(models: list[str], cards: list[str], *,
-                           scaling: bool) -> int:
+async def ensureCardWalks(models: list[str], cards: list[str]) -> int:
     """Every model's canonical bundle on the environment of each of `cards`,
     one model at a time per pool slot, all its bundles together
     (`gallery_frontier.keepSharedWalks`): a layout is walked once for every
     bundle whose cards answer its recorded decisions alike, not once per
     bundle.
-    `scaling` adds the public ladder's layouts (the featured cohort's).
     Returns the bundles kept."""
     wanted = list(dict.fromkeys(models))
     total = len(wanted) * len(cards)
@@ -269,12 +266,23 @@ async def ensureCardWalks(models: list[str], cards: list[str], *,
         async with window:
             print(f"[walks {index}/{len(wanted)}] {model} · "
                   f"{', '.join(cards)}", flush=True)
+            started = time.perf_counter()
+            kept, failure = 0, None
             try:
-                return int(await keepSharedWalks(model, cards,
-                                                 scaling=scaling))
+                kept = int(await keepSharedWalks(model, cards))
             except Exception as e:
+                failure = str(e)
                 print(f"  fail walks {model}: {e}", flush=True)
-                return 0
+            # What this stage cost, per model. The walks are the warm's
+            # largest stage and the only one that logged nothing: its cost
+            # had to be guessed from the start lines of a 12-way queue,
+            # which measures when a model STARTED, not what it cost (one
+            # such guess read Llama-3.2-1B as 62 minutes against a measured
+            # 0.9, 2026-12-05).
+            log_timing("walks", model=model, cards=list(cards), index=index,
+                       bundles=kept, elapsed_s=time.perf_counter() - started,
+                       failure=failure)
+            return kept
 
     answers = await asyncio.gather(*[
         asyncio.create_task(run_model(index, model))
@@ -442,20 +450,26 @@ async def warm_walks_first(gallery_gpus: list[str], sweep_gpus: list[str] | None
                         models: list[str] | None,
                         model_params: dict[str, int | None], *,
                         scaling: bool) -> tuple[bool, int]:
-    """Every Gallery view and, with `scaling`, every Scaling walk.
+    """Every Gallery view and, with `scaling`, the Scaling series' walks.
 
     The walks come first, one model at a time over all its card
     environments (`ensureCardWalks`): a model's layout is walked once for
     every bundle whose cards answer its recorded decisions alike, and each
     environment's bundle is kept. Every Gallery model's on the Gallery's
-    cards; with `scaling`, the featured cohort's on the Scaling series'
-    cards too, with the public ladder's layouts (`ensureSharedWalks`). Then
+    cards — every bundle holding what every reader of its environment asks
+    for, the public ladder's layouts included
+    (`gallery_frontier._walk_plan`); with `scaling`, the environments only
+    the Scaling series covers (`ensureSharedWalks`, which for the rest is a
+    read). Then
     the views, one chain per environment side by side, ranked in Gallery
     order (`offload.offline_rank`): each reads its environment's kept bundle
     and prices it on its card. Returns
     whether any Gallery view drew a model, and the Scaling walks ensured."""
-    await ensureCardWalks(sorted(iter_snapshot_ids()), list(gallery_gpus),
-                           scaling=False)
+    # Every bundle holds what every reader of its environment asks for
+    # (`gallery_frontier._walk_plan`), so this stage writes the ladder's
+    # layouts too and the Scaling stage below only walks the environments
+    # the Gallery's cards do not cover.
+    await ensureCardWalks(sorted(iter_snapshot_ids()), list(gallery_gpus))
     ensured = await ensureSharedWalks(models, sweep_gpus) if scaling else 0
     chains: dict[Any, list[str]] = {}
     for gpu in gallery_gpus:

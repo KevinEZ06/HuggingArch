@@ -64,7 +64,7 @@ def test_kimi_weight_refusals_keep_their_old_reasons(monkeypatch):
     snapshot_config(MODEL)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     resolved = _resolve_one(MODEL)[1]
-    plan = _walk_plan(resolved, FrontierView("H100-SXM"), scaling=False)
+    plan = _walk_plan(resolved, FrontierView("H100-SXM"))
     layouts = [ParallelConfig.from_dict(value) for value in plan["layouts"]]
     labels = [layout_label(layout) for layout in layouts]
 
@@ -150,7 +150,7 @@ def test_a_draft_weight_refusal_is_not_read_as_capacity_data(monkeypatch):
     snapshot_config(model)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     plan = _walk_plan(
-        _resolve_one(model)[1], FrontierView("H100-SXM"), scaling=False)
+        _resolve_one(model)[1], FrontierView("H100-SXM"))
     layout = next(
         ParallelConfig.from_dict(value) for value in plan["layouts"]
         if layout_label(ParallelConfig.from_dict(value)) == "TP4·EP8·DP2")

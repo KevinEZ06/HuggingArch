@@ -673,8 +673,14 @@ def _restamp(model_id: str, walk: dict, gpu_sku: str,
              view: Optional[FrontierView] = None) -> dict:
     """A model's frontier entry on `gpu_sku` off its environment's bundle
     (one serving-law record per layout any card of the bundle prices): the
-    layouts a frontier on this card prices (`frontier_layouts`), each
-    priced on it (`_restamp_layout`) and folded (`_fold`). No walk."""
+    layouts a Gallery view of this card DRAWS (`viewLayoutsByCard`, the
+    plan's `drawLayouts`), each priced on it (`_restamp_layout`) and folded
+    (`_fold`). No walk.
+
+    Not `layoutsByCard`: that is what the bundle HOLDS, which for a warm's
+    walk is the environment's full set — the ladder's rungs past the
+    Gallery's frontier included. Pricing those into the entry gave the warm
+    and a cold request two different entries under one entry key."""
     walked: Dict[str, dict] = {}
     digests: Dict[str, str] = {}
     for w in walk["layouts"]:
@@ -684,7 +690,7 @@ def _restamp(model_id: str, walk: dict, gpu_sku: str,
                            str(w.get("speculatingDigest",
                                      "unverified-record")))
     layouts = [ParallelConfig.from_dict(p)
-               for p in walk["layoutsByCard"][gpu_sku]]
+               for p in walk["viewLayoutsByCard"][gpu_sku]]
     walk_key = (None if view is None else
                 _Stored(model_id, _resolve_one(model_id)[2]).serving_key(view))
     results = [_restamp_layout(
@@ -1252,6 +1258,9 @@ class _Stored(NamedTuple):
             return False
         perLayout = [walkRecords(walk_key, item["parallel"], item["walk"])
                      for item in walk["layouts"]]
+        # The manifest states the bundle's cards and what a Gallery view
+        # draws; which layouts it HOLDS is the records' own answer.
+        drawnByCard = walk["viewLayoutsByCard"]
         records = [record for layout in perLayout for record in layout]
         wrote = sharedSolPool.write(
             walk_key.identity, records,
@@ -1261,10 +1270,7 @@ class _Stored(NamedTuple):
                     if traces is not None else None),
             metadata={
                 "cards": list(walk["cards"]),
-                "layoutsByCard": walk["layoutsByCard"],
-                # The layouts a Gallery view of each card draws: this walk's
-                # (`_walk_plan` without the ladder).
-                "viewLayoutsByCard": walk["layoutsByCard"],
+                "viewLayoutsByCard": drawnByCard,
                 "contexts": list(GALLERY_SEQ_LENS),
                 "facts": ServingWalkFacts.producer().to_json(),
                 "recordSchema": walkRecordSchema,
@@ -1322,8 +1328,10 @@ class _Stored(NamedTuple):
             layouts.append(record)
         if len(layouts) != len(wanted):
             return None                       # a Gallery layout not kept
-        return {**metadata, "layoutsByCard": galleryLayouts,
-                "layouts": layouts}
+        # Both facts come off the manifest as they are: what the bundle
+        # holds (`layoutsByCard`) and what a view draws
+        # (`viewLayoutsByCard`, which `_restamp` prices).
+        return {**metadata, "layouts": layouts}
 
     def entry_key(self, view: FrontierView) -> str:
         """The entry's: under the constant scope `none` (SOL: no
@@ -1585,7 +1593,7 @@ def _frontier_read(model_id: str, view: FrontierView,
             drawn = stored.drawn(view, core, track)
             return {"drawn": drawn}
         walk = stored.shared_walk(view)
-        if walk is not None and view.gpu_sku in walk["layoutsByCard"]:
+        if walk is not None and view.gpu_sku in walk["viewLayoutsByCard"]:
             return {"drawn": _keep_and_draw(
                 stored, view, _restamp(model_id, walk, view.gpu_sku, view),
                 track)}
@@ -1601,9 +1609,10 @@ def _scalingLayouts(caps: Any, cards: List[str]) -> List[ParallelConfig]:
     """Every layout Scaling's public ladder prices, each once.
 
     The Gallery's frontier ends at 64 GPUs; the Scaling ladder continues to
-    the engine bound in its four canonical modes. Those higher rungs belong to
-    a Scaling warm's bundle. They are not produced for every Gallery model:
-    only the panel's featured cohort reaches past the frontier's 64-GPU bound.
+    the product bound (`sweep_grid.SWEEP_MAX_GPUS`) in its four canonical
+    modes. Every model's bundle holds them — the panel answers for every
+    model and every card of the sheet (`_walk_plan`), so there is no bundle
+    these rungs are no reader of.
     """
     out = list(frontier_layouts_on(caps, cards))
     for mode in ALL_MODES:
@@ -1612,29 +1621,44 @@ def _scalingLayouts(caps: Any, cards: List[str]) -> List[ParallelConfig]:
     return out
 
 
-def _walk_plan(resolved: Any, view: FrontierView, *,
-               scaling: bool = False) -> dict:
-    """What a model's canonical walk for `view` covers: its cards — the view
-    card's environment (`FrontierView.walk_cards`, the walk card first): a
-    bundle states facts for one environment's cards — another environment
-    reads its content only where the walk's recorded decisions are right
-    there (`sol_data.contentDigest`) —, per card the
-    layouts a Gallery frontier on it renders (`frontier_layouts`), and every
-    layout any producer reads — with `scaling`, the public ladder's extra
-    layouts (`_scalingLayouts`)."""
+def _walk_plan(resolved: Any, view: FrontierView) -> dict:
+    """What a model's canonical walk for `view` covers.
+
+    `cards` is the view card's environment (`FrontierView.walk_cards`, the
+    walk card first): a bundle states facts for one environment's cards, and
+    another environment reads its content only where the walk's recorded
+    decisions are right there (`sol_data.contentDigest`).
+
+    `layouts` is every layout a READER OF THIS ENVIRONMENT asks for: the
+    Gallery frontier's (`frontier_layouts_on`) and the public ladder's
+    (`_scalingLayouts`). Both, always — the Scaling panel's series is every
+    card of the sheet (`parallel_sweep.DEFAULT_SWEEP_GPUS`) and the
+    Gallery's cards are a subset of it, so the panel reads every
+    environment there is and no bundle exists that the ladder is no reader
+    of. This used to be a caller's flag: the warm asked for the Gallery's
+    set in its first stage and the ladder's in its second, and the first
+    writer's narrower answer stood — the ladder's layouts were walked and
+    dropped every warm, and the panel's top rungs were computed per request
+    for want of them.
+
+    `viewLayoutsByCard` is the narrower set a GALLERY VIEW draws, which is
+    also what a cold Gallery request walks: a request pays for the page it
+    answers, never for the ladder, and the bundle it writes is grown by the
+    warm (`sol_pool.SolPool.write`)."""
     cards = view.walk_cards()
     caps = sweep_caps({}, resolved=resolved)
     frontierByCard = {
         sku: [cfg.to_dict() for cfg in frontier_layouts(caps, sku)]
         for sku in cards
     }
-    layouts = (_scalingLayouts(caps, cards) if scaling
-               else frontier_layouts_on(caps, cards))
+    drawn = [cfg.to_dict() for cfg in frontier_layouts_on(caps, cards)]
+    layouts = [cfg.to_dict() for cfg in _scalingLayouts(caps, cards)]
     return {"cards": cards,
-            "layoutsByCard": {sku: [cfg.to_dict() for cfg in layouts]
-                              for sku in cards},
+            "layoutsByCard": {sku: layouts for sku in cards},
+            "viewLayoutsByCard": {sku: drawn for sku in cards},
             "galleryLayoutsByCard": frontierByCard,
-            "layouts": [cfg.to_dict() for cfg in layouts]}
+            "layouts": layouts,
+            "drawLayouts": drawn}
 
 
 def _keep_and_draw(stored: _Stored, view: FrontierView, entry: dict,
@@ -1646,7 +1670,7 @@ def _keep_and_draw(stored: _Stored, view: FrontierView, entry: dict,
 
 
 def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
-                     results: List[dict],
+                     results: List[dict], layouts: List[dict],
                      track: Optional[Track] = None,
                      traces: Optional[List[Any]] = None) -> dict:
     """A model's layout laws (`_layout_law`, one per layout of `plan`) as its
@@ -1663,8 +1687,19 @@ def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
 
     It takes `results` over: once kept and priced, the walks are released,
     so the job draws holding the entry alone."""
-    walk = {**plan, "layouts": [{"parallel": p, "walk": r} for p, r in
-                                zip(plan["layouts"], results, strict=True)]}
+    # `layouts` answers ONE question: which layouts this caller walked, so
+    # its `results` pair up and the bundle holds those records. What a view
+    # DRAWS is the plan's to say (`drawLayouts` / `viewLayoutsByCard`) —
+    # with both read off the walked set, the warm (which walks the
+    # environment's full set) and a cold request (which walks what the page
+    # shows) built two different entries under one entry key, the warm's
+    # carrying the ladder's rungs past the Gallery's 64-GPU frontier.
+    walked = list(layouts)
+    walk = {**plan,
+            "layoutsByCard": {sku: walked for sku in plan["cards"]},
+            "viewLayoutsByCard": plan["viewLayoutsByCard"],
+            "layouts": [{"parallel": p, "walk": r} for p, r in
+                        zip(walked, results, strict=True)]}
     stored = _Stored(model_id, _resolve_one(model_id)[2])
     stored.keep_walk(view, walk, traces)
     entry = _restamp(model_id, walk, view.gpu_sku, view)
@@ -1752,13 +1787,12 @@ async def keepSharedWalk(model_id: str, gpu_sku: str) -> bool:
     return bool(await keepSharedWalks(model_id, [gpu_sku]))
 
 
-async def keepSharedWalks(model_id: str, gpu_skus: List[str], *,
-                          scaling: bool = True) -> int:
+async def keepSharedWalks(model_id: str, gpu_skus: List[str]) -> int:
     """`_keptSharedWalks` as one recorded computation
     (`code_trace.provider.recording`): the bundles of the environments of
     `gpu_skus` kept, how many of them are."""
     with recording():
-        return await _keptSharedWalks(model_id, gpu_skus, scaling=scaling)
+        return await _keptSharedWalks(model_id, gpu_skus)
 
 
 class _CardBundle:
@@ -1767,7 +1801,7 @@ class _CardBundle:
     records it already holds and the ones each layout needs."""
 
     def __init__(self, model_id: str, gpu_sku: str, resolved: Any,
-                 version: str, *, scaling: bool) -> None:
+                 version: str) -> None:
         self.view = FrontierView(gpu_sku)
         self.walk_key = _Stored(model_id, version).serving_key(self.view)
         self.bundle_key = self.walk_key.identity.key
@@ -1775,10 +1809,9 @@ class _CardBundle:
         # Every layout a reader of the bundle asks: the Gallery's, and with
         # `scaling` the public ladder's past it (`_scalingLayouts`, the
         # featured cohort's).
-        self.plan = _walk_plan(resolved, self.view, scaling=scaling)
+        self.plan = _walk_plan(resolved, self.view)
         # The layouts a Gallery view of each card draws (`shared_walk`).
-        self.viewLayoutsByCard = _walk_plan(
-            resolved, self.view)["layoutsByCard"]
+        self.viewLayoutsByCard = self.plan["viewLayoutsByCard"]
         self.stepKeys = [StepLawKey.of_layout(self.walk_key, layout)
                          for layout in self.plan["layouts"]]
         # A Gallery layout keeps its speculating walk beside plain decode's
@@ -1812,14 +1845,11 @@ class _CardBundle:
                     self.existing[name] = record
                     self.traces[name] = sharedSolPool.recordTrace(
                         self.bundle_key, name)
-        published = {
-            StepLawKey.of_layout(self.walk_key, layout).record_name
-            for layouts in ((sharedSolPool.manifest(self.bundle_key).get(
-                "metadata") or {}).get("layoutsByCard") or {}).values()
-            for layout in layouts
-        } if self.valid else set()
-        self.complete = (self.valid and len(self.existing) == len(wanted)
-                         and set(self.namesOf) <= published)
+        # Which layouts a bundle holds is the RECORDS' answer (`_kept` read
+        # every one this plan names), not a second table beside them: the
+        # manifest used to publish a layout list that a narrower writer
+        # could shrink while `SolPool.write` kept the records themselves.
+        self.complete = (self.valid and len(self.existing) == len(wanted))
         self.computed: Dict[str, List[Tuple[str, Any]]] = {}
 
     def _kept(self, name: str) -> Optional[dict]:
@@ -1869,7 +1899,6 @@ class _CardBundle:
             traces=self.traces,
             metadata={
                 "cards": list(self.plan["cards"]),
-                "layoutsByCard": self.plan["layoutsByCard"],
                 "viewLayoutsByCard": self.viewLayoutsByCard,
                 "contexts": list(GALLERY_SEQ_LENS),
                 "facts": ServingWalkFacts.producer().to_json(),
@@ -1983,8 +2012,7 @@ def _withViews(bundle: str, name: str, law: Mapping[str, Any]
     return joinMeasureViews(law, views)
 
 
-async def _keptSharedWalks(model_id: str, gpu_skus: List[str], *,
-                           scaling: bool = True) -> int:
+async def _keptSharedWalks(model_id: str, gpu_skus: List[str]) -> int:
     """The canonical bundles of the environments of `gpu_skus` for a model,
     kept.
 
@@ -1999,8 +2027,7 @@ async def _keptSharedWalks(model_id: str, gpu_skus: List[str], *,
         return 0
     bundles: Dict[str, _CardBundle] = {}
     for sku in gpu_skus:
-        bundle = _CardBundle(model_id, sku, resolved, version,
-                              scaling=scaling)
+        bundle = _CardBundle(model_id, sku, resolved, version)
         bundles.setdefault(bundle.bundle_key, bundle)
     pending = [bundle for bundle in bundles.values() if not bundle.complete]
     byLayout: Dict[str, List[Tuple[_CardBundle, bool]]] = {}
@@ -2086,15 +2113,18 @@ async def _compute_frontier(model_id: str, view: FrontierView,
     own = _Stored(model_id, version).serving_key(view) if version else None
     siblings = ([] if own is None else
                 _siblingBundles(model_id, version, {own.identity.key}))
+    # What the page draws; the ladder's rungs are the warm's to keep
+    # (`_walk_plan`), and this bundle is grown rather than replaced.
+    drawn = plan["drawLayouts"]
     recorded = await map_off_loop(
         functools.partial(run_recorded, None, _layoutLawsOnCards),
         [(model_id, [(plan["cards"], True)], float(view.gpu_memory_fraction),
           _GALLERY_PRECISION.canonical(), p, siblings)
-         for p in plan["layouts"]], name=model_id)
+         for p in drawn], name=model_id)
     results = [value for (value,), _trace in recorded]
     traces = [trace for _value, trace in recorded]
     return await run_ranked(_finish_frontier, model_id, view, plan, results,
-                            track, traces, name=model_id)
+                            drawn, track, traces, name=model_id)
 
 
 async def build_frontier(view: FrontierView,
@@ -2317,8 +2347,10 @@ async def warm_frontier(view: FrontierView,
         try:
             finish_started = time.perf_counter()
             out = await run_ranked(
+                # The warm walks the environment's full set, the queue
+                # above included (`_warm_layout_works`).
                 _finish_frontier, model_id, view, plan, answers,
-                track, traces, name=model_id)
+                plan["layouts"], track, traces, name=model_id)
             finish_elapsed = time.perf_counter() - finish_started
             nonlocal models_done
             models_done += 1

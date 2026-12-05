@@ -58,7 +58,7 @@ def _walk_calls(monkeypatch):
         calls.append(list(walk_cards or []))
         return len(walk_cards or [])
 
-    async def fake_card_walks(models, cards, *, scaling):
+    async def fake_card_walks(models, cards):
         return len(cards)
 
     monkeypatch.setattr(warm, "ensureSharedWalks", fake_walks)
@@ -337,8 +337,8 @@ def test_a_models_walks_come_first_then_each_environment_reads_them(
         events.append(("view", view.gpu_sku))
         return _OK
 
-    async def fake_card_walks(models, cards, *, scaling):
-        events.append(("card walks", tuple(cards), scaling))
+    async def fake_card_walks(models, cards):
+        events.append(("card walks", tuple(cards)))
         return len(cards)
 
     async def fake_walks(models, gpus, walk_cards=None):
@@ -356,7 +356,7 @@ def test_a_models_walks_come_first_then_each_environment_reads_them(
     assert warm.main([]) == 0
     from backend.inference.card import Card
     gallery = warm._gallery_gpus()
-    assert events[0] == ("card walks", tuple(gallery), False)
+    assert events[0] == ("card walks", tuple(gallery))
     assert events[1] == ("walks", tuple(warm.scaling_walk_cards(None)))
     views = [gpu for kind, gpu, *_ in events if kind == "view"]
     assert views[0] == GALLERY_LANDING_GPU

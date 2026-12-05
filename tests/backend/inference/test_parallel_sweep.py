@@ -55,10 +55,19 @@ class TestConfigEnumeration(unittest.TestCase):
                 self.assertEqual(cfg.dp_replicas, 1)
 
     def test_ep_modes_cap_at_num_experts(self):
-        # E=256 → DP-EP X tops out at 256.
-        xs = [x for x, _ in parallel_configs_for_mode("dp_ep", self.dims)]
-        self.assertEqual(max(xs), 256)
-        self.assertTrue(all(x <= 256 for x in xs))
+        """The expert copies cap the EP ladder, below the enumeration bound.
+
+        Stated on a pool SMALLER than `SWEEP_MAX_GPUS`: with 256 copies and
+        a bound of 128 the bound is what bites first, and the test would
+        pass while reading nothing about experts."""
+        copies = SWEEP_MAX_GPUS // 2
+        caps = SweepCaps(moe_enabled=True, moe_pools=(_Pool(copies),))
+        xs = [x for x, _ in parallel_configs_for_mode("dp_ep", caps)]
+        self.assertEqual(max(xs), copies)
+        self.assertTrue(all(x <= copies for x in xs))
+        # And the sheet's own model stops at the bound, never past it.
+        theirs = [x for x, _ in parallel_configs_for_mode("dp_ep", self.dims)]
+        self.assertEqual(max(theirs), SWEEP_MAX_GPUS)
 
     def test_tensor_parallel_degrees_run_to_the_enumeration_bound(self):
         # Heads do not cap the ladder: past them the layout replicates, and
@@ -67,12 +76,15 @@ class TestConfigEnumeration(unittest.TestCase):
         xs = [x for x, _ in parallel_configs_for_mode("tp_tp", self.dims)]
         self.assertEqual(max(xs), SWEEP_MAX_GPUS)
         xs = [x for x, _ in parallel_configs_for_mode("tp_ep", self.dims)]
-        self.assertEqual(max(xs), 256)
+        self.assertEqual(max(xs), SWEEP_MAX_GPUS)
 
     def test_dp_ep_layout(self):
-        _, cfg = parallel_configs_for_mode("dp_ep", self.dims)[-1]
+        """DP-EP puts the whole degree in attention DP and expert EP — at
+        whatever the top rung is (`SWEEP_MAX_GPUS`, a product bound)."""
+        degree, cfg = parallel_configs_for_mode("dp_ep", self.dims)[-1]
         self.assertEqual((cfg.dp_attention, cfg.ep_moe, cfg.tp_attention, cfg.cp),
-                         (256, 256, 1, 1))
+                         (degree, degree, 1, 1))
+        self.assertEqual(degree, SWEEP_MAX_GPUS)
 
 
 class _Pool:

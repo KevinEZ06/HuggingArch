@@ -28,7 +28,7 @@ def _identity(card: str):
 def _metadata(schema: str) -> dict:
     return {"recordSchema": schema,
             "facts": ServingWalkFacts.producer().to_json(),
-            "layoutsByCard": {"H100-SXM": [{}]},
+            "cards": ["H100-SXM"],
             "viewLayoutsByCard": {"H100-SXM": [{}]}}
 
 
@@ -132,3 +132,54 @@ def test_publish_ships_only_live_bundles(pool, tmp_path):
             for recordId in ids:
                 assert there.record(key, recordId) is not None, (
                     f"{key}/{recordId}: shipped and unreadable")
+
+
+def test_a_bundle_grows_when_a_writer_offers_a_record_it_lacks(tmp_path):
+    """The warm writes an environment's bundle twice: its first stage states
+    the Gallery layouts, its second adds the Scaling ladder's. The pool used
+    to ask only "is what is here still valid" and answer the second stage
+    with success while keeping nothing of it (measured 2026-12-05: the
+    ladder's 26 layouts walked and dropped every warm, and the panel's top
+    rungs computed per request for want of them, 43s a cell). An existing
+    bundle wins only over a writer that offers no record it lacks."""
+    bare = SolPool(tmp_path)
+    identity = _identity("cc=90")
+    with recording():
+        assert bare.write(identity, [("a", {"n": 1})])
+        assert bare.recordIds(identity.key) == ("a",)
+        # The second stage: the record it read back, plus one it computed.
+        assert bare.write(identity, [("a", {"n": 1}), ("b", {"n": 2})])
+    assert set(bare.recordIds(identity.key)) == {"a", "b"}
+    with recording():
+        assert bare.record(identity.key, "b") == {"n": 2}
+
+
+def test_a_writer_keeps_the_records_it_knows_nothing_of(tmp_path):
+    """A writer that grows a bundle keeps what it does not name.
+
+    It offers what it computed and what it read back; a record of a layout
+    outside its own plan — the ladder's, under a writer that plans the
+    Gallery's — is no business of its, and dropping it would shrink the
+    bundle at the moment another writer grew it. Red without the union:
+    the bundle would hold `{a, c}` and the ladder's `b` would be gone."""
+    bare = SolPool(tmp_path)
+    identity = _identity("cc=90")
+    with recording():
+        assert bare.write(identity, [("a", {"n": 1}), ("b", {"n": 2})])
+        # Offers one it holds and one it lacks, and never names `b`.
+        assert bare.write(identity, [("a", {"n": 1}), ("c", {"n": 3})])
+    assert set(bare.recordIds(identity.key)) == {"a", "b", "c"}
+    with recording():
+        assert bare.record(identity.key, "b") == {"n": 2}
+
+
+def test_writing_the_same_records_again_changes_nothing(tmp_path):
+    """Idempotence stands: a bundle already holding every record offered,
+    each still valid, wins — the second writer's values do not replace it
+    and the directory is not churned."""
+    bare = SolPool(tmp_path)
+    identity = _identity("cc=90")
+    with recording():
+        assert bare.write(identity, [("a", {"n": 1})])
+        assert bare.write(identity, [("a", {"n": 999})])
+        assert bare.record(identity.key, "a") == {"n": 1}

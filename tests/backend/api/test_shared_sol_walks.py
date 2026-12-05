@@ -81,8 +81,7 @@ def shared(monkeypatch, tmp_path):
         stored.walk_identity(view),
         gallery.walkRecords(stored.serving_key(view), PARALLEL, laws),
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
             "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
@@ -463,8 +462,7 @@ def test_an_infeasible_rtx_context_has_no_step_on_either_path(
         stored.walk_identity(view),
         [(record_name, {"parallel": PARALLEL, "walk": law})],
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
             "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
@@ -521,7 +519,7 @@ def test_the_producer_bundle_covers_every_parallelism_cell(shared):
     resolved = gallery._resolve_one(MODEL)[1]
     view = gallery.FrontierView("H100-SXM")
     produced = {_record_name(gallery, view, layout) for layout in
-                gallery._walk_plan(resolved, view, scaling=True)["layouts"]}
+                gallery._walk_plan(resolved, view)["layouts"]}
     req = _request(scaling, gpu_skus=None)
     plan = scaling._parallel_plan(req)
     assert plan.cells
@@ -532,19 +530,25 @@ def test_the_producer_bundle_covers_every_parallelism_cell(shared):
             for degree in SCALING_DEGREES} <= produced
 
 
-def test_the_gallery_plan_does_not_pay_for_scaling_tail_rungs(shared):
+def test_a_gallery_request_does_not_pay_for_scaling_tail_rungs(shared):
+    """A cold Gallery request walks the layouts the page draws; the ladder's
+    rungs past the frontier are the warm's to keep.
+
+    One plan answers both (`_walk_plan`): `drawLayouts` is what a request
+    pays for and a view draws, `layouts` is what the environment's bundle
+    holds. The sets used to be two plans a caller chose between with a
+    flag, and the narrower one, written first, stood."""
     gallery, _scaling, _pool, _calls = shared
     resolved = gallery._resolve_one(MODEL)[1]
     view = gallery.FrontierView("H100-SXM")
-    frontier = gallery._walk_plan(resolved, view)
-    scaling = gallery._walk_plan(resolved, view, scaling=True)
+    plan = gallery._walk_plan(resolved, view)
     assert all(gallery.ParallelConfig.from_dict(layout).cluster_size <= 64
-               for layout in frontier["layouts"])
-    frontier_ids = {_record_name(gallery, view, layout)
-                    for layout in frontier["layouts"]}
-    scaling_ids = {_record_name(gallery, view, layout)
-                   for layout in scaling["layouts"]}
-    assert frontier_ids < scaling_ids
+               for layout in plan["drawLayouts"])
+    drawn_ids = {_record_name(gallery, view, layout)
+                 for layout in plan["drawLayouts"]}
+    held_ids = {_record_name(gallery, view, layout)
+                for layout in plan["layouts"]}
+    assert drawn_ids < held_ids
 
 
 def test_a_card_of_another_environment_reads_its_own_bundle(shared, monkeypatch):
@@ -568,8 +572,7 @@ def test_a_card_of_another_environment_reads_its_own_bundle(shared, monkeypatch)
         stored.walk_identity(hopper),
         records,
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
             "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
@@ -627,11 +630,11 @@ def test_cards_walked_together_keep_what_each_walked_alone_keeps(
         built.clear()
         if together:
             assert asyncio.run(gallery.keepSharedWalks(
-                MODEL, cards, scaling=False)) == len(cards)
+                MODEL, cards)) == len(cards)
         else:
             for card in cards:
                 assert asyncio.run(gallery.keepSharedWalks(
-                    MODEL, [card], scaling=False)) == 1
+                    MODEL, [card])) == 1
         out = {}
         stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
         for card in cards:
@@ -654,24 +657,23 @@ def test_cards_walked_together_keep_what_each_walked_alone_keeps(
 def test_a_gallery_view_reads_a_bundle_kept_with_the_scaling_ladder(
         monkeypatch, tmp_path):
     """A bundle kept with the Scaling ladder's layouts beside the Gallery's
-    (`keepSharedWalks(scaling=True)`, as the default warm keeps the featured
-    cohort's) is read by a Gallery view as its own frontier: the layouts the
-    Gallery plan names (`viewLayoutsByCard`, the plan's, not the ladder's),
-    each found, and priced (`_restamp`)."""
+    (`keepSharedWalks`: one bundle holds what every reader of its
+    environment asks for) is read by a Gallery view as its own frontier: the
+    layouts the Gallery draws (`viewLayoutsByCard`, not the ladder's), each
+    found, and priced (`_restamp`)."""
     import backend.api.gallery_frontier as gallery
 
     snapshot_config(MODEL)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.setattr(gallery, "sharedSolPool", SolPool(tmp_path / "pool"))
-    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["H100-SXM"],
-                                               scaling=True)) == 1
+    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["H100-SXM"])) == 1
     view = gallery.FrontierView("H100-SXM")
     stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
     walk = stored.shared_walk(view)
     assert walk is not None
     plan = gallery._walk_plan(gallery._resolve_one(MODEL)[1], view)
-    assert walk["layoutsByCard"]["H100-SXM"] == plan["layoutsByCard"][
-        "H100-SXM"]
+    assert (walk["viewLayoutsByCard"]["H100-SXM"]
+            == plan["viewLayoutsByCard"]["H100-SXM"])
     entry = gallery._restamp(MODEL, walk, "H100-SXM", view)
     assert entry["layouts"]
 
@@ -711,7 +713,7 @@ def test_a_layouts_content_is_one_whichever_card_walks_it(monkeypatch,
         monkeypatch.setattr(gallery, "sharedSolPool", pool)
         walked.clear()
         assert asyncio.run(gallery.keepSharedWalks(
-            MODEL, order, scaling=False)) == len(order)
+            MODEL, order)) == len(order)
         # The second card reads the first's walk (`_layoutLawsOff`): one
         # walk per layout, not one per environment. Equal content alone would
         # not show it — each card walking its own keeps the same bytes.
@@ -752,8 +754,7 @@ def test_the_request_path_reads_another_cards_kept_walk(monkeypatch,
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     monkeypatch.setattr(gallery, "sharedSolPool",
                         ServingLawPool(SolPool(tmp_path / "pool")))
-    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["B300"],
-                                               scaling=False)) == 1
+    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["B300"])) == 1
     walked = []
     walk = gallery._layout_laws
     monkeypatch.setattr(gallery, "_layout_laws",
@@ -772,3 +773,46 @@ def test_the_request_path_reads_another_cards_kept_walk(monkeypatch,
     assert frontier(gallery.FrontierView("B200")) == 0
     assert frontier(gallery.FrontierView("B200",
                                          gpu_memory_fraction=0.8)) > 0
+
+
+@pytest.mark.regression  # two producers of one entry, one model, one card
+def test_the_warm_and_a_cold_request_build_one_entry(monkeypatch, tmp_path):
+    """Oracle: the entry a warm produces for a card equals the entry a cold
+    request produces for it — the layouts it lists and each context's
+    frontier points.
+
+    The two producers walk different sets: the warm walks the environment's
+    whole bundle (the Scaling ladder's rungs past the Gallery's 64-GPU
+    frontier included) and a request walks what the page draws. Only the
+    DRAWN set may reach the entry (`_restamp` reads `viewLayoutsByCard`);
+    with both read off the walked set, the warm's entry carried the ladder's
+    rungs and a request's did not, under one entry key. The repo's other
+    fixtures stub every layout source to one layout, so they cannot tell the
+    two sets apart.
+    """
+    import backend.api.gallery_frontier as gallery
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    view = gallery.FrontierView("H100-SXM")
+    resolved = gallery._resolve_one(MODEL)[1]
+    plan = gallery._walk_plan(resolved, view)
+    assert len(plan["layouts"]) > len(plan["drawLayouts"]), (
+        "the bundle must hold more than the page draws for this to test "
+        "anything")
+
+    def entry_of(layouts):
+        monkeypatch.setattr(gallery, "sharedSolPool",
+                            ServingLawPool(SolPool(tmp_path / str(len(layouts)))))
+        base = (MODEL, list(plan["cards"]), float(view.gpu_memory_fraction),
+                gallery._GALLERY_PRECISION.canonical())
+        with recording():
+            results = [gallery._layout_laws((*base, p)) for p in layouts]
+            return gallery._finish_frontier(MODEL, view, plan, results,
+                                            layouts)
+
+    warmed = entry_of(plan["layouts"])          # the warm's set
+    asked = entry_of(plan["drawLayouts"])       # a cold request's set
+    assert ([row["parallel"] for row in warmed["layouts"]]
+            == [row["parallel"] for row in asked["layouts"]])
+    assert warmed["frontier"] == asked["frontier"]

@@ -343,7 +343,7 @@ def walkManifestIsValid(manifest: Mapping[str, Any] | None) -> bool:
     return (
         metadata.get("recordSchema") == walkRecordSchema
         and facts == ServingWalkFacts.producer()
-        and bool(metadata.get("layoutsByCard"))
+        and bool(metadata.get("cards"))
         and bool(metadata.get("viewLayoutsByCard"))
     )
 

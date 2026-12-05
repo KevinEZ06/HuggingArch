@@ -104,7 +104,13 @@ SCALING_CONTEXTS: List[int] = list(CURATED_CONTEXTS)
 # degrees a model admits is the layout's answer (`parallel_sweep.
 # legal_parallel_degrees`); a degree past the bound is reported as not
 # enumerated, never as refused.
-SWEEP_MAX_GPUS: int = 256
+#
+# 128, not 256. The bound is what the warm pays for: of the 882 layouts the
+# ladder adds past the Gallery frontier across the corpus, 186 (21%) exist
+# only to draw a 256-GPU rung (measured 2026-12-05), and each is a walk no
+# other rung reads. Raising it again is a product decision with that price
+# attached.
+SWEEP_MAX_GPUS: int = 128
 GPU_COUNT_GRID: Tuple[int, ...] = tuple(
     1 << shift for shift in range(SWEEP_MAX_GPUS.bit_length())
     if (1 << shift) <= SWEEP_MAX_GPUS

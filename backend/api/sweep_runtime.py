@@ -355,7 +355,7 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
             if modelWalk is None:
                 break
             walk_key, metadata = modelWalk
-            if plan.gpu_sku not in metadata.get("layoutsByCard", {}):
+            if plan.gpu_sku not in (metadata.get("cards") or ()):
                 break
             lookupRequest = gridRequest(walk_key, plan.gpu_sku, plan.knobs.parallel)
             stepKey = lookupRequest.law_key
@@ -402,7 +402,7 @@ def _sharedWalkResults(sweep: _CachedSweep, plan: Any) -> dict[int, Any]:
         if not walks or any(walk is None for walk, _skus in walks):
             break
         for (walk_key, metadata), skus in walks:
-            if any(sku not in metadata.get("layoutsByCard", {})
+            if any(sku not in (metadata.get("cards") or ())
                    for sku in skus):
                 projected = None
                 break

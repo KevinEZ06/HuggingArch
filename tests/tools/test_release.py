@@ -36,7 +36,7 @@ def test_an_unknown_trace_mode_is_refused_before_warm_or_publish(tmp_path):
         _trace_mode(_host(tmp_path, "sidecar"))
 
 
-def test_prepare_grows_partial_walks_before_the_warm(monkeypatch):
+def test_prepare_warms_then_publishes_then_prunes(monkeypatch):
     calls = []
     monkeypatch.setattr(release, "_load_release_env", lambda: "global")
     def fake_run(command, mode, env=None):
@@ -47,12 +47,15 @@ def test_prepare_grows_partial_walks_before_the_warm(monkeypatch):
 
     release.prepare(7)
 
-    first, second = calls[:2]
-    assert first[0][1:4] == ["tools/migrate_scaling_walks.py", "--workers", "7"]
-    assert second[0][1:3] == ["-m", "backend.warm_caches"]
-    assert "--batch-only" not in second[0]
-    assert "--nice" in second[0] and "0" in second[0]
-    assert calls[1][2] == {
+    # The warm is the first step: a partial bundle is grown by the warm
+    # itself now (`SolPool.write` keeps what it holds and adds what it is
+    # offered), not by a migration run before it.
+    first = calls[0]
+    assert first[0][1:3] == ["-m", "backend.warm_caches"]
+    assert "--batch-only" not in first[0]
+    assert "--nice" in first[0] and "0" in first[0]
+    assert calls[0][2] == {
         "HA_SWEEP_CACHE_DIR": "/tmp/huggingarch-release-sweep"
     }
+    second = calls[1]
     assert first[1] == second[1] == "global"

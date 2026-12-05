@@ -52,11 +52,16 @@ def test_each_card_prices_the_layouts_its_own_frontier_enumerates(gpu):
         own = [cfg.to_dict() for cfg in frontier_layouts(caps, sku)]
         assert plan["galleryLayoutsByCard"][sku] == own
         assert plan["layoutsByCard"][sku] == plan["layouts"]
+        assert plan["viewLayoutsByCard"][sku] == plan["drawLayouts"]
         assert all(p in plan["layouts"] for p in own)
     assert all(ParallelConfig.from_dict(cfg).cluster_size <= FRONTIER_MAX_GPUS
                for own in plan["galleryLayoutsByCard"].values()
                for cfg in own)
+    # What a view DRAWS stays inside the frontier's bound; what the bundle
+    # HOLDS reaches the ladder's rungs past it (`_walk_plan`).
     assert all(ParallelConfig.from_dict(cfg).cluster_size <= FRONTIER_MAX_GPUS
+               for cfg in plan["drawLayouts"])
+    assert any(ParallelConfig.from_dict(cfg).cluster_size > FRONTIER_MAX_GPUS
                for cfg in plan["layouts"])
     assert len(plan["layouts"]) == len({str(sorted(p.items()))
                                         for p in plan["layouts"]})

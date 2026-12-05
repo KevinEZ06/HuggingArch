@@ -115,7 +115,7 @@ def _plan(model: str, gpu: str):
     _config, resolved, version = f._resolve_one(model)
     view = f.FrontierView(gpu)
     stored = f._Stored(model, version)
-    return f, view, stored, f._walk_plan(resolved, view, scaling=True)
+    return f, view, stored, f._walk_plan(resolved, view)
 
 
 def _keep_walk(model: str, gpu: str) -> dict:

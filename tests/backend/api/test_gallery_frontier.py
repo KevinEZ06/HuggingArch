@@ -849,7 +849,8 @@ def _built_entry(monkeypatch, cards=("B200",), calls=None):
     monkeypatch.setattr(f, "_restamp_layout", restamp)
     cfg = ParallelConfig(tp_attention=2).to_dict()
     plan = {"cards": list(cards), "layoutsByCard": {c: [cfg] for c in cards},
-            "layouts": [cfg]}
+            "viewLayoutsByCard": {c: [cfg] for c in cards},
+            "layouts": [cfg], "drawLayouts": [cfg]}
     return plan, [{"parallel": cfg, "walk": {"schema": f.walkRecordSchema}}]
 
 
@@ -859,7 +860,7 @@ def test_a_kept_view_is_read_without_its_entry(monkeypatch, tmp_path):
     _entries, reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    built = f._finish_frontier("test/Model", view, plan, list(results))
+    built = f._finish_frontier("test/Model", view, plan, list(results), plan["layouts"])
     assert built["frontier_measured"][str(GALLERY_SEQ_LENS[0])]
     reads.clear()
     got = f._frontier_read("test/Model", view)
@@ -885,7 +886,7 @@ def test_floors_reuse_the_fold_and_each_k_folds_its_own_formula(
     monkeypatch.setattr(f, "_measureReader", reader)
     plan, results = _built_entry(monkeypatch)
     model = "test/Model"
-    f._finish_frontier(model, f.FrontierView("B200"), plan, results)
+    f._finish_frontier(model, f.FrontierView("B200"), plan, results, plan["layouts"])
     record_reads.clear()
     stored = f._Stored(model, "v1")
     cases = ((f.FrontierView("B200", comm_latency_us=5.0), 0),
@@ -945,7 +946,7 @@ def test_another_gpu_of_the_bundle_is_priced_off_the_kept_walk(monkeypatch, tmp_
     entries, _reads, _folds = _kept(monkeypatch, tmp_path)
     calls: list = []
     plan, results = _built_entry(monkeypatch, cards=("GB200", "B200"), calls=calls)
-    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results)
+    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results, plan["layouts"])
     walked = len(calls)
     got = f._frontier_read("test/Model", f.FrontierView("GB200"))
     assert "drawn" in got and got["drawn"]["frontier"][str(GALLERY_SEQ_LENS[0])]
@@ -956,6 +957,9 @@ def test_another_gpu_of_the_bundle_is_priced_off_the_kept_walk(monkeypatch, tmp_
     # its own card alone.
     monkeypatch.setattr(f, "frontier_layouts", lambda caps, gpu: [ParallelConfig()])
     monkeypatch.setattr(f, "frontier_layouts_on", lambda caps, cards: [ParallelConfig()])
+    # The plan's other layout source: the ladder past the frontier
+    # (`_walk_plan` holds both, and a view draws the frontier's).
+    monkeypatch.setattr(f, "_scalingLayouts", lambda caps, cards: [ParallelConfig()])
     monkeypatch.setattr(f, "sweep_caps", lambda *a, **k: {})
     got = f._frontier_read("test/Model", f.FrontierView("GB200", 0.8))
     assert got["walk"]["cards"] == ["GB200"]
@@ -971,7 +975,7 @@ def test_the_lakes_answer_reaches_the_pricing_and_never_the_walk(
     calls: list = []
     plan, results = _built_entry(monkeypatch, cards=("GB200", "B200"),
                                  calls=calls)
-    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results)
+    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results, plan["layouts"])
     walked = len(calls)
     stored = f._Stored("test/Model", "v1")
     # One walk key, whatever the track: the walk tier is keyed under `none`.
@@ -999,7 +1003,7 @@ def test_the_kept_entry_names_records_and_carries_no_point_measures(
         monkeypatch, tmp_path):
     entries, _reads, folds = _kept(monkeypatch, tmp_path, state="none")
     plan, results = _built_entry(monkeypatch)
-    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results)
+    f._finish_frontier("test/Model", f.FrontierView("B200"), plan, results, plan["layouts"])
     stored = f._Stored("test/Model", "v1")
     core = entries.get(stored.entry_key(f.FrontierView("B200")))
     assert core["_measurePool"]
@@ -1169,7 +1173,7 @@ def test_a_fold_the_lake_drops_mid_request_draws_sol_only(
             "answer (ReadTimeout)")
 
     monkeypatch.setattr(f, "measure_points", unavailable)
-    built = f._finish_frontier(model, view, plan, list(results))
+    built = f._finish_frontier(model, view, plan, list(results), plan["layouts"])
     assert built["measured_track"] == {"state": "unavailable"}
     assert built["frontier"][sk]
     assert built["frontier_measured"][sk] == []
@@ -1209,7 +1213,7 @@ def test_a_flapping_lake_reads_both_drawings_back(monkeypatch, tmp_path):
     plan, results = _built_entry(monkeypatch)
     model, view = "test/Model", f.FrontierView("B200")
     sk = str(GALLERY_SEQ_LENS[0])
-    measured = f._finish_frontier(model, view, plan, list(results))
+    measured = f._finish_frontier(model, view, plan, list(results), plan["layouts"])
     _track(monkeypatch, "unavailable")
     first = f._frontier_read(model, view)["drawn"]
     assert first["measured_track"] == {"state": "unavailable"}
@@ -1239,7 +1243,7 @@ def test_a_fold_the_lake_drops_keeps_the_sol_drawing(monkeypatch, tmp_path):
         raise MeasurementsUnavailable("measurements unavailable: ReadTimeout")
 
     monkeypatch.setattr(f, "measure_points", unavailable)
-    built = f._finish_frontier(model, view, plan, list(results))
+    built = f._finish_frontier(model, view, plan, list(results), plan["layouts"])
     _track(monkeypatch, "unavailable")
     reads.clear()
     assert f._frontier_read(model, view) == {"drawn": built}
@@ -1267,7 +1271,7 @@ def test_a_fold_mismatch_is_an_engine_error_not_a_lake_outage(
                     i: [1, 1, []] for i in plain[1:]}}}
 
     monkeypatch.setattr(f, "_measured_rates", incomplete)
-    built = f._finish_frontier(model, view, plan, list(results))
+    built = f._finish_frontier(model, view, plan, list(results), plan["layouts"])
     assert built["measured_track"]["state"] == "engine_error"
     assert "did not cover" in built["measured_track"]["error"]
     assert built["frontier"][sk]
@@ -1332,7 +1336,7 @@ def test_a_kept_view_carries_its_coverage_and_floors_reuse_the_fold(
     _entries, _reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    first = f._finish_frontier("test/Model", view, plan, list(results))
+    first = f._finish_frontier("test/Model", view, plan, list(results), plan["layouts"])
     sk = str(GALLERY_SEQ_LENS[0])
     cov = first["measured_track"]["coverage"][sk]
     assert cov["points"] == len(first["frontier"][sk]) > 0
@@ -1521,7 +1525,7 @@ def test_the_kept_read_prices_nothing(monkeypatch, tmp_path):
     _entries, reads, folds = _kept(monkeypatch, tmp_path)
     plan, results = _built_entry(monkeypatch)
     view = f.FrontierView("B200")
-    first = f._finish_frontier("test/Model", view, plan, list(results))
+    first = f._finish_frontier("test/Model", view, plan, list(results), plan["layouts"])
     track = f._view_scope(view)
     n_folds, n_reads = len(folds), len(reads)
     assert f._kept_drawings(["test/Model"], view, track) == {

@@ -54,7 +54,14 @@ def _reopen(root: str, hotRecords: int, hotBytes: int,
 
 
 class SolPool:
-    """An immutable, seekable local store of SOL records."""
+    """A seekable local store of SOL records, append-only per bundle.
+
+    A record, once written, keeps its bytes: a second writer of the same
+    record does not replace it (`write`). A bundle GROWS, though — offered a
+    record it lacks, it is rewritten holding both (`_union`) — which is what
+    lets the warm's second stage add the Scaling ladder's layouts to the
+    bundle its first stage wrote.
+    """
 
     def __init__(self, root: os.PathLike[str] | str, *,
                  hotRecords: int = 256, hotBytes: int = 8 << 20,
@@ -83,16 +90,31 @@ class SolPool:
               traces: Optional[Mapping[str, Trace]] = None) -> bool:
         """Write one bundle, each record with the trace of the code that
         computed it (`traces`, by record id; a record without one takes what
-        the computation open around this call has run so far). An existing
-        bundle whose every record is still valid wins; one with a stale
-        record is replaced — the caller recomputed the stale ones and
-        handed the valid ones back (`recordTrace`).
+        the computation open around this call has run so far).
+
+        An existing bundle wins — this writes nothing and succeeds — when it
+        ALREADY HOLDS every record offered and each of them is still valid
+        (`_allValid`, `recordTrace`): a second writer of the same answer
+        does not churn the directory. Offered a record the bundle does not
+        hold, it is rewritten with the union, because the one thing a
+        producer cannot do otherwise is GROW a bundle: the warm's first
+        stage writes an environment's Gallery layouts and its second stage
+        adds the Scaling ladder's. Asking only "is what is here still
+        valid" answered yes to that second stage and threw its 26 new
+        layouts away, reporting success — every warm walked them again and
+        the panel's top rungs were computed per request for want of them
+        (measured 2026-12-05: 43s a cell, two cells a model).
 
         Records are serialised one at a time. A producer may
         hold its result in memory, but the store never turns it into one large
         JSON document and never asks a reader to parse a neighbouring record
         to reach this one.
         """
+        offered = list(records)
+        ids = [recordId for recordId, _value in offered]
+        if len(set(ids)) != len(ids):
+            duplicate = next(i for i in ids if ids.count(i) > 1)
+            raise ValueError(f"duplicate SOL record id {duplicate!r}")
         directory = self._directory(identity.key)
         fallback: Optional[Trace] = None
         try:
@@ -115,8 +137,9 @@ class SolPool:
             staging = directory.with_name(
                 f"{directory.name}.{os.getpid()}.{threading.get_ident()}.new")
             try:
-                if self._manifest(identity.key) is not None and self._allValid(
-                        identity.key):
+                if (self._manifest(identity.key) is not None
+                        and self._holds(identity.key, ids)
+                        and self._allValid(identity.key)):
                     return True
                 staging.mkdir()
                 slots: dict[str, list[Any]] = {}
@@ -125,12 +148,12 @@ class SolPool:
                 shards: list[pathlib.Path] = []
                 shardNo = -1
                 target = 0
-                seen: set[str] = set()
-                for recordId, value in records:
-                    if recordId in seen:
-                        raise ValueError(f"duplicate SOL record id {recordId!r}")
-                    seen.add(recordId)
-                    trace = (traces or {}).get(recordId)
+                union, carried = self._union(identity.key, offered)
+                for recordId, value in union:
+                    # A carried record keeps the trace it was written with;
+                    # only a record this writer brought may fall back to the
+                    # open computation's.
+                    trace = (traces or {}).get(recordId) or carried.get(recordId)
                     if trace is None:
                         if fallback is None:
                             fallback = provider().snapshot()
@@ -238,6 +261,52 @@ class SolPool:
                 return None
             TRACES.put(trace)
         return trace
+
+    def _holds(self, key: str, ids: Iterable[str]) -> bool:
+        """Whether this bundle already holds every one of `ids`."""
+        index = self._index(key)
+        return index is not None and set(ids) <= set(index["order"])
+
+    def _union(self, key: str, offered: list[tuple[str, Any]]
+               ) -> tuple[list[tuple[str, Any]], dict[str, Trace]]:
+        """What the grown bundle holds: every record it holds now, in the
+        order it holds them, then the offered records it lacks.
+
+        A record it holds and that is still valid keeps its bytes AND its
+        own trace — the existing bundle wins, as it does when nothing new is
+        offered, and a carried record must not be re-stamped with this
+        writer's trace: that trace names every function this write ran, so
+        the neighbour would go stale with any of it. One whose trace went
+        stale is replaced by the offered version if there is one, and
+        otherwise dropped: it is a miss to every reader, and the next
+        producer of that record writes it. A writer that knows nothing of a
+        neighbouring record must not drop it, which is how a narrow writer
+        would shrink a bundle another writer grew.
+
+        Returns the records and, for the carried ones, the trace to keep."""
+        index = self._index(key)
+        if index is None:
+            return offered, {}
+        byId = dict(offered)
+        p = provider()
+        out: list[tuple[str, Any]] = []
+        carried: dict[str, Trace] = {}
+        taken: set[str] = set()
+        for recordId in index["order"]:
+            trace = self.recordTrace(key, recordId)
+            if trace is not None and p.valid(trace):
+                value = self.record(key, recordId)
+                if value is not None:
+                    out.append((recordId, value))
+                    carried[recordId] = trace
+                    taken.add(recordId)
+                    continue
+            if recordId in byId:
+                out.append((recordId, byId[recordId]))
+                taken.add(recordId)
+        out.extend((recordId, value) for recordId, value in offered
+                   if recordId not in taken)
+        return out, carried
 
     def _allValid(self, key: str) -> bool:
         index = self._index(key)
