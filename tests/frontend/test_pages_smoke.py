@@ -28,7 +28,8 @@ import pytest
 
 from backend.arch.eval.precision import presets as precision_presets
 from backend.inference.defaults import COMM_LATENCY_US_DEFAULT, LAUNCH_FLOOR_US_DEFAULT
-from backend.inference.sweep_grid import (SPEC_ACCEPTANCE_DEFAULT,
+from backend.inference.sweep_grid import (GALLERY_SEQ_LENS,
+                                          SPEC_ACCEPTANCE_DEFAULT,
                                           SPEC_ACCEPTANCE_RATES,
                                           SPEC_DRAFT_TOKENS, SCALING_CONTEXTS,
                                           SCALING_DEGREES)
@@ -47,7 +48,11 @@ _RETIRED_PRECISION_FIELDS = {
     "kv_scale_dtype", "weight_dtype_bytes", "weight_quant_granularity",
     "weight_scale_dtype", "weight_dtype_per_role", "compute_dtype_bytes",
 }
-_SEQ_LENS = 9  # compare.ts SWEEP_SEQ_LENS
+# The public sweep grid, as `compare.ts`'s `SWEEP_SEQ_LENS` states it —
+# read from the declaration `tests/backend/inference/test_sweep_grid.py`
+# pins that constant to, not copied. A copy of it is what went stale when
+# the grid shrank from nine contexts to six.
+_SEQ_LENS = len(GALLERY_SEQ_LENS)
 _SWEEP_EST = {
     "max_batch_per_gpu": 128,
     "kv_cache": {"per_request_kv_bytes": 7e7},
@@ -73,9 +78,14 @@ _PAR_POINTS = [{"x": x, "context": 4096, "feasible": True,
 _PAR_SWEEP = {"by_mode": {m: {"moe_enabled": True, "series": [
     {"gpu_sku": "B200", "points": _PAR_POINTS}]} for m in ("dp_ep", "cp_ep", "tp_ep", "tp_tp")}}
 # `/inference/estimate-sweep/frontier`: two compared rows at the trade-off
-# chart's default context (16K), each a line over two batch points; row 1's
+# chart's default context, each a line over two batch points; row 1's
 # batch-1 point is on the envelope and on the max-batch front.
-_COMPARE_PT = {"context": 16384, "batch_key": "max", "batch": 64, "tpot_s": 0.02,
+# The default is the MIDDLE of the public grid (`CompareTradeoff.DEFAULT_SEQ`),
+# derived the same way here: the chart draws nothing at a context nobody
+# priced, so a fixture pinned to a number drifts into an empty chart the
+# day the grid changes — which is how it last broke.
+_TRADEOFF_SEQ = list(GALLERY_SEQ_LENS)[len(GALLERY_SEQ_LENS) // 2]
+_COMPARE_PT = {"context": _TRADEOFF_SEQ, "batch_key": "max", "batch": 64, "tpot_s": 0.02,
                "tok_s_per_gpu": 1000.0, "tok_s_per_user": 50.0}
 _COMPARE_POINTS = [
     {**_COMPARE_PT, "row": 0},
@@ -89,12 +99,12 @@ _COMPARE_FRONTS = {
     "points": _COMPARE_POINTS,
     "fronts": {
         "sol": {
-            "by_batch": [{"group": {"context": 16384, "batch_key": "max"},
+            "by_batch": [{"group": {"context": _TRADEOFF_SEQ, "batch_key": "max"},
                           "frontier": [_COMPARE_POINTS[2]]}],
-            "by_row": [{"group": {"context": 16384, "row": r},
+            "by_row": [{"group": {"context": _TRADEOFF_SEQ, "row": r},
                         "frontier": [p for p in _COMPARE_POINTS if p["row"] == r]}
                        for r in (0, 1)],
-            "envelope": [{"group": {"context": 16384},
+            "envelope": [{"group": {"context": _TRADEOFF_SEQ},
                           "frontier": [_COMPARE_POINTS[3], _COMPARE_POINTS[2]]}],
         },
         "measured": {"by_batch": [], "by_row": [], "envelope": []},
@@ -1069,10 +1079,10 @@ def test_throughput_charts_are_views_the_backend_draws_of_one_cloud(browser_base
     s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&ep=8&dp_attn=8")
     assert s.wait_for(lambda: s.count(view) >= 2)
     probe, first = s.requests[view][0]["body"], s.requests[view][1]["body"]
-    # The panel's SOL sweep body: every context of the routine grid.
+    # The panel's SOL sweep body: every context of the public grid.
     posted = s.requests["/inference/estimate-parallel-sweep"][-1]["body"]
     assert {**first["sweep"], "sol_only": True} == {**posted, "sol_only": True}
-    assert len(posted["contexts"]) == 9
+    assert posted["contexts"] == list(GALLERY_SEQ_LENS), posted["contexts"]
     # The context the panel opens on is the cloud's own: the Throughput
     # section's Context hold is the panel's one context control, and the
     # default it takes is read off what the cloud priced.

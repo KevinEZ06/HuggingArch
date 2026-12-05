@@ -368,7 +368,18 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
     s = _open_graph(browser, base, payload)
     mtp = next(n for n in graph["nodes"] if n.get("aux_kind") == "mtp")
     formal = {c["formal"]: c["id"] for c in mtp["children"] if "formal" in c}
-    assert mtp["inputs"] == ["norm", "input_ids"]
+    # The final norm is whatever node produces it: a fusion across the last
+    # layer seam absorbs it, and the launch that replaces it is what the
+    # graph names (`norm__seam@…`). Read off `lm_head`, as the backend's
+    # own gate does (`test_compute_graph_api`), rather than spelled out —
+    # the producer's NAME is not what this test is about, and a literal
+    # one is a name no node carries once the fusion matches.
+    top_ids = {n["id"] for n in graph["nodes"]}
+    final_norm = next(n for n in graph["nodes"] if n["id"] == "lm_head")["inputs"][0]
+    assert mtp["inputs"] == [final_norm, "input_ids"]
+    # Each outer input is a node the graph actually published, so the edges
+    # below land on something rather than dangling.
+    assert set(mtp["inputs"]) <= top_ids, (mtp["inputs"], sorted(top_ids))
 
     opened = set()
     reads = []   # (outer producer, member) of each opened component
@@ -401,7 +412,7 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
     _expand(s, mtp["id"])
     opened.add(mtp["id"])
     drawn = _drawn(s)
-    assert f"norm->{formal[0]}" in drawn and f"input_ids->{formal[1]}" in drawn
+    assert f"{final_norm}->{formal[0]}" in drawn and f"input_ids->{formal[1]}" in drawn
     onto = sorted(e for e in drawn if e.split("->", 1)[1] in opened)
     assert not onto, onto
     # the MoE dispatch reads the block input beside the router, whose box
