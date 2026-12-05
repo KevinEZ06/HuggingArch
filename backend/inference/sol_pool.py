@@ -347,6 +347,55 @@ class SolPool:
         index = self._index(key)
         return None if index is None else tuple(index["order"])
 
+    def recordDigests(self, key: str) -> dict[str, str]:
+        """Each record's stored-byte digest, by record id, without asking
+        the running code to match the trace it was written with.
+
+        A record's bytes are the canonical JSON of its law
+        (`write`: sorted keys, no spaces), so two generations' records are
+        the same law exactly when these agree — which is what an engine
+        change is audited by (`tools/sol_formula_diff.py`). Every other
+        reader wants `record`: a record whose code has moved is a miss to
+        anything that would serve its numbers.
+        """
+        index = self._index(key)
+        if index is None:
+            return {}
+        return {recordId: RecordSlot(*slot).digest
+                for recordId, slot in (index.get("records") or {}).items()
+                if isinstance(slot, list) and len(slot) == 4}
+
+    def storedRecord(self, key: str, recordId: str) -> Any:
+        """One record as it was stored, without asking the running code to
+        match the trace it was written with — and without keeping it in the
+        hot cache, which serves readers that do ask.
+
+        The one road for a producer comparing two engine generations
+        (`tools/sol_formula_diff.py`, through `ServingLawPool.storedLink`):
+        a previous release's records were written by code this process is
+        not, so `record` answers every one of them with a miss, and what the
+        comparison needs is what is on disk. Nothing that serves a number
+        may come this way: a record whose code has moved is a miss BY
+        DESIGN, and `record` is where that is decided.
+        """
+        index = self._index(key)
+        slot = index and index["records"].get(recordId)
+        if slot is None:
+            return None
+        try:
+            recordSlot = RecordSlot(*slot)
+            with (self._directory(key)
+                  / f"records-{recordSlot.shard:05d}.jsonl").open("rb") as shard:
+                shard.seek(recordSlot.offset)
+                encoded = shard.read(recordSlot.length)
+            if hashlib.sha256(encoded).hexdigest() != recordSlot.digest:
+                return None
+            return json.loads(encoded)
+        except (OSError, ValueError, TypeError):
+            logger.debug("SOL pool stored record read failed for %s/%s",
+                         key, recordId, exc_info=True)
+            return None
+
     def records(self, key: str) -> Iterator[tuple[str, Any]]:
         """Every record, one object at a time, in written order."""
         index = self._index(key)

@@ -312,7 +312,10 @@ def cache_engine_version() -> str:
 
 def data_version(resolved: Any) -> str:
     """`result_version` without the code: the shared data and the model's
-    footprint. The code half is global engine identity."""
+    footprint. What a key names when the code half is answered elsewhere —
+    a process-local memo, whose code cannot change under it, or an entry
+    stored beside its trace and checked against the running engine when it
+    is read (`backend.code_trace.provider`)."""
     return hashlib.sha256("\x00".join((
         shared_data_version(), _footprint_digest(resolved))).encode()
     ).hexdigest()[:16]

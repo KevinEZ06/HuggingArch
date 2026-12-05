@@ -466,6 +466,33 @@ class ServingLawPool:
         stored = self.pool.record(key, recordId)
         return None if stored is None else stored.get("link")
 
+    #: What an environment's bundle holds under one record name, as stored:
+    #: a LINK to the content bundle that holds the law, the record HELD
+    #: there itself (a refusal, an error, a pipelined layout's law, a
+    #: measure table beside one), or bytes no reader can answer from.
+    STORED_KINDS = ("link", "held", "unreadable")
+
+    def storedKind(self, key: str, recordId: str) -> str:
+        """Which of `STORED_KINDS` a record of this bundle is, as stored.
+
+        Not as its name suggests: a name is a function of its layout
+        (`StepLawKey.record_name`), and one layout is served on one card
+        (linked) and refused on another (held), under that same name. Only
+        the record says.
+
+        A previous release's records answer `content_key` with None whatever
+        they hold, their code having moved, so an audit across generations
+        (`tools/sol_formula_diff.py`) asks here — and gets a kind, never a
+        number. `unreadable` is its own answer and not folded into `held`:
+        the bytes of a link and of a law are compared differently, so a
+        record whose bytes cannot be read is one the audit must name rather
+        than assume about.
+        """
+        stored = self.pool.storedRecord(key, recordId)
+        if not isinstance(stored, dict):
+            return "unreadable"
+        return "link" if stored.get("link") else "held"
+
     def manifest(self, key: str) -> Any:
         return self.pool.manifest(key)
 

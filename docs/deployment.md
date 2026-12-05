@@ -62,6 +62,33 @@ uv run python scripts/release.py promote
 uv run python scripts/release.py smoke
 ```
 
+### What a release's warm costs, and what moved
+
+A bundle's key carries the engine's code hash, so **every** release warms
+cold: an edit anywhere makes each stored record unreachable, whether or not
+the law it holds changed. Nothing shortens that — a law is known unchanged
+only once it has been walked again — so the warm is budgeted for in full
+(2026-12-05: 4h14m for the corpus at 12 workers).
+
+What is worth knowing afterwards is which laws the release actually moved.
+Keep the previous generation's pool directory and ask:
+
+```bash
+uv run python tools/sol_formula_diff.py \
+  --old-pool /path/to/previous-sol-pool \
+  --new-pool ~/.cache/huggingarch/sol-pool --list
+```
+
+It compares the stored bytes of each record — the canonical JSON the pool
+writes — under the deployment its bundle states, with the engine version and
+the content digest left out, and prints per model how many are unchanged,
+moved, new or gone. The laws of a layout are compared where they are written
+once (a content bundle); a record an environment holds itself (a refusal, a
+pipelined layout, a measure table) is reported apart, and the links are
+counted rather than compared, their bytes naming the engine. Seconds for a
+whole pool, and the answer a release note wants: an engine change that was
+meant to touch one phase and moved four thousand laws is a finding.
+
 The Fly app reads runtime config from `fly.toml` + secrets injected
 via `flyctl secrets set`. Deploys are zero-downtime rolling deploys. Schema
 changes still need a manual `psql ... -f supabase/migrations/NNNN_*.sql` (we
