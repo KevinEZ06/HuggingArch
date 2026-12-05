@@ -43,13 +43,11 @@ uv run python scripts/release.py
 
 It is deliberately a program, not a checklist:
 
-1. reads `HA_CODE_TRACE` from `fly.toml`, the single source every producer
-   shares, and sets it before warm, publish and verification import backend;
+1. loads the release machine's credentials;
 2. runs `backend.warm_caches` for one model-level Scaling answer per model
    (see [`scaling_model_level.md`](scaling_model_level.md));
 3. publishes the SOL pool, Gallery cache and Scaling cache artifacts;
-4. verifies that all three engine-version indexes are readable for that same
-   trace mode;
+4. verifies that all three engine-version indexes are readable;
 5. refuses an unclean or diverged checkout;
 6. pushes `HEAD` to `main`;
 7. waits for the repository's `tests -> deploy` workflow, whose post-deploy
@@ -63,12 +61,6 @@ uv run python scripts/release.py verify
 uv run python scripts/release.py promote
 uv run python scripts/release.py smoke
 ```
-
-Do not warm, publish or deploy with an `HA_CODE_TRACE` override that differs
-from `fly.toml`: a functions-mode deployment reads an index version derived
-from data and code traces, while a global-mode deployment reads the engine
-hash. Both are valid, but mixing them publishes an index the machine will
-never read and starts the site cold.
 
 The Fly app reads runtime config from `fly.toml` + secrets injected
 via `flyctl secrets set`. Deploys are zero-downtime rolling deploys. Schema

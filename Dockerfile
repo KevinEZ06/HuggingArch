@@ -88,8 +88,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # Consumed by backend/spec_worker/overlay.py.
     HA_SPEC_RUNS_ROOT=/app/.cache/ha_spec_runs \
     HA_USER_SPECS_ROOT=/app/.cache/ha_user_specs \
-    # The release caches' identity and locations (HA_CODE_TRACE, the SOL /
-    # Gallery / sweep / code-trace directories on the volume, the artifact
+    # The release caches' locations (the SOL / Gallery / sweep /
+    # code-trace directories on the volume, the artifact
     # bucket) are the host's runtime configuration, not the image's:
     # deploy/self-hosted/runtime.env (fly.toml [env] on the retired Fly
     # host), which scripts/release_warm.py reproduces when it publishes.

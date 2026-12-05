@@ -94,22 +94,13 @@ def test_a_late_worker_answer_does_not_overwrite_a_cancelled_bridge(monkeypatch)
             self.worker = RunningFuture()
             return self.worker        # running: no answer yet
 
-    class Provider:
-        def snapshot(self):
-            return None
-
-        def merge(self, *_args, **_kwargs):
-            pass
-
     executor = RunningExecutor()
     monkeypatch.setattr(_sweep_pool, "_get_pool", lambda *_a, **_k: executor)
-    provider = Provider()
-    monkeypatch.setattr(_sweep_pool, "provider", lambda *_a, **_k: provider)
     out = _sweep_pool.submit(lambda value: value, 42)
     assert out.cancel()
 
     done = Future()
-    done.set_result((42, None))
+    done.set_result(42)
     executor.worker.callback(done)    # formerly InvalidStateError
     assert out.cancelled()
 
@@ -135,18 +126,14 @@ def test_cgroup_cpu_quota_caps_the_pool(tmp_path, monkeypatch):
     assert _sweep_pool._max_workers() == 10
 
 
-def test_a_worker_cleanup_hook_runs_after_each_recorded_job(monkeypatch):
+def test_a_worker_cleanup_hook_runs_after_each_job(monkeypatch):
     """A cleanup hook is worker-local and runs after the job, not before it:
     the offline warm uses it to drop model-sized derivation registries before
     the next model, without making cleanup failure the job's failure."""
     calls = []
     monkeypatch.setattr(_sweep_pool, "_worker_cleanup",
                         (lambda: calls.append("cleanup"),))
-    monkeypatch.setattr(
-        _sweep_pool, "run_recorded",
-        lambda _inherited, fn, *args, **kwargs: (fn(*args, **kwargs), None))
-
-    assert _sweep_pool._run_recorded_with_cleanup(None, abs, -2)[0] == 2
+    assert _sweep_pool._run_with_cleanup(abs, -2) == 2
     assert calls == ["cleanup"]
 
 

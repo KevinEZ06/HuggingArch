@@ -27,7 +27,6 @@ import threading
 from typing import (Any, Callable, FrozenSet, Mapping,
                    Optional, Tuple)
 
-from backend.code_trace.provider import Growing, provider
 from backend.fingerprint import data_version
 from backend.measure.cache import (KeyedCache, MemoryBackend, per_job,
                                         deep_size_of, reachable_ids)
@@ -64,8 +63,6 @@ class SharedWalkCells:
     cells: StepCells
     key: WalkCellKey
     cache_key: str
-    #: The code every computation that read this entry ran.
-    trace: Growing = field(default_factory=Growing, repr=False)
     _readers: dict[str, Any] = field(default_factory=dict, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -187,17 +184,13 @@ def shared_walk_cells(resolved: Any, parallel: Any, precision: Any, *,
     binding may read checkpoint fields (the Mamba scan chunk, for example)
     that the model footprint digest does not change.
     """
-    p = provider()
-    # The key is derivation, not a dependency of what the entry holds.
-    with p.untraced():
-        key = WalkCellKey(model_id=model_id, version=data_version(resolved),
-                          config=json.dumps(resolved.config, sort_keys=True,
-                                            default=str, separators=(",", ":")),
-                          parallel=repr(parallel), precision=precision.key)
+    key = WalkCellKey(model_id=model_id, version=data_version(resolved),
+                      config=json.dumps(resolved.config, sort_keys=True,
+                                        default=str, separators=(",", ":")),
+                      parallel=repr(parallel), precision=precision.key)
 
     def build() -> SharedWalkCells:
         return SharedWalkCells(resolved, StepCells(), key, key.key())
 
     entry = WALK_CELLS.get_or_compute(key.key(), build)
-    p.attach(entry.trace)
     return entry

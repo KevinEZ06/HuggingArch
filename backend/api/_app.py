@@ -32,7 +32,6 @@ logger = logging.getLogger(__name__)
 # them through the same SSE generator that `POST /propose-op?chain_review=true`
 # uses. On by default; OP_PIPELINE_ENABLED=0 turns it off.
 from backend.api import offload as _offload
-from backend.code_trace.provider import seal as code_trace_seal
 from backend.measure import pool
 from backend.measure.lookup import MeasurementsUnavailable
 from backend.op_workers.pipeline import coordinator as _op_pipeline
@@ -174,10 +173,6 @@ async def _lifespan(_app: FastAPI):
     if not pool.in_test_run():
         for start in _background_loops:
             start()
-    # The code this server runs is fixed before it answers anything
-    # (`code_trace.provider.seal`; nothing under `GlobalHash`) — last, so the
-    # workers' prestart timer is not held back by it.
-    code_trace_seal()
     try:
         yield
     finally:

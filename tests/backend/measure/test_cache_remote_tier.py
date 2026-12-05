@@ -14,9 +14,8 @@ from backend.measure.cache import (REMOTE_TRACE_PREFIX, TRACE_FIELD, DiskBackend
 
 
 def _trace() -> Trace:
-    """What the running code's provider records for a computation."""
-    p = provider()
-    return p.end(p.begin(nested=True))
+    """The running code's global trace."""
+    return provider().trace()
 
 
 def _stored(value):

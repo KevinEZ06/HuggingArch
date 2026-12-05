@@ -156,14 +156,7 @@ class SolPool:
                     trace = (traces or {}).get(recordId) or carried.get(recordId)
                     if trace is None:
                         if fallback is None:
-                            fallback = provider().snapshot()
-                        if fallback is None:
-                            message = ("an SOL record names no trace and no "
-                                       "computation is open to take one from")
-                            # Strict (tests): loud, past the write's own
-                            # failure-is-a-miss handling below.
-                            raise (RuntimeError if provider().strict
-                                   else ValueError)(message)
+                            fallback = provider().trace()
                         trace = fallback
                     recordTraces[recordId] = TRACES.put(trace)
                     bodies[trace.id] = trace.to_json()
@@ -366,9 +359,7 @@ class SolPool:
 
     def record(self, key: str, recordId: str) -> Any:
         """One record, seeking its byte range; missing, corrupt, or computed
-        by code the running code no longer matches (its trace) is a miss. A
-        record read hands its trace to the computations open around the
-        read: what they read depends on the code that computed it."""
+        by code the running code no longer matches (its trace) is a miss."""
         answer = self.record_with_digest(key, recordId)
         return None if answer is None else answer[0]
 
@@ -380,10 +371,8 @@ class SolPool:
         re-deriving the record's content identity at every cache read.
         """
         trace = self.recordTrace(key, recordId)
-        p = provider()
-        if trace is None or not p.valid(trace):
+        if trace is None or not provider().valid(trace):
             return None
-        p.merge(trace)
         cacheKey = (key, recordId)
         with self._lock:
             if cacheKey in self._hot:

@@ -3402,47 +3402,39 @@ def _kept_overlay(
            # An anchor's walk is the one its points move from; a published
            # point's is the one right there (`pipeline.analyze(anchor=)`).
            bool(overlay_kwargs.get("anchor")))
-    # A code-trace recording names every function the result depends on;
-    # a cache hit skips the walk, so its trace would be short of the
-    # producer's. Bypass the cache while a recording is active beyond the
-    # import recording — the oracle's road, not the warm's.
-    from backend.code_trace.provider import provider as _trace_provider
-    _recording = _trace_provider().traced
-    if not _recording:
-        with _KEPT_OVERLAYS_LOCK:
-            def origin(walk: Any) -> dict:
-                anchored = (walk.analysis.per_op_timing
-                            or walk.analysis.pre_per_op_timing)
-                return anchored[0]["point_law"]["point"] if anchored else {}
+    with _KEPT_OVERLAYS_LOCK:
+        def origin(walk: Any) -> dict:
+            anchored = (walk.analysis.per_op_timing
+                        or walk.analysis.pre_per_op_timing)
+            return anchored[0]["point_law"]["point"] if anchored else {}
 
-            def target(walk: Any) -> dict:
-                return {**origin(walk), "B": max(1, int(anchor_batch or 1)),
-                        "s_input": int(context)}
+        def target(walk: Any) -> dict:
+            return {**origin(walk), "B": max(1, int(anchor_batch or 1)),
+                    "s_input": int(context)}
 
-            # The kept walk every reader of the point reads (`first_right`):
-            # right on this card and, unless the caller anchors there, its
-            # domain there admitting the point.
-            cached = first_right(
-                _KEPT_OVERLAYS.get(key, ()), p.card.environment,
-                domain_of=lambda walk: walk.analysis.rewrite.domain,
-                admits=(None if overlay_kwargs.get("anchor") else
-                        lambda walk, there: there.admits(target(walk))))
-            if cached is not None:
-                (here,) = walks_on({phase: cached}, p.card).values()
-                _KEPT_OVERLAYS.move_to_end(key)
-                at = target(cached)
-                if (cached.deployment.gpu_sku == p.gpu_sku
-                        and origin(cached) == at):
-                    return cached
-                # The walk is the kept one, read on this card; the point
-                # and the priced columns are the caller's. Read it there
-                # through `rows_at`, the road every moved point takes.
-                return _reprice_overlay(
-                    here, p, Point(at, anchor=bool(
-                        overlay_kwargs.get("anchor"))), overlay_kwargs)
+        # The kept walk every reader of the point reads (`first_right`):
+        # right on this card and, unless the caller anchors there, its
+        # domain there admitting the point.
+        cached = first_right(
+            _KEPT_OVERLAYS.get(key, ()), p.card.environment,
+            domain_of=lambda walk: walk.analysis.rewrite.domain,
+            admits=(None if overlay_kwargs.get("anchor") else
+                    lambda walk, there: there.admits(target(walk))))
+        if cached is not None:
+            (here,) = walks_on({phase: cached}, p.card).values()
+            _KEPT_OVERLAYS.move_to_end(key)
+            at = target(cached)
+            if (cached.deployment.gpu_sku == p.gpu_sku
+                    and origin(cached) == at):
+                return cached
+            # The walk is the kept one, read on this card; the point
+            # and the priced columns are the caller's. Read it there
+            # through `rows_at`, the road every moved point takes.
+            return _reprice_overlay(
+                here, p, Point(at, anchor=bool(
+                    overlay_kwargs.get("anchor"))), overlay_kwargs)
     walk = overlay_walk(phase=phase, **overlay_kwargs)
-    if not _recording:
-        _remember_kept_overlay(key, walk)
+    _remember_kept_overlay(key, walk)
     return walk
 
 def _reprice_overlay(walk: Any, p: _CapacityPreparation, point: Point,

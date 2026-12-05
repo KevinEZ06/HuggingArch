@@ -78,7 +78,6 @@ from fastapi.responses import JSONResponse, Response
 from backend.api._models import InferenceEstimateRequest
 from backend.measure.scope import of_request
 from backend.arch.loader import default_loader_generation, get_default_loader
-from backend.code_trace.provider import seal as code_trace_seal
 from backend.fingerprint import engine_code_version, engine_version, shared_data_version
 from backend.hf import metadata as hf_metadata
 from backend.measure import pool
@@ -228,7 +227,7 @@ def _go_off_process(deadline_s: Optional[float], *,
     global _off_process, _deadline_s, _answers_requests
     pool.configure_workers(
         imports=("backend.api",),
-        prepare=(code_trace_seal, get_default_loader, engine_code_version,
+        prepare=(get_default_loader, engine_code_version,
                  shared_data_version, engine_version),
         cleanup=cleanup)
     _off_process = True
