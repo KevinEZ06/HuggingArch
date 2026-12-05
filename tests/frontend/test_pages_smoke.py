@@ -20,6 +20,7 @@ retries.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -163,7 +164,7 @@ def _frontier_view(phase: str = "decode", points=None) -> dict:
 
 _FRONTIER_VIEW = _frontier_view()
 _GALLERY_MODEL = {
-    "family": "deepseek", "total_params": 671e9, "active_params": 37e9, "is_moe": True,
+    "family": "deepseek-ai", "total_params": 671e9, "active_params": 37e9, "is_moe": True,
     "release_date": "2024-12-26",
     "kv_per_request": {
         "as_shipped": {"262144": {"result_bytes": 7e7}, "1048576": {"result_bytes": 2.8e8}},
@@ -182,10 +183,24 @@ _GALLERY = {
 }
 _FRONTIER_PT = {"tok_s_per_user": 50.0, "tok_s_per_gpu": 4000.0, "tpot_s": 0.02,
                 "batch": 64, "layout": "EP8·DP8", "num_gpus": 8}
+# The layout table every entry carries: the label a point names, and the
+# deployment behind it (`gallery_frontier._fold`). The label is one-way, so
+# this is where a page reads a point's layout from.
+_FRONTIER_LAYOUTS = [
+    {"layout": "TP8", "points": 1,
+     "parallel": {"tp_attention": 8, "tp_dense_ffn": 8, "tp_moe_expert": 8,
+                  "ep_moe": 1, "cp": 1, "pp": 1, "dp_attention": 1, "dp_replicas": 1}},
+    {"layout": "EP8·DP8", "points": 1,
+     "parallel": {"tp_attention": 1, "tp_dense_ffn": 1, "tp_moe_expert": 1,
+                  "ep_moe": 8, "cp": 1, "pp": 1, "dp_attention": 8, "dp_replicas": 1}},
+]
 _FRONTIER = {
     "seq_lens": [1024],
-    "config": {"gpu_sku": "B200", "max_gpus": 8, "output_tokens": 256},
-    "models": [{"model_id": "deepseek-ai/DeepSeek-V3", "error": None, "layouts": [],
+    # The landing card, because that is the card a page asks for first and
+    # the page refuses an answer that names another one.
+    "config": {"gpu_sku": "H100-SXM", "max_gpus": 8, "output_tokens": 256},
+    "models": [{"model_id": "deepseek-ai/DeepSeek-V3", "error": None,
+                "layouts": _FRONTIER_LAYOUTS,
                 "frontier": {"1024": [
                     {**_FRONTIER_PT, "tok_s_per_user": 300.0, "tok_s_per_gpu": 300.0,
                      "batch": 1, "layout": "TP8", "num_gpus": 8},
@@ -193,6 +208,18 @@ _FRONTIER = {
                {"model_id": "deepseek-ai/DeepSeek-V3.2", "error": None, "layouts": [],
                 "frontier": {"1024": []}}],
 }
+def _frontier_for(body: dict):
+    """`/gallery/frontier` prices ONE card a call and says in `config`
+    which card it priced; the page checks that against the card it asked
+    for and refuses a mismatch, so a stub answers the card it was asked
+    about rather than always the same one."""
+    def answer(query: dict) -> dict:
+        return {**body, "config": {**body["config"],
+                                   "gpu_sku": query.get("gpu_sku")
+                                   or body["config"]["gpu_sku"]}}
+    return answer
+
+
 _CORPUS_ROW = {
     "op": "rmsnorm", "signature": "rmsnorm", "framework": "flashinfer", "framework_version": "0.6.16",
     "kernel_impl": "flashinfer_rmsnorm", "gpu": "B200", "phase": "prefill", "parallel": "tp=1",
@@ -506,7 +533,7 @@ class Session:
             "/inference/estimate-sweep/frontier": _COMPARE_FRONTS,
             "/inference/compute-graph": _GRAPH,
             "/gallery/models": _GALLERY,
-            "/gallery/frontier": _FRONTIER,
+            "/gallery/frontier": _frontier_for(_FRONTIER),
             "/fusion/registry": _fixture("fusion_registry.json"),
             "/dim-glossary": {"items": {}},
             "/inspector/examples": {"examples": ["deepseek-ai/DeepSeek-V3"]},
@@ -1792,18 +1819,33 @@ def test_inference_scaling_fires_for_model_with_trailing_space(browser_base):
 
 
 def test_gallery_superseded_request_is_not_a_failure(browser_base):
+    """A card dropped while its frontier is still computing: the ask is
+    abandoned, which is not a failure to report — and the card waiting
+    behind it (the asks go out one at a time) goes next rather than
+    waiting on an answer nobody wants."""
     browser, base = browser_base
     s = Session(browser, base)
     s.hold = {"/gallery/frontier"}
     s.goto("/gallery.html")
     assert s.wait_for(lambda: s.count("/gallery/frontier") >= 1)
-    # Another GPU than the landing one supersedes the held request (the
-    # default is the gallery's, so ask the page rather than naming one).
-    other = s.page.eval_on_selector(
-        "#g-gpu", "el => [...el.options].map(o => o.value).find(v => v !== el.value)")
-    s.page.select_option("#g-gpu", other)
-    assert s.wait_for(lambda: s.count("/gallery/frontier") >= 2)
-    s.page.wait_for_timeout(300)
+    held = s.page.inner_text("#g-gpu summary")
+    open_pick(s, "g-gpu")
+    rows = s.page.eval_on_selector_all(
+        "#g-gpu input[type=checkbox]", "els => els.map(e => e.value)")
+    landing = next(v for v in rows if v in held)
+    other = next(v for v in rows if v not in held)
+    # Holding a second card does not ask for it yet: the first card's ask
+    # is still out, and a cold card is a full-corpus sweep.
+    s.page.check(f"#g-gpu input[value='{other}']")
+    s.page.wait_for_timeout(500)
+    assert s.count("/gallery/frontier") == 1, s.requests["/gallery/frontier"]
+    # Dropping the card that is computing supersedes its ask, and the one
+    # behind it goes out at once.
+    s.page.uncheck(f"#g-gpu input[value='{landing}']")
+    s.page.keyboard.press("Escape")
+    assert s.wait_for(lambda: s.count("/gallery/frontier") >= 2), \
+        s.requests["/gallery/frontier"]
+    assert s.requests["/gallery/frontier"][-1]["query"]["gpu_sku"] == other
     status = s.page.inner_text("#g-status")
     assert "Failed" not in status, status
     s.hold = set()
@@ -1830,15 +1872,312 @@ def test_a_gallery_link_from_before_the_inspector_took_root_lands_on_the_gallery
     assert "gpu=H100-SXM" in s.page.evaluate("location.hash")
 
 
+def test_gallery_draws_several_cards_in_one_set_of_axes(browser_base):
+    """Holding a second card asks for that card alone — the first card's
+    curves stay on the chart, they are not re-asked — and every drawn curve
+    says which card priced it."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        # The route prices one card a call; the stub answers as it does.
+        "/gallery/frontier": _frontier_for(_FRONTIER),
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: s.count("/gallery/frontier") >= 1)
+
+    def asked() -> list:
+        return [r["query"].get("gpu_sku") for r in s.requests["/gallery/frontier"]]
+
+    assert s.wait_for(lambda: asked() == ["H100-SXM"]), asked()
+    s.page.wait_for_selector("#g-coverage .g-cov-row", timeout=15000)
+    open_pick(s, "g-gpu")
+    s.page.check("#g-gpu input[value='B200']")
+    s.page.keyboard.press("Escape")
+    # One more ask, for the card that joined — and only for it.
+    assert s.wait_for(lambda: asked() == ["H100-SXM", "B200"]), asked()
+    s.page.wait_for_timeout(500)
+    assert asked() == ["H100-SXM", "B200"], asked()
+    # One curve per (model, card), each naming its card.
+    rows = "#g-coverage .g-cov-row[data-model='deepseek-ai/DeepSeek-V3']"
+    assert s.wait_for(lambda: s.page.locator(rows).count() == 2)
+    assert sorted(s.page.eval_on_selector_all(
+        rows, "els => els.map(e => e.dataset.gpu)")) == ["B200", "H100-SXM"]
+    assert "H100-SXM" in s.page.inner_text("#g-status")
+    assert "B200" in s.page.inner_text("#g-status")
+    s.assert_clean()
+
+
+def test_a_gallery_link_holds_its_cards_in_the_pickers_order(browser_base):
+    """A link names its cards in whatever order it likes; the page holds
+    them in the one order it deals line forms in (`axes.gpus`), so the
+    reader's first touch of the picker does not swap two curves' dashes
+    under a chart they are already reading."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        "/gallery/frontier": _frontier_for(_FRONTIER),
+    })
+    def forms() -> str:
+        """The chart's own sentence about which form each card got —
+        what a reader would see move if the order moved."""
+        text = s.page.inner_text("main")
+        said = re.search(r"Each card is one line form \(([^)]*)\)", text)
+        return said.group(1) if said else ""
+
+    # Named B200 first; the axes list H100-SXM first.
+    s.goto("/gallery.html#gpu=B200,H100-SXM")
+    assert s.wait_for(lambda: forms() != "")
+    named_backwards = forms()
+    # The cards are named in the axes' order, whatever the link's was.
+    assert named_backwards.index("H100-SXM") < named_backwards.index("B200"), \
+        named_backwards
+    # The asks go out one at a time, the card on screen first: every held
+    # card at once would leave all but one waiting out its own quiet
+    # window behind the compute pool.
+    def asked() -> list:
+        return [r["query"].get("gpu_sku") for r in s.requests["/gallery/frontier"]]
+    # Serial, so the second only goes out once the first has landed.
+    assert s.wait_for(lambda: len(asked()) == 2), asked()
+    assert asked() == ["H100-SXM", "B200"], asked()
+
+    # The other order is the same chart: a form belongs to its card, not
+    # to where the link happened to mention it.
+    s.goto("/gallery.html#gpu=H100-SXM,B200")
+    assert s.wait_for(lambda: forms() != "")
+    assert forms() == named_backwards, (forms(), named_backwards)
+    s.assert_clean()
+
+
+def test_gallery_point_opens_that_deployment_in_inference(browser_base):
+    """Clicking a point on the decode frontier opens the Inference page on
+    THAT deployment, priced the way the clicked LINE is priced: the card
+    the curve was on, the context tab, the point's own batch, its layout,
+    the Gallery's floors and output length, and the roofline-only mode for
+    a point read off the solid line. What is asserted is the estimate the
+    plan then asks for — the link is the means, the request is the thing
+    that has to be the point.
+
+    ECharts draws to a canvas, so a point is not an element to click: the
+    spot is arithmetic over the chart's box and the inset the chart itself
+    publishes (`data-plot-inset`), with the fixture's own point values and
+    the axes' documented span (linear from zero to 1.05× the maximum).
+    The click lands NEAR the point rather than on it, which is the whole
+    of what makes the points clickable at all.
+    """
+    browser, base = browser_base
+    s = Session(browser, base)
+    # Tall enough for the whole plot to sit below the nav once centred.
+    s.page.set_viewport_size({"width": 1400, "height": 1000})
+    s.goto("/gallery.html")
+    s.page.wait_for_selector("#g-coverage .g-cov-row", timeout=20000)
+    # The chart draws itself once it is near the viewport, so the card has
+    # to come into view before its canvas exists to be clicked.
+    s.page.locator("#g-coverage").scroll_into_view_if_needed()
+    plot = s.page.locator("xpath=//*[@id='g-coverage']/ancestor::*"
+                          "[contains(@class,'card')][1]//*[@data-plot-inset]").first
+    plot.wait_for(timeout=15000)
+    plot.evaluate("el => el.scrollIntoView({ block: 'center' })")
+    s.page.wait_for_timeout(400)
+    canvas = plot.locator("canvas").first
+    box = canvas.bounding_box()
+    left, right, top, bottom = [
+        float(v) for v in plot.get_attribute("data-plot-inset").split(",")]
+    plot_w = box["width"] - left - right
+    plot_h = box["height"] - top - bottom
+    # The fixture's EP8·DP8 point: 50 tok/s/user at 4000 tok/s/GPU, on
+    # axes that run from zero to 1.05× the largest value drawn.
+    def at(xv: float, yv: float) -> tuple[float, float]:
+        return (box["x"] + left + plot_w * (xv / (300.0 * 1.05)),
+                box["y"] + top + plot_h * (1 - yv / (4000.0 * 1.05)))
+    at_x, at_y = at(50.0, 4000.0)
+    # Deliberately NOT on the point: a click near the CURVE opens the
+    # point it was aimed at. The chart hit-tests a five-pixel symbol and
+    # a two-pixel stroke, which is not a target a reader can aim at, so
+    # the click is taken on the canvas and measured to the line. Here it
+    # lands a fifth of the way along the segment — much nearer this
+    # point than the other, which is most of the plot away.
+    far_x, far_y = at(300.0, 300.0)
+    s.page.mouse.click(at_x + (far_x - at_x) * 0.2, at_y + (far_y - at_y) * 0.2)
+    assert s.wait_for(lambda: "inference.html" in s.page.url), \
+        "a click on the curve opened nothing"
+
+    # The estimate the plan asks for IS the point that was clicked.
+    assert s.wait_for(lambda: s.count("/inference/estimate") >= 1)
+    body = s.requests["/inference/estimate"][-1]["body"]
+    assert body["model_id"] == "deepseek-ai/DeepSeek-V3", body
+    assert body["gpu_sku"] == "H100-SXM", body
+    assert body["avg_input_tokens"] == 1024, body
+    assert body["avg_output_tokens"] == 256, body
+    assert body["decode_batch_size"] == 64, body
+    # Its layout, every axis of it — read off the entry's layout table,
+    # never parsed back out of the label.
+    assert body["parallel"]["ep_moe"] == 8, body["parallel"]
+    assert body["parallel"]["dp_attention"] == 8, body["parallel"]
+    assert body["parallel"]["tp_attention"] == 1, body["parallel"]
+    assert body["parallel"]["cp"] == 1, body["parallel"]
+    # The solid line is the roofline, so the plan prices the roofline: in
+    # the measured mode the number would not be the one just looked at.
+    assert body["selection_mode"] == "theoretical_only", body
+    assert float(body["comm_latency_us"]) == COMM_LATENCY_US_DEFAULT, body
+    assert float(body["launch_floor_us"]) == LAUNCH_FLOOR_US_DEFAULT, body
+    assert s.wait_for(
+        lambda: s.page.input_value("#infer-model") == "deepseek-ai/DeepSeek-V3")
+    s.assert_clean()
+
+
+def test_gallery_says_which_points_have_no_plan_to_open(browser_base):
+    """A point this link cannot state cannot be opened as a plan, and the
+    page says so — opening some OTHER deployment under that point's name
+    is the failure this refusal exists to avoid. Two ways to be
+    unstatable: a layout the entry never described, and a layout whose
+    deployment has an axis the link has no key for."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        "/gallery/frontier": _frontier_for({
+            **_FRONTIER,
+            "models": [{**_FRONTIER["models"][0],
+                        # Named, but not described.
+                        "layouts": [{"layout": "TP8", "points": 1},
+                                    {"layout": "EP8·DP8", "points": 1}]},
+                       _FRONTIER["models"][1]],
+        }),
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: s.page.query_selector("#g-no-plan") is not None)
+    note = s.page.inner_text("#g-no-plan")
+    assert "TP8" in note and "EP8·DP8" in note, note
+    s.assert_clean()
+
+
+def test_gallery_refuses_a_layout_the_link_cannot_state(browser_base):
+    """`ParallelConfig` has axes the Inference page's hash has no key for
+    (`dcp`, `sequence_parallel`, `world_degrees` — its own docstring says
+    new kinds of splitting arrive without new fields). The frontier does
+    not produce them today; the day it does, the link must refuse rather
+    than drop them and open a deployment that is not the point."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        "/gallery/frontier": _frontier_for({
+            **_FRONTIER,
+            "models": [{**_FRONTIER["models"][0], "layouts": [
+                # Fully described, and with a decode context-parallel
+                # split the link has no key for.
+                {**_FRONTIER_LAYOUTS[0],
+                 "parallel": {**_FRONTIER_LAYOUTS[0]["parallel"], "dcp": 2}},
+                _FRONTIER_LAYOUTS[1],
+            ]}, _FRONTIER["models"][1]],
+        }),
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: s.page.query_selector("#g-no-plan") is not None)
+    note = s.page.inner_text("#g-no-plan")
+    assert "TP8" in note, note
+    # The other layout says nothing the link cannot carry, so it is not
+    # refused with it.
+    assert "EP8·DP8" not in note, note
+    s.assert_clean()
+
+
+def test_gallery_refuses_a_frontier_for_another_card(browser_base):
+    """A card's curves under another card's name is the one failure this
+    page cannot be looked at to find, so the answer's own `config.gpu_sku`
+    is checked against the card asked for and a mismatch is an error, not
+    a curve."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        # Always answers B200, whatever it was asked.
+        "/gallery/frontier": {**_FRONTIER,
+                              "config": {**_FRONTIER["config"], "gpu_sku": "B200"}},
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: "Failed" in s.page.inner_text("#g-status"))
+    assert s.wait_for(lambda: "asked H100-SXM, the frontier answered B200"
+                      in s.page.inner_text("main")), s.page.inner_text("main")[:400]
+    # And nothing of the wrong card is drawn.
+    assert s.page.locator("#g-coverage .g-cov-row").count() == 0
+    s.assert_clean()
+
+
+def test_gallery_opens_on_the_declared_vendors(browser_base):
+    """The vendor hold starts at the backend's declaration, so a model
+    from another vendor is in the list but not in the charts until the
+    reader holds its vendor."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        "/gallery/models": {
+            **_GALLERY,
+            "models": [
+                *_GALLERY["models"],
+                {**_GALLERY_MODEL, "model_id": "someone-else/Big-1T",
+                 "family": "someone-else", "arch_identity": "zzzz"},
+            ],
+        },
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: "models shown" in s.page.inner_text("#g-f-count"))
+    # Three models pass the size filter; the vendor hold leaves two.
+    assert s.page.inner_text("#g-f-count").startswith("2 / 3"), \
+        s.page.inner_text("#g-f-count")
+    assert s.page.locator(
+        ".g-pick-chip input[value='someone-else/Big-1T']").count() == 0
+    # Holding its vendor brings it in — the corpus is one tick away, not gone.
+    open_pick(s, "g-f-vendor")
+    s.page.check("#g-f-vendor input[value='someone-else']")
+    s.page.keyboard.press("Escape")
+    assert s.wait_for(lambda: s.page.locator(
+        ".g-pick-chip input[value='someone-else/Big-1T']").count() == 1)
+    s.assert_clean()
+
+
+def test_gallery_checks_one_checkpoint_per_architecture(browser_base):
+    """Checkpoints that share an architecture at one set of sizes draw the
+    same curve, so the default selection checks the newest of them once —
+    the others stay in the list, one click away."""
+    browser, base = browser_base
+    s = Session(browser, base, overrides={
+        "/gallery/models": {
+            **_GALLERY,
+            "models": [
+                {**_GALLERY_MODEL, "model_id": "deepseek-ai/DeepSeek-V3",
+                 "arch_identity": "aaaa", "release_date": "2024-12-26"},
+                {**_GALLERY_MODEL, "model_id": "deepseek-ai/DeepSeek-R1",
+                 "arch_identity": "aaaa", "release_date": "2025-01-20"},
+                {**_GALLERY_MODEL, "model_id": "deepseek-ai/DeepSeek-V3.2",
+                 "arch_identity": "bbbb", "release_date": "2025-09-29"},
+            ],
+        },
+    })
+    s.goto("/gallery.html")
+    assert s.wait_for(lambda: "in the charts" in s.page.inner_text("#g-pick-count"))
+    # Three checkpoints, two architectures, two lines.
+    assert s.page.inner_text("#g-pick-count").startswith("2 / 3"), \
+        s.page.inner_text("#g-pick-count")
+    # The newest of the two stands for the architecture.
+    checked = s.page.eval_on_selector_all(
+        ".g-pick-chip input:checked", "els => els.map(e => e.value)")
+    assert sorted(checked) == [
+        "deepseek-ai/DeepSeek-R1", "deepseek-ai/DeepSeek-V3.2"], checked
+    # Unfolding is one click: the chip of the one not checked is still there.
+    assert s.page.locator(
+        ".g-pick-chip input[value='deepseek-ai/DeepSeek-V3']").count() == 1
+    s.assert_clean()
+
+
 def test_gallery_gpu_picker_lists_the_gallery_series_only(browser_base):
     """The picker offers `axes.json`'s GPUs, not the whole spec table: the
     frontier route refuses another SKU."""
     browser, base = browser_base
     s = Session(browser, base)
     s.goto("/gallery.html")
+    s.page.wait_for_selector("#g-gpu summary", timeout=15000)
+    open_pick(s, "g-gpu")
     def skus():
-        return s.page.eval_on_selector_all("#g-gpu option", "els => els.map(e => e.value)")
-    assert s.wait_for(lambda: skus() == ["B200", "H100-SXM"]), skus()
+        return s.page.eval_on_selector_all(
+            "#g-gpu input[type=checkbox]", "els => els.map(e => e.value)")
+    # In the axes' order, which is the order the line forms are dealt in.
+    assert s.wait_for(lambda: skus() == ["H100-SXM", "B200"]), skus()
+    # One card has to stay held: a frontier is priced on a card, so the one
+    # held card cannot be unticked and nothing offers to clear the control.
+    assert s.page.locator("#g-gpu input[value='H100-SXM']").is_disabled()
+    assert s.page.locator("#g-gpu [data-pick-clear]").count() == 0
     s.assert_clean()
 
 
@@ -1891,7 +2230,7 @@ def test_gallery_speculative_switch_reasks_the_frontier_under_its_draft(browser_
         {**_FRONTIER["models"][0], "draft_errors": [
             {"layout": "TP8", "draft_tokens": 1, "error": "verify refused"}]},
         {**_FRONTIER["models"][1], "draft_unavailable": "no MTP stack"}]}
-    s = Session(browser, base, overrides={"/gallery/frontier": no_draft})
+    s = Session(browser, base, overrides={"/gallery/frontier": _frontier_for(no_draft)})
     s.goto("/gallery.html")
     assert s.wait_for(lambda: s.count("/gallery/frontier") >= 1)
     s.page.wait_for_selector("#g-dec-tab-1024", timeout=15000)
@@ -2525,7 +2864,7 @@ def test_gallery_coverage_panel_draws_the_servers_coverage(browser_base):
             "unplaced": {"keys": 1, "top": [{"key": "concat", "points": 2}]}}}}}
     read = {**_FRONTIER, "models": [
         {**_FRONTIER["models"][0], "measured_track": track}, _FRONTIER["models"][1]]}
-    s = Session(browser, base, overrides={"/gallery/frontier": read})
+    s = Session(browser, base, overrides={"/gallery/frontier": _frontier_for(read)})
     s.goto("/gallery.html")
     s.page.wait_for_selector("#g-coverage .g-cov-row", timeout=15000)
     row = s.page.locator('#g-coverage .g-cov-row[data-model="deepseek-ai/DeepSeek-V3"]')
@@ -2544,7 +2883,7 @@ def test_gallery_coverage_panel_draws_the_servers_coverage(browser_base):
 
     lake_down = {**_FRONTIER, "models": [
         {**m, "measured_track": {"state": "unavailable"}} for m in _FRONTIER["models"]]}
-    s2 = Session(browser, base, overrides={"/gallery/frontier": lake_down})
+    s2 = Session(browser, base, overrides={"/gallery/frontier": _frontier_for(lake_down)})
     s2.goto("/gallery.html")
     s2.page.wait_for_selector("#g-coverage-none", timeout=15000)
     assert "could not be read" in s2.page.inner_text("#g-coverage-none")

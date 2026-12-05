@@ -16,7 +16,7 @@ from backend.arch.eval.precision import PRESETS
 from backend.arch.eval.cache_view import cache_view_from_analysis
 from backend.arch.eval.program import Program
 from backend.arch.eval.transforms import Deployment
-from backend.arch.loader import get_default_loader
+from backend.arch.loader import arch_dims_fingerprint, get_default_loader
 from backend.arch.snapshots import iter_snapshot_ids, load_release_date, snapshot_path
 from backend.measure import pool
 from backend.inference.capacity import sweep_points
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 KV_SEQ_LENS = [262144, 1048576]
 # The same stamp for a model's deployment-independent facts entry
 # (`model_facts_cached`) — bump when `_model_facts_into` changes its fields.
-_FACTS_SCHEMA = "gallery-facts-v6"
+_FACTS_SCHEMA = "gallery-facts-v7"
 KV_TITLE = "Per-request KV cache"
 #: The KV leaderboard's precisions: every preset that sets nothing but the
 #: cache (as shipped sets nothing). The leaderboard draws the cache alone,
@@ -116,8 +116,14 @@ _GALLERY = KeyedCache(
 # parses about twice what plain decode's does. It is kept on disk and in
 # the remote tier only (`_FRONTIER`): no process holds an entry in memory. On
 # disk an entry is gzip level 1 (`DiskBackend(compress=True)`, declared on
-# the artifact's tier): DeepSeek-V3 1.6 MB, V4-Flash 5.3 MB, the six GPUs'
-# set ~0.4 GB inside this tier's share; reading V4-Flash's costs 0.69 s
+# the artifact's tier): DeepSeek-V3 1.6 MB, V4-Flash 5.3 MB, ~0.4 GB inside
+# this tier's share for the six cards the picker offered when that was
+# measured. An entry is per model and CARD, so each card the picker gains
+# adds its own, even where it only restamps a kept walk — and not a flat
+# share each: a card's entry carries one point per layout, and the
+# tensor-parallel span a layout may take is the card's NODE width
+# (`parallel_sweep.frontier_layouts`), so a 72-wide GB200 or GB300 entry
+# holds more layouts than an 8-wide B200 or B300 one. Reading V4-Flash's costs 0.69 s
 # against 0.61 s plain, writing it 0.19 s more. The remote tier keeps the
 # JSON (jsonb), so an entry above its 8 MiB limit stays local.
 # What a page reads is a view's drawing — the frontier points under its
@@ -225,6 +231,11 @@ def _model_facts_into(
         raise ValueError(f"config unavailable for {model_id}")
     if resolved is None:
         return
+    # What this model IS, as one digest: equal digests are one architecture
+    # at one set of sizes, so they answer alike wherever the answer reads
+    # the model alone. The page checks one of each by default instead of
+    # drawing `DeepSeek-R1`, `V3` and `V3.1` three times over one curve.
+    entry["arch_identity"] = arch_dims_fingerprint(resolved)
     entry["attention_families"] = _attention_families(resolved)
     # --- main params (aux groups like MTP excluded, matching the
     # convention analyzer._analyze_from_spec uses for the dashboard) ---
@@ -269,6 +280,10 @@ def _empty_facts(model_id: str) -> Dict[str, Any]:
         # Attention display labels (MLA / DSA / KDA / GQA / ...). A hybrid
         # model can have several; empty until a spec resolves.
         "attention_families": [],
+        # `arch_dims_fingerprint` — one architecture at one set of sizes,
+        # as one digest. Models that share it answer alike wherever the
+        # answer reads the model alone; None until a spec resolves.
+        "arch_identity": None,
         "total_params": None,
         "active_params": None,
         # By leaderboard precision (`KV_PRECISIONS`), then context: the

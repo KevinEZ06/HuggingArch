@@ -1,12 +1,18 @@
 {
   "landing_gpu": "H100-SXM",
+  "landing_vendors": [
+    "deepseek-ai",
+    "moonshotai",
+    "zai-org"
+  ],
   "gpus": [
     "H20",
     "H100-SXM",
     "H200",
     "B200",
     "B300",
-    "GB200"
+    "GB200",
+    "GB300"
   ],
   "draft_tokens": [
     1,

@@ -355,7 +355,7 @@ manifest a producer wrote (a bundle kept with the Scaling ladder holds
 more). `warm.warm_walks_first` runs these first, models in parallel (every
 Gallery model on the Gallery's classes, the featured cohort on the Scaling
 series' too, `ensureCardWalks` / `ensureSharedWalks`), then the views,
-which read the kept bundles. Measured (Gallery's six cards, three classes,
+which read the kept bundles. Measured (the Gallery's six cards as it then was, three classes,
 every layout including Scaling's ladder): Qwen3-30B-A3B 120.8 s → 77.3 s,
 MiniMax-M2.7 143.2 s → 81.5 s; the bundles kept together equal, record for
 record, the ones kept class by class (`test_shared_sol_walks`). Over the
@@ -761,8 +761,8 @@ A structurally different road to the same rows, per claim:
 
 * Gallery: one walk per layout, plus a width-1 walk only where the domain
   says so (Kimi-K3, or a refused draft).
-* Cards: today 3 classes over the Gallery's 6 cards (H20/H100/H200,
-  B200/GB200, B300) and 5 over the Scaling sheet's 15. After stage 3, a
+* Cards: today 3 classes over the Gallery's 7 cards (H20/H100/H200,
+  B200/GB200, B300/GB300) and 5 over the Scaling sheet's 15. After stage 3, a
   model whose walk depends on no card fact walks once for all of them.
   Note the eval walk is already shared across cards; what repeats per card
   today is the serving build, the rows and the law.

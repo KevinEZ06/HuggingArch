@@ -283,19 +283,34 @@ AUDIT_PARALLEL: Dict[str, int] = {"ep_moe": 8, "dp_attention": 8}
 #: list (`gallery_axes.axes_payload`), what `/gallery/frontier` accepts and
 #: what the cache warm fills. They fall into three card environments
 #: (`card.Card.environment`) — H20/H100-SXM/H200 at compute capability 9.0,
-#: B200/GB200 at 10.0, B300 at 10.3 — so a model keeps three bundles for the
-#: six cards (`parallel_sweep.environment_cards`), and walks fewer where one
-#: walk's recorded decisions are right on several (`sol_data.contentDigest`).
+#: B200/GB200 at 10.0, B300/GB300 at 10.3 — so a model keeps three bundles
+#: for the seven cards (`parallel_sweep.environment_cards`), and walks fewer
+#: where one walk's recorded decisions are right on several
+#: (`sol_data.contentDigest`). A card joins the list at the END: the
+#: Gallery deals a card's line form by its place HERE (`seriesForm`), which
+#: is what keeps a card's dash the same whatever else is held and whatever
+#: a link says — so inserting one in the middle re-dashes every card after
+#: it, in links already written as well.
 #:
 #: Deliberately NOT the sweep series (`parallel_sweep.DEFAULT_SWEEP_GPUS`,
 #: every card of the sheet — the RTX-4090 Kernel Bench measures on among
 #: them): the Gallery publishes serving frontiers for this curated set.
-GALLERY_GPUS: List[str] = ["H20", "H100-SXM", "H200", "B200", "B300", "GB200"]
+GALLERY_GPUS: List[str] = [
+    "H20", "H100-SXM", "H200", "B200", "B300", "GB200", "GB300"]
 
 # Parallel presets `web/src/gallery/axes.json` still ships
 # (backend.inference.gallery_axes); test_sweep_grid pins it. The homepage
 # decode frontier spans every layout of a node and does not take a preset.
 GALLERY_LANDING_GPU: str = "H100-SXM"
+
+#: The vendors the Gallery opens on: its vendor filter's default, which is
+#: also what it checks by default (one model per architecture, the facts'
+#: `arch_identity`). The whole corpus is one click away — clearing the
+#: filter offers every vendor — but sixty curves is not a comparison, and
+#: the three frontier labs ship the architectures the serving questions are
+#: actually asked about. Each is an owner slug, which is what a model's
+#: `family` fact is (`gallery_overview._family_of`).
+GALLERY_LANDING_VENDORS: List[str] = ["deepseek-ai", "moonshotai", "zai-org"]
 GALLERY_PARALLEL_PRESETS: List[Dict[str, int]] = [
     dict(AUDIT_PARALLEL),
     {"tp_attention": 8, "tp_dense_ffn": 8, "tp_moe_expert": 8},

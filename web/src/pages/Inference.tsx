@@ -337,8 +337,10 @@ export function Inference() {
     if (h.in_tok) setInTok(axis(Number(h.in_tok)));
     if (h.out_tok) setOutTok(Math.max(0, Number(h.out_tok) || 0));
     if (h.frac) setFrac(Number(h.frac) || 0.9);
-    if (h.comm_lat && Number.isFinite(Number(h.comm_lat))) setCommLatencyUs(Math.max(0, Number(h.comm_lat)));
-    if (h.launch_floor && Number.isFinite(Number(h.launch_floor))) setLaunchFloorUs(Math.max(0, Number(h.launch_floor)));
+    // `"0"` is a floor the link states, not an absent one: a reader who
+    // priced a frontier with no launch floor gets that same floor here.
+    if (h.comm_lat !== undefined && Number.isFinite(Number(h.comm_lat))) setCommLatencyUs(Math.max(0, Number(h.comm_lat)));
+    if (h.launch_floor !== undefined && Number.isFinite(Number(h.launch_floor))) setLaunchFloorUs(Math.max(0, Number(h.launch_floor)));
     if (h.tie_tp === "0") setTieTp(false);
     if (h.tie_tp === "1") setTieTp(true);
     if (h.cp_scheme) setCpScheme(h.cp_scheme);

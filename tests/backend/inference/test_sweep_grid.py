@@ -11,6 +11,8 @@ from __future__ import annotations
 import pathlib
 import re
 
+import pytest
+
 from backend.inference.sweep_grid import (
     GALLERY_SEQ_LENS,
     ROUTINE_OUTPUT_TOKENS,
@@ -92,6 +94,7 @@ def test_react_gallery_axes_json_matches_sweep_grid():
         AUDIT_PARALLEL,
         GALLERY_GPUS,
         GALLERY_LANDING_GPU,
+        GALLERY_LANDING_VENDORS,
         GALLERY_PARALLEL_PRESETS,
     )
 
@@ -110,6 +113,20 @@ def test_react_gallery_axes_json_matches_sweep_grid():
     assert [g.sku for g in load_gpu_specs()] == DEFAULT_SWEEP_GPUS
     assert set(GALLERY_GPUS) <= set(DEFAULT_SWEEP_GPUS)
     assert "RTX-4090" in DEFAULT_SWEEP_GPUS and "RTX-4090" not in GALLERY_GPUS
+    # The vendors the page opens on are owner slugs the corpus ships. The
+    # axes refuse to be written otherwise (a vendor that ships nothing
+    # reaches the page as a filter holding nothing, which is what a reader
+    # clearing the filter looks like), so this asks the refusal, not the
+    # same subset twice.
+    import backend.inference.gallery_axes as ga
+    assert data["landing_vendors"] == list(GALLERY_LANDING_VENDORS)
+    live_vendors = ga.GALLERY_LANDING_VENDORS
+    try:
+        ga.GALLERY_LANDING_VENDORS = [*live_vendors, "nobody-ships-this"]
+        with pytest.raises(ValueError, match="nobody-ships-this"):
+            ga.axes_payload()
+    finally:
+        ga.GALLERY_LANDING_VENDORS = live_vendors
     # The gallery shows every model as shipped: no precision axis.
     assert "weight_dtypes" not in data
     assert "weight_dtype_options" not in data

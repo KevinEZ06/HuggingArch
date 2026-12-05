@@ -31,7 +31,13 @@ export type FrontierMeasuredTrack = {
 };
 
 export type CoverageRow = {
+  /** The row's id on the table: one row is one drawn CURVE, so a model
+   *  held on two cards is two rows. */
+  key: string;
   modelId: string;
+  /** The card this row's curve was priced on — its own, because the chart
+   *  draws several at once and the Kernel Bench rows are per card. */
+  gpuSku: string;
   label: string;
   color: string;
   track?: FrontierMeasuredTrack;
@@ -86,12 +92,11 @@ function whyNone(rows: CoverageRow[]): string | null {
 }
 
 export function CoverageTable({
-  rows, ctx, gpuSku,
+  rows, ctx,
 }: {
   rows: CoverageRow[];
   /** The chart's context tab, a `seq_lens` entry as a string. */
   ctx: string;
-  gpuSku: string;
 }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const reason = whyNone(rows);
@@ -106,7 +111,7 @@ export function CoverageTable({
     <div id="g-coverage" className="mt-4 pt-4 border-t border-gray-100">
       <h3 className="text-sm font-semibold text-gray-800">Kernel Bench coverage</h3>
       <p className="text-xs text-gray-400 mb-3">
-        At the GPU and context above, for each drawn model, how many of the decode step's ops Kernel Bench has measured, over the points on its SOL frontier: the bar is the median point's share, "best" the most covered point's ops; a point is drawn measured only when every op is. Expand a model for the kernels still unmeasured, most needed first.
+        At the cards and context above, for each drawn curve, how many of the decode step's ops Kernel Bench has measured, over the points on its SOL frontier: the bar is the median point's share, "best" the most covered point's ops; a point is drawn measured only when every op is. Expand a model for the kernels still unmeasured, most needed first.
       </p>
       {reason ? (
         <div id="g-coverage-none" className="text-xs text-gray-500 py-4">{reason}</div>
@@ -114,15 +119,16 @@ export function CoverageTable({
         <ul>
           {sorted.map((r) => {
             const cov = covOf(r);
-            const isOpen = !!open[r.modelId];
+            const isOpen = !!open[r.key];
             const hasDetail = !!cov && Object.keys(cov.states ?? {}).length > 0;
             return (
-              <li key={r.modelId} className="g-cov-row py-1 border-b border-gray-100 last:border-0" data-model={r.modelId}>
+              <li key={r.key} className="g-cov-row py-1 border-b border-gray-100 last:border-0"
+                data-model={r.modelId} data-gpu={r.gpuSku}>
                 <div className="flex items-center gap-3 text-xs">
                   <button type="button" disabled={!hasDetail}
                     className="w-4 text-gray-500 disabled:opacity-0"
-                    aria-expanded={isOpen} aria-label={`unmeasured kernels of ${r.modelId}`}
-                    onClick={() => setOpen((o) => ({ ...o, [r.modelId]: !o[r.modelId] }))}>
+                    aria-expanded={isOpen} aria-label={`unmeasured kernels of ${r.label}`}
+                    onClick={() => setOpen((o) => ({ ...o, [r.key]: !o[r.key] }))}>
                     {isOpen ? "▾" : "▸"}
                   </button>
                   <span className="w-48 truncate text-gray-800" title={r.modelId}>
@@ -149,7 +155,7 @@ export function CoverageTable({
                     </>
                   )}
                 </div>
-                {isOpen && cov ? <CoverageDetail cov={cov} modelId={r.modelId} gpuSku={gpuSku} /> : null}
+                {isOpen && cov ? <CoverageDetail cov={cov} modelId={r.modelId} gpuSku={r.gpuSku} /> : null}
               </li>
             );
           })}
