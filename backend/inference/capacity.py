@@ -3777,32 +3777,23 @@ def _capacity_pending(
         p, "decode", parallel_str, eff_decode_batch, avg_input_tokens,
         overlay_kwargs=decode_overlay_kwargs)
 
-    # The speculative draft, when counted: one forward through the MTP stack,
-    # priced on the step it runs — a one-token decode step, whatever K the
-    # step verifies (`SpeculativeDraft.tokens_per_forward`, which is why
-    # `.step` needs no K) — with only the draft stack's leaves timed.
+    # The speculative draft, when counted: one forward through the MTP
+    # stack, on the walk that forward runs — its width, its stacks and the
+    # stage it is placed on are the draft's own statement
+    # (`SpeculativeDraft.walk`), not restated here.
     draft_walk = _draft_eval = None
     if p.draft is not None:
-        _draft_eval = p.draft.step(
+        draft_kwargs = p.draft.walk(
             resolved, parallel,
             batch=eff_decode_batch,
             avg_input_tokens=avg_input_tokens,
             avg_output_tokens=avg_output_tokens,
             ep_load_factor=p.ep_load_factor,
             precision=p.precision, cells=p.cells)
+        _draft_eval = draft_kwargs["step_eval"]
         draft_walk = overlay_walk(
-            phase="decode", want_module_rows=False, **{
-                **decode_overlay_kwargs,
-                # The MTP stack lives on the LAST stage (placed after its
-                # latest computed input), which is not necessarily the stage
-                # the memory account binds. Price it where it runs — on the
-                # bound stage its rows can come out empty and the draft
-                # silently drops out of the pipeline step.
-                "stage": (parallel.pp - 1) if parallel.pp > 1 else None,
-                "s_verify": p.verify_widths()["per_op_timing_draft"],
-                "step_eval": _draft_eval,
-                "timed_stacks": p.draft.stacks,
-            })
+            phase="decode", want_module_rows=False,
+            **{**decode_overlay_kwargs, **draft_kwargs})
 
     # The encoders, each its own step over the request's media: never part
     # of the prefill / decode figures below.

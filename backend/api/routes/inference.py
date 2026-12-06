@@ -33,7 +33,8 @@ from backend.inference.capacity import (
     finish_estimates,
 )
 from backend.inference.analysable import layersplit_refusal
-from backend.inference.speculative_draft import SpeculativeDraft
+from backend.inference.speculative_draft import (STEP_FORWARD,
+                                                 SpeculativeDraft)
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.disagg import disagg_handoff
 from backend.inference.sweep_grid import (
@@ -896,7 +897,7 @@ async def inference_compute_graph(
     precision: Optional[str] = None,
     framework_flags: Optional[str] = Query(None, include_in_schema=False),
     stack: Optional[str] = None,
-    forward: str = Query("step"),
+    forward: str = Query(STEP_FORWARD),
     media: str = "",
     speculative_window: Optional[str] = Query(None, include_in_schema=False),
 ):
@@ -959,11 +960,14 @@ async def inference_compute_graph(
     MTP stack, whatever K the step verifies
     (`SpeculativeDraft.tokens_per_forward`). The draft's own per-op table
     (`per_op_timing_draft`) prices that forward, so a graph drawn for those
-    rows asks for it here: the step is built by the same
-    `SpeculativeDraft.step` that priced them, and the MTP stack is what it
-    times. Drawn at the verify width the MTP nodes would carry the verify
+    rows asks for it here: that walk — its width, the stacks it times and
+    the pipeline stage it runs on — is built by the same
+    `SpeculativeDraft.walk` that priced them, and stated nowhere else.
+    Drawn at the verify width the MTP nodes would carry the verify
     forward's shapes — `[B, K+1, d_model]` where the rows beside them say
-    `[B, 1, d_model]`. `forward=draft` IS this route's statement that the
+    `[B, 1, d_model]`. At pp > 1 a draft forward runs on the stage its
+    draft graph is placed on and no other, so a `pp_rank` naming another
+    stage is refused. `forward=draft` IS this route's statement that the
     step drafts (the estimate body's `speculative_draft`), so it is refused
     where the estimate refuses to price one: a model that declares no MTP
     stack, and `speculative_draft_tokens=0`, which is plain autoregressive
@@ -972,8 +976,8 @@ async def inference_compute_graph(
 
     What `forward=draft` answers with is THE STEP THAT FORWARD RUNS ON, not
     that forward's stacks alone: the whole program, walked at the draft's
-    width, exactly as the draft's rows are priced (`capacity` walks the
-    decode step at one token per sequence and times the MTP stack alone).
+    width, exactly as the draft's rows are priced (`capacity` reads the
+    same `SpeculativeDraft.walk`).
     `forward_stacks` names the stacks the forward actually runs, and it is
     the only part of a draft answer a reader should price: the backbone
     blocks in it are drawn at a width no forward of the step runs — the
@@ -1007,12 +1011,13 @@ async def inference_compute_graph(
             status_code=400,
             detail="an encode graph names its encoder `stack` (and only an "
                    "encode graph names one)")
-    if forward not in ("step", "draft"):
+    if forward not in (STEP_FORWARD, SpeculativeDraft.FORWARD):
         raise HTTPException(
             status_code=400,
-            detail=f"forward must be 'step' (the phase's own forward) or "
-                   f"'draft' (the speculative draft's), got {forward!r}")
-    if forward == "draft" and phase != "decode":
+            detail=f"forward must be {STEP_FORWARD!r} (the phase's own "
+                   f"forward) or {SpeculativeDraft.FORWARD!r} (the "
+                   f"speculative draft's), got {forward!r}")
+    if forward == SpeculativeDraft.FORWARD and phase != "decode":
         raise HTTPException(
             status_code=400,
             detail=f"only a decode step runs a speculative draft forward, "
@@ -1144,23 +1149,30 @@ def _compute_graph(
     # The step's axes come from the estimate's phase binding, so the
     # graph and the numbers beside it describe one step.
     s_verify = Speculation(speculative_draft_tokens).s_verify
-    # Which forward of the step this is. The draft forward's stacks and its
-    # width belong to the module that prices it (`SpeculativeDraft`): asked
-    # here, the graph is the walk `per_op_timing_draft` was timed on, and
-    # neither fact is restated.
-    draft_stacks = ()
-    if forward == "draft":
+    # Which forward of the step this is. What the draft forward's walk is —
+    # its width, its stacks, the stage it runs on — is the draft's own
+    # statement (`SpeculativeDraft.walk`, read below), so this route draws
+    # the walk `per_op_timing_draft` was priced on by asking for it, not by
+    # describing it.
+    draft = None
+    if forward == SpeculativeDraft.FORWARD:
         # Whether this step drafts at all is one statement
-        # (`SpeculativeDraft.refusal`), and it reads K too: 0 drafted tokens
-        # is plain autoregressive decode, which runs no draft forward — the
-        # estimate refuses the same request, and a graph drawn for it would
-        # be a picture of a forward no step runs.
+        # (`SpeculativeDraft.refusal`, which every constructor passes
+        # through), and it reads K too: 0 drafted tokens is plain
+        # autoregressive decode, which runs no draft forward — the estimate
+        # refuses the same request, and a graph drawn for it would be a
+        # picture of a forward no step runs.
         program = Program.of(resolved)
         reason = SpeculativeDraft.refusal(
             program, draft_tokens=speculative_draft_tokens)
         if reason is not None:
             raise HTTPException(status_code=400, detail=reason)
-        draft_stacks = SpeculativeDraft.stacks_of(program)
+        draft = SpeculativeDraft.of(
+            program, draft_tokens=speculative_draft_tokens)
+    # The pipeline stage the drawn forward runs on, when the draft's walk
+    # names one (`SpeculativeDraft.walk`); None when this is the step's own
+    # forward, which runs on every stage.
+    draft_stage = None
     try:
         if phase == "encode":
             result = analyze(
@@ -1199,15 +1211,14 @@ def _compute_graph(
                      s_prefix_cached=prefix_cached_tokens,
                      s_verify=s_verify,
                      ep_load_factor=ep_load_factor)
-                if forward == "step" else
-                dict(step_eval=SpeculativeDraft.step(
-                         resolved, parallel,
-                         batch=max(1, int(batch_size)),
-                         avg_input_tokens=avg_input_tokens,
-                         avg_output_tokens=avg_output_tokens,
-                         ep_load_factor=ep_load_factor,
-                         precision=precision),
-                     timed_stacks=frozenset(draft_stacks)))
+                if draft is None else
+                draft.walk(resolved, parallel,
+                           batch=max(1, int(batch_size)),
+                           avg_input_tokens=avg_input_tokens,
+                           avg_output_tokens=avg_output_tokens,
+                           ep_load_factor=ep_load_factor,
+                           precision=precision))
+            draft_stage = step.get("stage")
             result = analyze(
                 resolved,
                 parallel=parallel,
@@ -1254,6 +1265,18 @@ def _compute_graph(
                 detail=f"pp_rank requires pp > 1 and 0 <= pp_rank < pp "
                        f"(pp={pp}, pp_rank={pp_rank})",
             )
+        # A draft forward runs on the one stage its draft graph is placed
+        # on — the stage `SpeculativeDraft.walk` priced it at, read from
+        # that walk and not worked out again here. Asked for any other
+        # stage, the request contradicts itself: that stage runs no draft
+        # forward, so there is no graph of one to draw there.
+        if draft_stage is not None and pp_rank != draft_stage:
+            raise HTTPException(
+                status_code=400,
+                detail=f"the speculative draft forward runs on pipeline "
+                       f"stage {draft_stage} (where this model's draft "
+                       f"graph is placed); stage {pp_rank} runs none of it",
+            )
         graph = slice_pipeline_fragment(
             graph, StagePlacement.of(result.analysis).view(pp_rank))
         stage = graph.pop("stage")
@@ -1281,7 +1304,7 @@ def _compute_graph(
         # Which forward of the step was drawn, and — when it is the draft's —
         # the stacks that forward runs.
         "forward": forward,
-        "forward_stacks": list(draft_stacks) or None,
+        "forward_stacks": list(draft.stacks) if draft is not None else None,
         "stage": stage,
         "graph": graph,
     }

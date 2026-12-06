@@ -971,6 +971,37 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         self.assertIn("[8,1,7168]", set(shapes["draft"].values()))
         self.assertIn("[8,4,7168]", set(shapes["step"].values()))
 
+    def test_the_draft_forward_runs_on_the_stage_its_graph_is_placed_on(self):
+        """A draft forward is the walk `SpeculativeDraft.walk` states, and
+        that statement includes the pipeline stage: the MTP stack is placed
+        after its latest computed input, so it lives on the LAST stage and
+        no other stage runs a draft forward.
+
+        Asked for that stage the graph is drawn; asked for another it is
+        refused, naming the stage that runs it. Both answers come from the
+        stage the walk names, so a reader that stopped asking for it — and
+        built the draft forward with the step's own stage, or none — fails
+        here: stage 0 would answer 200 with a picture of a pipeline stage
+        where nothing drafts.
+        """
+        elsewhere = compute_graph(
+            model_id="deepseek-ai/DeepSeek-V3", phase="decode", pp=2,
+            pp_rank=0, speculative_draft_tokens=3, forward="draft")
+        self.assertEqual(elsewhere.status_code, 400, elsewhere.text[:300])
+        detail = elsewhere.json()["detail"]
+        self.assertIn("stage 1", detail)
+        self.assertIn("stage 0 runs none of it", detail)
+
+        there = compute_graph(
+            model_id="deepseek-ai/DeepSeek-V3", phase="decode", pp=2,
+            pp_rank=1, speculative_draft_tokens=3, forward="draft")
+        self.assertEqual(there.status_code, 200, there.text[:300])
+        answer = there.json()
+        self.assertEqual(answer["stage"]["rank"], 1)
+        self.assertTrue([n for n in self._all_nodes(answer)
+                         if "@mtp" in (n.get("id") or "")],
+                        "the stage that drafts draws the draft graph")
+
     def test_a_forward_no_step_runs_is_refused(self):
         """Three ways to ask for a forward that does not exist. A graph
         drawn for the wrong forward is a picture of the wrong step, and the

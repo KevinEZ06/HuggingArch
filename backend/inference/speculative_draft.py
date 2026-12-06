@@ -40,6 +40,13 @@ from backend.arch.eval.dim import value_of
 from backend.arch.eval.transforms import Workload
 
 
+#: The phase's own forward — prefill's, and a decode step's verify forward
+#: — named for a reader that must say WHICH forward of the step it means.
+#: Both names live here because the distinction exists only when a step
+#: drafts: without a draft a step runs this one forward and nothing has to
+#: be named (`SpeculativeDraft.FORWARD` is the other).
+STEP_FORWARD = "step"
+
 #: The time and traffic columns a draft forward folds, as `(wire key, row key)`.
 #: The wire keys are `PhaseMetrics`' own names, so the decode phase adds the
 #: draft into each field it already publishes.
@@ -167,25 +174,49 @@ class SpeculativeDraft:
         return {**point,
                 Workload.symbols()["s_verify"].name: cls.tokens_per_forward}
 
-    @classmethod
-    def step(cls, resolved: Any, parallel: Any, *,
+    def walk(self, resolved: Any, parallel: Any, *,
              batch: int, avg_input_tokens: int, avg_output_tokens: int,
              ep_load_factor: Any = 1,
-             precision: Any = None, cells: Any = None) -> Any:
-        """The step one draft forward runs on: a `tokens_per_forward`-token
-        decode step at the verify's cache length and batch. The verify step
-        itself is K + 1 positions wide, which no draft forward is.
+             precision: Any = None, cells: Any = None) -> Dict[str, Any]:
+        """How the draft forward's walk is built, as `pipeline.analyze`
+        keywords — THE statement of it, and the only one.
 
-        A classmethod because a draft forward's step is the same at every K
-        (`tokens_per_forward`): the caller that PRICES the draft has the
-        draft in hand, and the caller that DRAWS one forward's graph
-        (`/inference/compute-graph?forward=draft`) asks for the step without
-        choosing a K. Both get the one step, built here once."""
-        return evaluate_step(
-            resolved, parallel, phase="decode", batch=max(1, int(batch or 1)),
-            input_tokens=avg_input_tokens, output_tokens=avg_output_tokens,
-            s_verify=cls.tokens_per_forward, ep_load_factor=ep_load_factor,
-            precision=precision, cells=cells)
+        A draft forward is a walk of its own, not the step's: the step
+        verifies K + 1 positions and this forward runs over one
+        (`tokens_per_forward`), and `s_verify` is a binding of the walk, so
+        no single walk holds both widths. Three facts make it that walk, and
+        a reader that has one needs all three:
+
+          `step_eval` / `s_verify`  one token per sequence, over the verify
+              step's cache and batch — the cache the drafted positions are
+              appended to.
+          `timed_stacks`  the model's MTP stacks alone: the forward runs the
+              draft graph, and the backbone leaves of the same walk belong
+              to the verify forward, at a width this walk does not hold.
+          `stage`  the MTP stack is placed on the LAST pipeline stage (after
+              its latest computed input), which is not the stage the memory
+              account binds. On any other stage its rows come out empty and
+              the draft silently drops out of the step.
+
+        Both readers ask here: the estimate that PRICES this forward
+        (`capacity`, whose rows are `per_op_timing_draft`) and the one that
+        DRAWS it (`/inference/compute-graph?forward=draft`). Either of them
+        naming a width or a stack itself would be the second place that says
+        what this walk is, free to drift from this one with nothing to go
+        red."""
+        return {
+            "step_eval": evaluate_step(
+                resolved, parallel, phase="decode",
+                batch=max(1, int(batch or 1)),
+                input_tokens=avg_input_tokens,
+                output_tokens=avg_output_tokens,
+                s_verify=self.tokens_per_forward,
+                ep_load_factor=ep_load_factor,
+                precision=precision, cells=cells),
+            "s_verify": self.tokens_per_forward,
+            "timed_stacks": frozenset(self.stacks),
+            "stage": (int(parallel.pp) - 1) if int(parallel.pp) > 1 else None,
+        }
 
     def forward_flops_law(self, step_eval: Any, book: Any) -> Any:
         """One draft forward's unsharded FLOPs — one data-parallel
