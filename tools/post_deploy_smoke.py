@@ -36,6 +36,14 @@ none of them could fail. This smoke asserts content instead:
 3. Health: `kernel_bench.lookups` must not report keys asked with zero rows
    answered.
 
+A deployment that has just rolled is not wrong, it is starting: the lake
+restores, the pools compute their first answers. "Not an answer yet" is one
+notion here (`pending`) and every check waits on it until the deadline
+(`--gallery-wait`) instead of reading it as a verdict — no answer at all, an
+edge gateway error, a pool still computing, a frontier with no models. Past
+the deadline the last answer IS the verdict, so a release that never gets
+there is still red.
+
 Nothing about the corpus is hard-coded: the model, GPU and batch come from
 browse. Standard library only (runs on a bare CI runner); urllib honours
 `https_proxy`. Exit status 1 on any failure, with a summary.
@@ -169,6 +177,32 @@ def _kernel_bench(health: Any) -> dict:
     detail = health.get("detail") if isinstance(health, dict) else None
     kb = detail.get("kernel_bench") if isinstance(detail, dict) else None
     return kb if isinstance(kb, dict) else {}
+
+
+def pending(status: Optional[int], body: Any) -> bool:
+    """Whether this answer says "not yet" rather than anything about the
+    release: no answer at all (the port is there but nothing replies in
+    time), an edge or app gateway status, a pool still computing, or a
+    frontier that answered with no models while its cache fills."""
+    if status is None or status in (502, 503, 504):
+        return True
+    return status == 200 and isinstance(body, dict) and "models" in body \
+        and not body.get("models")
+
+
+def answered(c: "Client", path: str, body: Optional[dict] = None, *,
+             deadline: float, rep: Report, label: str, timeout: float = 120) -> tuple:
+    """The answer to judge: polled while `pending`, until the deadline."""
+    while True:
+        status, parsed = c.call(path, body, timeout=timeout)
+        if not pending(status, parsed) or time.time() >= deadline:
+            return status, parsed
+        reason = (parsed or {}).get("reason") if isinstance(parsed, dict) else None
+        after = float((parsed or {}).get("retry_after_s") or 5) if isinstance(parsed, dict) else 5
+        delay = min(max(after, 1.0), 30.0)
+        rep.note(f"{label}: not ready yet ({status}"
+                 f"{', ' + str(reason) if reason else ''}); asking again in {delay:.0f}s")
+        time.sleep(delay)
 
 
 def lake_state(health: Optional[dict]) -> Optional[str]:
@@ -319,7 +353,7 @@ def wait_for_lake(c: Client, wait_s: float) -> Optional[dict]:
         time.sleep(15)
 
 
-def run_estimate(rep: Report, c: Client, gpus: list) -> None:
+def run_estimate(rep: Report, c: Client, gpus: list, wait_s: float) -> None:
     if not rep.check(bool(gpus), "browse lists GPUs with shared decode measurements"):
         return
     rows: list = []
@@ -330,39 +364,34 @@ def run_estimate(rep: Report, c: Client, gpus: list) -> None:
     groups = candidate_groups(rows)
     rep.note(f"browse: {len(rows)} shared decode rows, "
              f"{len(groups)} (model, gpu, parallel, B, K) groups")
-    deadline = time.time() + 600
-    while True:
-        tried = 0
-        retry_after = 0.0
-        for group, _n in groups:
-            if tried >= MAX_ESTIMATE_TRIES:
-                break
-            model, gpu, parallel, b, k = group
-            label = f"estimate {model} @{gpu} {parallel or 'tp1'} B={b} K={k}"
-            status, est = c.call("/inference/estimate", estimate_request(group))
-            if status == 200 and est:
-                tried += 1
-                keys = estimate_keys(est, gpu)
-                held = lake_holds(c, keys)
-                if any(held.values()):
-                    check_estimate(rep, label, keys, held, est)
-                    return
-                rep.note(f"{label}: the lake holds none of its {len(keys)} priced keys, "
-                         "next group")
-                continue
-            if status == 503 and (est or {}).get("reason") == "still_computing":
-                retry_after = max(retry_after,
-                                  float((est or {}).get("retry_after_s") or 0))
-                rep.note(f"{label}: still computing, will retry")
-                continue
-            rep.note(f"{label}: {status}, trying the next group")
-        if retry_after <= 0 or time.time() >= deadline:
+    deadline = time.time() + wait_s
+    tried = 0
+    for group, _n in groups:
+        if tried >= MAX_ESTIMATE_TRIES or time.time() >= deadline:
             break
-        delay = min(max(retry_after, 5.0), 30.0)
-        rep.note(f"estimate pool still computing; retrying in {delay:.0f}s")
-        time.sleep(delay)
-    rep.check(False, f"no estimate priced a key the shared lake holds "
-                     f"in {MAX_ESTIMATE_TRIES} answered tries")
+        model, gpu, parallel, b, k = group
+        label = f"estimate {model} @{gpu} {parallel or 'tp1'} B={b} K={k}"
+        status, est = answered(c, "/inference/estimate", estimate_request(group),
+                               deadline=deadline, rep=rep, label=label)
+        if status != 200 or not est:
+            rep.note(f"{label}: {status}, trying the next group")
+            continue
+        keys = estimate_keys(est, gpu)
+        held = lake_holds(c, keys)
+        if not [t for t, held_it in held.items() if held_it is not None]:
+            # Browse answering nothing says nothing about the lookups: it is
+            # the same starting deployment, not a try.
+            rep.note(f"{label}: browse answered for none of its {len(keys)} keys; "
+                     "not a try, next group")
+            continue
+        tried += 1
+        if any(held.values()):
+            check_estimate(rep, label, keys, held, est)
+            return
+        rep.note(f"{label}: the lake holds none of its {len(keys)} priced keys, next group")
+    rep.check(False, f"no estimate priced a key the shared lake holds in {tried} "
+                     f"answered tries" + ("" if tried else
+                     f" (nothing the lake could be asked about answered in {wait_s:.0f}s)"))
 
 
 def lake_holds(c: Client, keys: dict) -> dict:
@@ -399,19 +428,14 @@ def page_frontier_path(landing_gpu: str, defaults: dict) -> str:
 def run_gallery(rep: Report, c: Client, wait_s: float, *, lake_serving: bool,
                 lake_gpus: list) -> None:
     landing = json.loads(GALLERY_AXES.read_text())["landing_gpu"]
-    _, defaults = c.call("/inference/defaults", timeout=60)
+    _, defaults = answered(c, "/inference/defaults", deadline=time.time() + wait_s,
+                           rep=rep, label="/inference/defaults", timeout=60)
     if not rep.check(isinstance(defaults, dict), "/inference/defaults answered"):
         return
     path = page_frontier_path(landing, defaults)
     rep.note(f"frontier request (as the page sends it): {path}")
-    deadline = time.time() + wait_s
-    while True:
-        status, body = c.call(path, timeout=120)
-        if status != 503 or time.time() > deadline:
-            break
-        after = float((body or {}).get("retry_after_s") or 5)
-        rep.note(f"frontier 503 ({(body or {}).get('reason')}), retry in {after:.0f}s")
-        time.sleep(min(max(after, 1.0), 30.0))
+    status, body = answered(c, path, deadline=time.time() + wait_s, rep=rep,
+                            label=f"frontier {landing}")
     check_frontier(rep, landing, status, body, lake_serving=lake_serving, lake_gpus=lake_gpus)
     if status != 200:
         return
@@ -426,7 +450,9 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--expect-version", default="",
                     help="wait until /inference/version answers this engine hash")
     ap.add_argument("--version-wait", type=float, default=900)
-    ap.add_argument("--gallery-wait", type=float, default=600)
+    ap.add_argument("--gallery-wait", type=float, default=600,
+                    help="how long a starting deployment may answer \"not yet\" "
+                         "(`pending`) before its answer is the verdict")
     ap.add_argument("--insecure", action="store_true", help="skip TLS verification")
     a = ap.parse_args(argv)
     rep = Report(out=lambda s: print(s, flush=True))
@@ -441,7 +467,7 @@ def main(argv: Optional[list] = None) -> int:
     # cache after a restart.  Waiting for it also lets the estimate pool leave
     # its boot-time still_computing state before the estimate probe runs.
     run_gallery(rep, c, a.gallery_wait, lake_serving=lake_serving, lake_gpus=gpus)
-    run_estimate(rep, c, gpus)
+    run_estimate(rep, c, gpus, a.gallery_wait)
     _, health = c.call("/health", timeout=60)
     check_health(rep, health)
     return _summary(rep)

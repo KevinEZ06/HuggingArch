@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -291,3 +292,73 @@ def test_a_transport_failure_is_asked_once_more_and_an_http_status_is_not(monkey
     assert c.call("/x") == (200, {"ok": True})
     answers[:] = [(502, None), (200, {"ok": True})]
     assert c.call("/x") == (502, None)
+
+
+class _Scripted:
+    """A client whose answers per path are scripted; the last repeats."""
+
+    def __init__(self, answers: dict):
+        self.answers, self.asked = answers, []
+
+    def call(self, path, body=None, timeout=300):
+        self.asked.append(path)
+        queue = self.answers[path if path in self.answers else next(
+            k for k in self.answers if path.startswith(k))]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+def test_a_starting_deployment_is_not_a_verdict(monkeypatch):
+    """The 2026-12-06 deploy: seconds after the roll the frontier had not
+    answered yet (no answer, then 503, then 200 with no models while its
+    cache filled). Each was read as a verdict — `answered 200 (got None)`,
+    `has models (0)` — on a deployment that served normally minutes later."""
+    from tools.post_deploy_smoke import answered
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    rep = Report(out=lambda _s: None)
+    c = _Scripted({"/gallery/frontier": [
+        (None, None),
+        (503, {"reason": "still_computing", "retry_after_s": 2}),
+        (200, {"models": []}),
+        (502, None),
+        (200, _frontier(True)),
+    ]})
+    status, body = answered(c, "/gallery/frontier", deadline=time.time() + 600,
+                            rep=rep, label="frontier")
+    assert status == 200 and len(body["models"]) == 2
+    assert len(c.asked) == 5
+    assert rep.fails == []
+
+
+def test_past_the_deadline_the_last_answer_is_the_verdict(monkeypatch):
+    """A release that never gets ready is red: waiting must not become a
+    deployment that cannot fail."""
+    from tools.post_deploy_smoke import answered
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    rep = Report(out=lambda _s: None)
+    c = _Scripted({"/gallery/frontier": [(503, {"reason": "still_computing"})]})
+    status, _body = answered(c, "/gallery/frontier", deadline=time.time() - 1,
+                             rep=rep, label="frontier")
+    assert status == 503
+    check_frontier(rep, "H100-SXM", status, None, lake_serving=True, lake_gpus=[])
+    assert any("answered 200 (got 503)" in f for f in rep.fails)
+
+
+def test_browse_answering_nothing_is_not_a_try_the_smoke_spends(monkeypatch):
+    """A browse read that does not answer says nothing about the lookups —
+    it is the same starting deployment. Spending the six tries on it turned
+    a warm-up into `no estimate priced a key the shared lake holds`."""
+    from tools.post_deploy_smoke import run_estimate
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    rep = Report(out=lambda _s: None)
+    notes: list = []
+    rep.note = notes.append
+    est = _estimate(True)
+    c = _Scripted({
+        "/api/bench/browse?view=rows&source=shared&phase=decode&gpu=":
+            [(200, {"items": _browse_rows()})],
+        "/api/bench/browse?view=rows&source=shared&page_size=1&key=": [(None, None)],
+        "/inference/estimate": [(200, est)],
+    })
+    run_estimate(rep, c, ["H100-SXM"], 30.0)
+    assert [f for f in rep.fails if "0 answered tries" in f], rep.fails
+    assert any("not a try" in n for n in notes), notes
