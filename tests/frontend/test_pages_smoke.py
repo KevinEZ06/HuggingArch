@@ -1194,6 +1194,62 @@ def test_throughput_charts_are_views_the_backend_draws_of_one_cloud(browser_base
     s.assert_clean()
 
 
+def test_throughput_a_hold_of_several_values_draws_a_line_apiece(browser_base):
+    """Holding SEVERAL values of a dimension is asking to see several. A line
+    view keeps one point per X — the best — so on a line form every held
+    value of another dimension lands on the same X, and all but one would
+    be dropped from the chart with nothing saying so. Each held value is
+    its own line instead. The X itself is never a line of itself (a
+    deployment along its GPU count is one point), and is not offered as
+    one; a dimension that fixes the X is not either."""
+    browser, base = browser_base
+    s = Session(browser, base)
+    view = "/inference/parallel-sweep/frontier"
+    # Two GPU counts, so the X of this form is a dimension the Lines
+    # control would otherwise offer.
+    answered = {**_FRONTIER_VIEW,
+                "values": {**_FRONTIER_VIEW["values"], "num_gpus": [4, 8]}}
+
+    def answer(route) -> None:
+        s.requests.setdefault(view, []).append(
+            {"body": json.loads(route.request.post_data or "{}")})
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps(answered))
+
+    s.page.route(f"**{view}", answer)
+    s.goto("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&ep=8&dp_attn=8")
+    assert s.wait_for(lambda: s.count(view) >= 2)
+    s.page.wait_for_timeout(1200)  # the view the section opens on has settled
+
+    def last() -> dict:
+        return s.requests[view][-1]["body"]
+
+    s.page.click("#infer-throughput-form-num_gpus")
+    assert s.wait_for(lambda: last().get("x") == "num_gpus")
+    s.page.wait_for_timeout(1000)
+    # One batch held: one line per card, as before.
+    assert last()["fix"]["batch_key"] == ["max"]
+    assert last()["group_by"] == ["gpu_sku"]
+
+    # A second batch held: a line apiece, and the Lines control says which
+    # dimension the chart is split by.
+    open_pick(s, "infer-throughput-fix-batch_key")
+    s.page.check("#infer-throughput-fix-batch_key input[value='b8']")
+    assert s.wait_for(lambda: last()["group_by"] == ["gpu_sku", "batch_key"])
+    assert last()["fix"]["batch_key"] == ["max", "b8"]
+    s.page.keyboard.press("Escape")
+    assert "Batch" in s.page.inner_text("#infer-throughput-lines summary")
+
+    # What this form can draw a line of: not its own X, and not a
+    # deployment (a layout fixes the GPU count it is drawn along).
+    open_pick(s, "infer-throughput-lines")
+    offered = s.page.eval_on_selector_all(
+        "#infer-throughput-lines input[type=checkbox]", "els => els.map(e => e.value)")
+    assert "num_gpus" not in offered and "layout" not in offered
+    assert "batch_key" in offered and "mode" in offered
+    s.assert_clean()
+
+
 def test_throughput_holds_are_multi_selects_a_reader_can_see_are_multi(browser_base):
     """Every hold of the Throughput section is a multi-select, and says so: the
     trigger carries the held values as chips (a × apiece, two of them and

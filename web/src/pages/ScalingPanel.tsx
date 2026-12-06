@@ -1191,19 +1191,41 @@ function ThroughputSection({
   // Where the phase does not move with the batch (the cloud's own answer)
   // a deployment is one point, and the lines are the modes' instead.
   // A line along an X is not one value of a dimension that fixes the X (a
-  // deployment along its GPU count is one point): such a pick is dropped
-  // on that form, and comes back on the others.
+  // deployment along its GPU count is one point), nor of the X itself:
+  // such a pick is dropped on that form, and comes back on the others.
   const xCoord: CloudDim | null = drawnForm === "frontier" ? null
     : drawnForm === "batch" ? "batch_key" : drawnForm;
   const fixes = base?.view.fixes ?? {};
-  const lineDims: CloudDim[] = (pickedLines ?? (drawnForm === "batch"
-    ? ["context"] : drawnForm !== "frontier" ? []
-      : !refusedFor("batch") ? ["layout"] : cardsHeld === 1 ? ["mode"] : []))
-    .filter((d) => !xCoord || !(fixes[d] ?? []).includes(xCoord));
-  // What a line may be one value of: the cloud's own dimensions beside the
-  // card (a line never mixes cards), each with more than one value here.
   const cloudDims = base?.view.dims || [];
-  const lineOptions = cloudDims.filter((d) => d !== "gpu_sku"
+  // What a line may be one value of, stated once and read by both the
+  // default and the control: the cloud's own dimensions beside the card (a
+  // line never mixes cards), and on a line form neither the X itself nor a
+  // dimension that fixes it — a deployment along its GPU count is one
+  // point. A dimension this form cannot draw is not offered, and a pick of
+  // it made on another form is kept (`setPickedLines` below) and comes
+  // back there.
+  const canBeLine = (d: CloudDim) => d !== "gpu_sku"
+    && (!xCoord || (d !== xCoord && !(fixes[d] ?? []).includes(xCoord)));
+  // Holding SEVERAL values of a dimension is asking to see several: on a
+  // line form they all land on the same X, where keeping the best would
+  // drop all but one of them without saying so. So each held value is its
+  // own line by default — the same rule for every dimension, batch among
+  // them. On ONE card, as the front's own lines default: with the cards
+  // already splitting the chart, a second dimension multiplies the lines
+  // by them. Not on the front, where the batch is the knob ALONG a line
+  // and splitting by it would leave single points. Setting Lines overrides.
+  // Read in the cloud's own order (as the hold controls are), so the lines
+  // a chart is split into do not depend on which hold the reader set first.
+  const heldAsLines: CloudDim[] = drawnForm === "frontier" || cardsHeld !== 1 ? []
+    : cloudDims.filter((d) => canBeLine(d) && (picked[d]?.length ?? 0) > 1);
+  const lineDims: CloudDim[] = (pickedLines ?? [...new Set([
+    ...(drawnForm === "batch" ? ["context" as CloudDim]
+      : drawnForm !== "frontier" ? []
+        : !refusedFor("batch") ? ["layout" as CloudDim]
+          : cardsHeld === 1 ? ["mode" as CloudDim] : []),
+    ...heldAsLines,
+  ])]).filter(canBeLine);
+  const lineOptions = cloudDims.filter((d) => canBeLine(d)
     && ((lastValues?.[d]?.length ?? 0) > 1 || lineDims.includes(d)));
   const by: CloudDim[] = ["gpu_sku", ...lineDims.filter((d) => d !== "gpu_sku")];
   // Each card's envelope over its lines rides the front's answer whenever
@@ -1248,7 +1270,13 @@ function ThroughputSection({
   // (mode, GPU count) pair reads apart. Across cards the card keeps the
   // colour and the deployments of a mode share its entry.
   const cards = new Set(groups.map((s) => s.group.gpu_sku));
-  const byLayout = by.includes("layout");
+  // Lines by deployment colour by GPU count and mark by mode — facts a
+  // group carries only where the view states them beside its coordinates
+  // (`view.fixes`, the front's groups). A line view groups by what it was
+  // asked for and nothing else, so there a layout line is read like any
+  // other: the card's colour, and its coordinates for a label.
+  const byLayout = by.includes("layout") && !!groups.length
+    && groups.every((s) => s.group.mode != null && s.group.num_gpus != null);
   const ownColours = byLayout && cards.size === 1;
   // A group by deployment states its mode and GPU count (`view.fixes`).
   const counts = [...new Set(groups.map((s) => Number(s.group.num_gpus)))]
@@ -1390,7 +1418,13 @@ function ThroughputSection({
               options={lineOptions}
               picked={lineDims}
               text={(d) => HOLD_LABEL[d as CloudDim] ?? String(d)}
-              onChange={(ds) => setPickedLines(ds as CloudDim[])}
+              // The control speaks for the dimensions this form can draw;
+              // a pick made on another form is not what this one shows, so
+              // setting Lines here keeps it rather than dropping it.
+              onChange={(ds) => setPickedLines((prev) => [
+                ...(prev ?? []).filter((d) => !canBeLine(d)),
+                ...(ds as CloudDim[]),
+              ])}
             />
           ) : null}
           {envelopeBy ? (
