@@ -249,9 +249,6 @@ def _model_facts_into(
     main = analysis.main_total()
     entry["total_params"] = int(main.params)
     entry["active_params"] = int(main.active_params)
-    # MoE = the graph declares a dispatch zone (tokens routed to
-    # experts) — the fact, not the active/total ratio it implies.
-    entry["is_moe"] = analysis.program.has_dispatch_zone
 
     # Per-request KV cache (total) at each context length, under each
     # leaderboard precision — architecture × context × cache format only,
@@ -296,8 +293,6 @@ def _empty_facts(model_id: str) -> Dict[str, Any]:
         # By leaderboard precision: the element dtypes the cache is stored
         # in at the longest context, most bytes first.
         "kv_dtypes": {},
-        # Sparse-activation (MoE) vs dense — drives the model-type filter.
-        "is_moe": None,
         # Per-checkpoint release date ("YYYY-MM-DD" from the repo's initial
         # public commit), stored in the snapshot JSON. None when undated —
         # timeline omits those.

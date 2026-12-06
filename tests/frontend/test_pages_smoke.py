@@ -174,7 +174,7 @@ def _frontier_view(phase: str = "decode", points=None) -> dict:
 
 _FRONTIER_VIEW = _frontier_view()
 _GALLERY_MODEL = {
-    "family": "deepseek-ai", "total_params": 671e9, "active_params": 37e9, "is_moe": True,
+    "family": "deepseek-ai", "total_params": 671e9, "active_params": 37e9,
     "release_date": "2024-12-26",
     "kv_per_request": {
         "as_shipped": {"262144": {"result_bytes": 7e7}, "1048576": {"result_bytes": 2.8e8}},
@@ -2012,22 +2012,11 @@ def test_a_gallery_link_holds_its_cards_in_the_pickers_order(browser_base):
     s.assert_clean()
 
 
-def test_gallery_point_opens_that_deployment_in_inference(browser_base):
-    """Clicking a point on the decode frontier opens the Inference page on
-    THAT deployment, priced the way the clicked LINE is priced: the card
-    the curve was on, the context tab, the point's own batch, its layout,
-    the Gallery's floors and output length, and the roofline-only mode for
-    a point read off the solid line. What is asserted is the estimate the
-    plan then asks for — the link is the means, the request is the thing
-    that has to be the point.
-
-    ECharts draws to a canvas, so a point is not an element to click: the
-    spot is arithmetic over the chart's box and the inset the chart itself
-    publishes (`data-plot-inset`), with the fixture's own point values and
-    the axes' documented span (linear from zero to 1.05× the maximum).
-    The click lands NEAR the point rather than on it, which is the whole
-    of what makes the points clickable at all.
-    """
+def _decode_frontier_plot(browser_base):
+    """The Gallery's decode frontier, drawn and scrolled into view, with a
+    function from a point's VALUES to its pixel on screen. Two tests read
+    the same plot: one for the gesture that opens a point, one for the
+    gesture that only holds its curve."""
     browser, base = browser_base
     s = Session(browser, base)
     # Tall enough for the whole plot to sit below the nav once centred.
@@ -2048,22 +2037,44 @@ def test_gallery_point_opens_that_deployment_in_inference(browser_base):
         float(v) for v in plot.get_attribute("data-plot-inset").split(",")]
     plot_w = box["width"] - left - right
     plot_h = box["height"] - top - bottom
-    # The fixture's EP8·DP8 point: 50 tok/s/user at 4000 tok/s/GPU, on
-    # axes that run from zero to 1.05× the largest value drawn.
+
+    # The fixture's points are on axes that run from zero to 1.05× the
+    # largest value drawn.
     def at(xv: float, yv: float) -> tuple[float, float]:
         return (box["x"] + left + plot_w * (xv / (300.0 * 1.05)),
                 box["y"] + top + plot_h * (1 - yv / (4000.0 * 1.05)))
+
+    return s, at
+
+
+def test_gallery_point_opens_that_deployment_in_inference(browser_base):
+    """Clicking a point on the decode frontier opens the Inference page on
+    THAT deployment, priced the way the clicked LINE is priced: the card
+    the curve was on, the context tab, the point's own batch, its layout,
+    the Gallery's floors and output length, and the roofline-only mode for
+    a point read off the solid line. What is asserted is the estimate the
+    plan then asks for — the link is the means, the request is the thing
+    that has to be the point.
+
+    ECharts draws to a canvas, so a point is not an element to click: the
+    spot is arithmetic over the chart's box and the inset the chart itself
+    publishes (`data-plot-inset`), with the fixture's own point values and
+    the axes' documented span (linear from zero to 1.05× the maximum).
+    The click lands a few pixels OFF the point, not dead centre on it:
+    aiming at a five-pixel symbol is not something a reader can do, so
+    what opens is the point the click was nearest. Landing further out,
+    on the bare line between two points, is a different gesture —
+    `test_gallery_a_click_on_the_line_only_holds_the_curve`.
+    """
+    s, at = _decode_frontier_plot(browser_base)
     at_x, at_y = at(50.0, 4000.0)
-    # Deliberately NOT on the point: a click near the CURVE opens the
-    # point it was aimed at. The chart hit-tests a five-pixel symbol and
-    # a two-pixel stroke, which is not a target a reader can aim at, so
-    # the click is taken on the canvas and measured to the line. Here it
-    # lands a fifth of the way along the segment — much nearer this
-    # point than the other, which is most of the plot away.
     far_x, far_y = at(300.0, 300.0)
-    s.page.mouse.click(at_x + (far_x - at_x) * 0.2, at_y + (far_y - at_y) * 0.2)
+    # Six pixels off the point, towards the next one.
+    span = ((far_x - at_x) ** 2 + (far_y - at_y) ** 2) ** 0.5
+    s.page.mouse.click(at_x + (far_x - at_x) / span * 6,
+                       at_y + (far_y - at_y) / span * 6)
     assert s.wait_for(lambda: "inference.html" in s.page.url), \
-        "a click on the curve opened nothing"
+        "a click on the point opened nothing"
 
     # The estimate the plan asks for IS the point that was clicked.
     assert s.wait_for(lambda: s.count("/inference/estimate") >= 1)
@@ -2086,6 +2097,24 @@ def test_gallery_point_opens_that_deployment_in_inference(browser_base):
     assert float(body["launch_floor_us"]) == LAUNCH_FLOOR_US_DEFAULT, body
     assert s.wait_for(
         lambda: s.page.input_value("#infer-model") == "deepseek-ai/DeepSeek-V3")
+    s.assert_clean()
+
+
+def test_gallery_a_click_on_the_line_only_holds_the_curve(browser_base):
+    """A click out on the bare line between two points is about the CURVE,
+    not about a point: it holds the curve in front (the others fade) and
+    opens nothing. Opening a plan is an act on one deployment, so it asks
+    to be aimed at the point itself; a reader following a line across the
+    plot must not be navigated away from the page they are reading."""
+    s, at = _decode_frontier_plot(browser_base)
+    at_x, at_y = at(50.0, 4000.0)
+    far_x, far_y = at(300.0, 300.0)
+    # A fifth of the way along the segment: on the line, far from either
+    # end of it.
+    s.page.mouse.click(at_x + (far_x - at_x) * 0.2, at_y + (far_y - at_y) * 0.2)
+    s.page.wait_for_timeout(600)
+    assert "gallery.html" in s.page.url, s.page.url
+    assert s.count("/inference/estimate") == 0, s.page.url
     s.assert_clean()
 
 
@@ -2178,8 +2207,8 @@ def test_gallery_opens_on_the_declared_vendors(browser_base):
         },
     })
     s.goto("/gallery.html")
-    assert s.wait_for(lambda: "models shown" in s.page.inner_text("#g-f-count"))
-    # Three models pass the size filter; the vendor hold leaves two.
+    assert s.wait_for(lambda: "models offered" in s.page.inner_text("#g-f-count"))
+    # Three models on record; the vendor hold leaves two.
     assert s.page.inner_text("#g-f-count").startswith("2 / 3"), \
         s.page.inner_text("#g-f-count")
     assert s.page.locator(

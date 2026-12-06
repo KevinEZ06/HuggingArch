@@ -51,7 +51,6 @@ type GalleryModel = {
   attention_families?: string[];
   total_params?: number | null;
   active_params?: number | null;
-  is_moe?: boolean | null;
   release_date?: string | null;
   /** One architecture at one set of sizes, as one digest
    *  (`arch_dims_fingerprint`): models that share it draw one curve, so the
@@ -156,6 +155,13 @@ function errorText(e: unknown): string {
  *  its line form rather than its colour (`seriesForm`). */
 const LINE_MAX = 20;
 
+/** `All` has a ceiling: one checked model is one curve, and past a hundred
+ *  the legend eats the plot and the palette repeats several times over.
+ *  What a reader means by "all of them" once the corpus outgrows the chart
+ *  is the recent ones, so the cap takes the newest — not the biggest, which
+ *  the default selection already stands for. */
+const PICK_MAX = 100;
+
 /** The held cards, in the one order the page deals line forms in: the
  *  axes' (`axes.gpus`). One function, because the order has two callers —
  *  a link naming its cards and the picker — and when they disagreed, a
@@ -166,19 +172,26 @@ function heldCards(wanted: Iterable<string>, offered: readonly string[]): string
   return offered.filter((sku) => set.has(sku));
 }
 
+/** One pass over the models: those the chart places, grouped into a series
+ *  per family, and those it cannot, each with the fact it is missing — so
+ *  the count beside the title and the note under the chart are two halves
+ *  of one answer, not two walks that can disagree. */
 function seriesByFamily(
   models: GalleryModel[],
-  point: (m: GalleryModel) => { x: number; y: number; label?: string; tip?: string; attention?: string[] } | null,
+  point: (m: GalleryModel) => LineSeries["points"][number] | { missing: string },
   famColor: Record<string, string>,
-): LineSeries[] {
+): { series: LineSeries[]; placed: number; unplaced: { model: GalleryModel; missing: string }[] } {
   const byFam: Record<string, LineSeries> = {};
+  const unplaced: { model: GalleryModel; missing: string }[] = [];
+  let placed = 0;
   for (const m of models) {
     const p = point(m);
-    if (!p) continue;
+    if ("missing" in p) { unplaced.push({ model: m, missing: p.missing }); continue; }
+    placed += 1;
     const fam = m.family || "other";
     (byFam[fam] ||= { key: fam, label: fam, color: famColor[fam] || "#888", points: [] }).points.push(p);
   }
-  return Object.keys(byFam).sort().map((k) => byFam[k]);
+  return { series: Object.keys(byFam).sort().map((k) => byFam[k]), placed, unplaced };
 }
 
 function Tabs({
@@ -259,16 +272,11 @@ export function Gallery() {
   const [factsTry, setFactsTry] = useState(0);
   // How far the server got computing the model facts, while it says so.
   const [factsProgress, setFactsProgress] = useState<{ done: number; total: number } | undefined>(undefined);
-  const [fType, setFType] = useState("all");
   // The vendors the list offers, as the backend declares the default
   // (`sweep_grid.GALLERY_LANDING_VENDORS`): the three frontier labs, with
   // every other vendor one tick away. Null until the facts name them, so
   // the declaration is checked against what the corpus actually ships.
   const [vendors, setVendors] = useState<string[] | null>(null);
-  const [totMin, setTotMin] = useState("30");
-  const [totMax, setTotMax] = useState("");
-  const [actMin, setActMin] = useState("");
-  const [actMax, setActMax] = useState("");
   // The decode frontier's context tab (a `seq_lens` entry, as a string),
   // and each held card's last frontier, kept (and marked stale) while
   // another view computes or fails.
@@ -559,26 +567,24 @@ export function Gallery() {
   }, [vendors, allVendors, landingVendors]);
   const heldVendors = vendors ?? landingVendors;
 
+  // Whose models the page offers. Size and sparsity used to be filtered
+  // here too, which made this a second entrance to "which models are in
+  // the charts" — the one the Models picker below already is: a model
+  // checked there vanished from the charts when a range excluded it, with
+  // nothing on screen saying so. The vendor hold stays because it is the
+  // landing declaration, not a reader's selection.
   const filtered = useMemo(() => {
-    const nB = (s: string) => {
-      const v = parseFloat(s);
-      return Number.isFinite(v) ? v * 1e9 : null;
-    };
-    const tMin = nB(totMin), tMax = nB(totMax), aMin = nB(actMin), aMax = nB(actMax);
     const held = new Set(heldVendors);
-    return allOk.filter((m) => {
-      if (held.size && !held.has(m.family || "other")) return false;
-      if (fType === "moe" && m.is_moe !== true) return false;
-      if (fType === "dense" && m.is_moe === true) return false;
-      const tot = m.total_params || 0, act = m.active_params || 0;
-      if (tMin != null && tot < tMin) return false;
-      if (tMax != null && tot > tMax) return false;
-      if (aMin != null && act < aMin) return false;
-      if (aMax != null && act > aMax) return false;
-      return true;
-    });
-  }, [allOk, heldVendors, fType, totMin, totMax, actMin, actMax]);
+    return allOk.filter((m) => !held.size || held.has(m.family || "other"));
+  }, [allOk, heldVendors]);
 
+  // Newest-first is what the `All` cap keeps; undated models come last, as
+  // they do on the timeline, which cannot place them either.
+  const newestFirst = useMemo(
+    () => [...filtered].sort((a, b) => (parseReleaseDate(b.release_date) ?? -Infinity)
+      - (parseReleaseDate(a.release_date) ?? -Infinity)),
+    [filtered],
+  );
   // Biggest-first order drives both the default Performance selection and
   // the checkbox bar.
   const sortedFiltered = useMemo(
@@ -644,16 +650,20 @@ export function Gallery() {
     setPicked(next);
   };
 
-  const maxActive = Math.max(...filtered.map((m) => m.active_params || 0), 1);
+  // The timeline draws the whole corpus: it is the landscape the filters
+  // and the picker choose from, so it must not shrink with their choice.
+  // Its bubble scale therefore normalises over the corpus too.
+  const maxActive = Math.max(...allOk.map((m) => m.active_params || 0), 1);
   // symbolSize is a diameter; keeping it proportional to sqrt(active) makes
   // bubble AREA proportional to activated parameters, the honest 2-D encoding.
   const activeBubble = (active: number) => 7 + 21 * Math.sqrt(active / maxActive);
 
-  const timeline = seriesByFamily(filtered, (m) => {
+  const timeline = seriesByFamily(allOk, (m) => {
     const x = parseReleaseDate(m.release_date);
     const total = m.total_params || 0;
     const active = m.active_params || 0;
-    if (x == null || !total || !active) return null;
+    if (x == null) return { missing: "no release date on record" };
+    if (!total || !active) return { missing: "no parameter counts on record" };
     return {
       x,
       y: total,
@@ -670,8 +680,11 @@ export function Gallery() {
     };
   }, famColor);
 
-  // Models the timeline cannot place: no release date on record.
-  const undated = filtered.filter((m) => parseReleaseDate(m.release_date) == null);
+  // What the timeline could not place, one line per reason.
+  const unplacedNotes = [...new Set(timeline.unplaced.map((u) => u.missing))].map((missing) => ({
+    missing,
+    names: timeline.unplaced.filter((u) => u.missing === missing).map((u) => shortName(u.model.model_id)),
+  }));
 
   // KV leaderboard rows — the checked (Performance) models with a value at
   // either context, sorted small → large: primarily by 1M, then by 256K.
@@ -935,13 +948,13 @@ export function Gallery() {
           ? `no model serves this context on ${manyCards ? "these GPUs" : drawnCardNames}` : undefined)}
       stale={frontStale ? <span>Showing {staleCards.join(", ")} — {frontFailed ?? (frontLoading ? frontWaitingText : null)}</span> : undefined}
       title={`Decode Pareto frontier — ${fmtSeqLabel(Number(decCtx))} context · ${drawnCardNames}`}
-      subtitle={`Each point is the best layout${maxGpus ? ` of up to ${maxGpus} GPUs` : ""} (TP / EP / DP / CP) at one batch per GPU, named where it changes (hover a curve for every point); up and to the right is better.${frontDraft
+      subtitle={`Each point is the best layout${maxGpus ? ` of up to ${maxGpus} GPUs` : ""} (TP / EP / DP / CP) at one batch per GPU, named where it changes (hover a curve for every point, click its line to hold it in front); up and to the right is better.${frontDraft
         ? ` Speculative decoding, K = ${frontDraft.k} at acceptance α = ${frontDraft.alpha}: each step counts ${frontDraft.countDraft
           ? "the K draft forwards through the model's MTP draft and the verify"
           : "the target's verify alone"} over K + 1 positions, and keeps 1 + α·K tokens per request.`
         : ""}${manyCards
           ? ` Each card is one line form (${gpuSkus.map((sku) => `${sku} ${cardForm[sku].lineType}`).join(", ")}) and each model one colour, so a model's cards read as one family.`
-          : ""} Click a point to open it in Inference as a plan: the same card, context, batch and layout, priced the way the line you clicked is priced. Solid is SOL; dashed is measured where Kernel Bench covers the step.${partialOn
+          : ""} Click a point itself to open it in Inference as a plan: the same card, context, batch and layout, priced the way the line you clicked is priced. Solid is SOL; dashed is measured where Kernel Bench covers the step.${partialOn
           ? " Dotted is partial measured: measured ops at their measured time, the rest at SOL — hover a point for the share of its time that is measured." : ""}`}
       controls={<Tabs options={decodeTabs} value={decCtx} onChange={setDecCtx} idPrefix="g-dec-tab" />}
       series={frontierSeries}
@@ -1109,8 +1122,11 @@ export function Gallery() {
       <ScatterChart
         empty={factsEmpty}
         title="Model scale over time — total size and activated params"
-        subtitle="Area = activated params. Colour = family."
-        series={timeline}
+        controls={timeline.placed ? (
+          <span id="g-timeline-count" className="text-xs text-gray-500 tabular-nums">{timeline.placed} models</span>
+        ) : null}
+        subtitle="The whole corpus, not the selection below. Area = activated params. Colour = family."
+        series={timeline.series}
         xTitle="Release date"
         yTitle="Total parameters (log)"
         yLog
@@ -1118,16 +1134,18 @@ export function Gallery() {
         xInterval={0.25}
         yFmt={fmtCompact}
         height={560}
-        note={undated.length ? (
-          <p id="g-undated" className="mt-2 text-11 text-gray-500">
-            Not placed — no release date on record: {undated.map((m) => shortName(m.model_id)).join(", ")}.
-          </p>
+        note={unplacedNotes.length ? (
+          <div id="g-unplaced" className="mt-2 text-11 text-gray-500">
+            {unplacedNotes.map((u) => (
+              <p key={u.missing}>Not placed — {u.missing}: {u.names.join(", ")}.</p>
+            ))}
+          </div>
         ) : null}
       />
 
       <section className="card p-4 mb-6">
         <div className="text-xs font-semibold text-gray-700 mb-2">
-          Filter models
+          Vendors
         </div>
         <div className="flex flex-wrap items-end gap-4">
           <div className={PICK_BOXED}>
@@ -1141,36 +1159,10 @@ export function Gallery() {
               emptyText="every vendor"
             />
           </div>
-          <label className="block text-xs">
-            <span className="font-medium text-gray-600">Type</span>
-            <select id="g-f-type" className="mt-1 block text-sm border border-gray-300 rounded-lg px-3 py-1.5 bg-white" value={fType} onChange={(e) => setFType(e.target.value)}>
-              <option value="all">All</option>
-              <option value="moe">MoE only</option>
-              <option value="dense">Dense only</option>
-            </select>
-          </label>
-          <label className="block text-xs">
-            <span className="font-medium text-gray-600">Total params (B)</span>
-            <div className="mt-1 flex items-center gap-1">
-              <input id="g-f-tot-min" type="number" min={0} step={1} placeholder="min" className="text-sm border border-gray-300 rounded-lg px-2 py-1.5 w-20" value={totMin} onChange={(e) => setTotMin(e.target.value)} />
-              <span className="text-gray-400">–</span>
-              <input id="g-f-tot-max" type="number" min={0} step={1} placeholder="max" className="text-sm border border-gray-300 rounded-lg px-2 py-1.5 w-20" value={totMax} onChange={(e) => setTotMax(e.target.value)} />
-            </div>
-          </label>
-          <label className="block text-xs">
-            <span className="font-medium text-gray-600">Activated params (B)</span>
-            <div className="mt-1 flex items-center gap-1">
-              <input id="g-f-act-min" type="number" min={0} step={0.5} placeholder="min" className="text-sm border border-gray-300 rounded-lg px-2 py-1.5 w-20" value={actMin} onChange={(e) => setActMin(e.target.value)} />
-              <span className="text-gray-400">–</span>
-              <input id="g-f-act-max" type="number" min={0} step={0.5} placeholder="max" className="text-sm border border-gray-300 rounded-lg px-2 py-1.5 w-20" value={actMax} onChange={(e) => setActMax(e.target.value)} />
-            </div>
-          </label>
-          <button id="g-f-reset" type="button" className="text-xs px-3 py-1.5 border border-gray-300 rounded-lg text-gray-600 hover:bg-gray-50" onClick={() => {
-            setTotMax(""); setActMin(""); setActMax(""); setTotMin("30"); setFType("all");
-            setVendors(landingVendors);
-          }}>Reset</button>
+          <button id="g-f-reset" type="button" className="text-xs px-3 py-1.5 border border-gray-300 rounded-lg text-gray-600 hover:bg-gray-50"
+            onClick={() => setVendors(landingVendors)}>Reset</button>
           <div className="flex-1" />
-          <div id="g-f-count" className="text-xs text-gray-500">{factModels ? `${filtered.length} / ${allOk.length} models shown` : "Loading models…"}</div>
+          <div id="g-f-count" className="text-xs text-gray-500">{factModels ? `${filtered.length} / ${allOk.length} models offered` : "Loading models…"}</div>
         </div>
       </section>
 
@@ -1179,11 +1171,15 @@ export function Gallery() {
           <span className="font-semibold text-gray-700">Models</span>
           <span className="font-normal text-gray-400">— the KV and decode charts plot the checked ones</span>
           <span id="g-pick-count" className="text-gray-400">{factModels ? `${perfModels.length} / ${filtered.length} in the charts` : "Loading models…"}</span>
-          <button id="g-pick-all" type="button" className="px-2 py-0.5 border border-gray-300 rounded text-gray-600 hover:bg-gray-50" onClick={() => {
-            const next: Record<string, boolean> = {};
-            filtered.forEach((m) => { next[m.model_id] = true; });
-            setPicked(next);
-          }}>All</button>
+          <button id="g-pick-all" type="button" className="px-2 py-0.5 border border-gray-300 rounded text-gray-600 hover:bg-gray-50"
+            title={filtered.length > PICK_MAX
+              ? `The ${PICK_MAX} most recently released of them — more curves than that the chart cannot tell apart.`
+              : "Every model offered."}
+            onClick={() => {
+              const next: Record<string, boolean> = {};
+              newestFirst.slice(0, PICK_MAX).forEach((m) => { next[m.model_id] = true; });
+              setPicked(next);
+            }}>{filtered.length > PICK_MAX ? `Newest ${PICK_MAX}` : "All"}</button>
           <button id="g-pick-default" type="button"
             title="One checkpoint per architecture out of the filtered models, biggest first: checkpoints that share an architecture at one set of sizes draw the same curve, so the newest of them stands for the group."
             className="px-2 py-0.5 border border-gray-300 rounded text-gray-600 hover:bg-gray-50" onClick={() => setPicked(null)}>Default</button>
