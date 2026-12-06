@@ -73,7 +73,7 @@ from urllib.parse import quote, urlsplit
 import duckdb
 import httpx
 
-from backend.service.bench import store
+from backend.service.bench import data_rules, store
 from backend.service.bench.lake import Lake, LakeConfig, _sql_text, private_dir
 
 _LOG = logging.getLogger(__name__)
@@ -498,7 +498,19 @@ class Backup:
                 manifest = {"snapshot": v, "created_at": _now().isoformat(),
                             "catalog": {"key": catalog_key, "size": copy.stat().st_size,
                                         "sha256": _sha256(copy)},
-                            "files": files, "counts": counts}
+                            "files": files, "counts": counts,
+                            # Which data rules the snapshot holds, as the lake
+                            # itself declares it (`lake_meta.data_rules`). A
+                            # restore is judged on it before anything is
+                            # fetched (`restore`): a read-only copy whose rules
+                            # are behind the code is refused outright
+                            # (`serving.py`, before the migration chain is even
+                            # read), so without this in the manifest the only
+                            # way to learn a backup is unusable was to pay for
+                            # it — 1.7 GB and six minutes on 2026-12-06, after
+                            # inferring the version from the manifest's
+                            # `created_at` against a commit date.
+                            "data_rules": data_rules.lake_version(lake)}
                 self._put_json(staging, manifest_key, manifest)
                 self._manifests[manifest_key] = manifest
             self._put_json(staging, "current", {"snapshot": v, "manifest": manifest_key})  # 4.
@@ -626,6 +638,23 @@ def restore(bucket: Bucket, dest: str, *, snapshot: Optional[int] = None) -> Lak
     else:
         key = _snapshot_key(snapshot, "manifest.json")
     manifest = backup._read_json(key)
+    # Judged before anything is fetched, and judged by the chain rather than
+    # by equality: a snapshot at an older revision this deployment has a
+    # registered path from is restored and migrated by whoever holds the lease
+    # (that is what the chain is for). What cannot be used is a revision the
+    # chain does not reach — the startup refuses it outright, in both roles —
+    # so that is the one this declines to spend a download on. A manifest from
+    # before the stamp was published says nothing and is restored as it was:
+    # absent is unknown, not a claim of agreement.
+    stamped = manifest.get("data_rules")
+    if stamped is not None and not data_rules.known_version(stamped):
+        raise RuntimeError(
+            f"the backup's snapshot {manifest['snapshot']} holds data rules "
+            f"{stamped}, outside this deployment's registered chain (which "
+            f"reaches {data_rules.registered_version()}): no deployment of this "
+            "code can open it, so restoring it would spend the download to "
+            "arrive at the refusal it already names. Restore with a deployment "
+            "whose chain covers that revision")
     private_dir(str(root))
 
     def fetch(obj_key: str, sha: str, path: Path) -> None:
