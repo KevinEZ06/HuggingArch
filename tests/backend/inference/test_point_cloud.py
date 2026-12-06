@@ -249,6 +249,38 @@ def test_a_line_view_keeps_the_best_point_at_each_x_and_says_which():
         group_by=["gpu_sku"])["values"]
 
 
+def test_a_line_view_says_which_dimensions_it_kept_the_best_of():
+    """Keeping the best at an X drops the rest, and the view owns that: the
+    dimensions whose points met there are published as `merged`, so a page
+    can say so rather than drawing one deployment's chart and calling it
+    the chart of every held value. A dimension the view groups by never
+    merges — splitting the lines by one is how a reader sees it — and a
+    page cannot work this out from its own request: whether two points
+    meet is a fact about the cloud."""
+    from backend.inference.frontier import line_view
+    cloud = [
+        _cloud_point("B300", "dp_ep", 8, 1024, "b8", 8, 40.0),
+        _cloud_point("B300", "dp_ep", 8, 1024, "max", 512, 90.0),
+        _cloud_point("B300", "tp_tp", 8, 1024, "max", 256, 120.0),
+        _cloud_point("B300", "dp_ep", 1, 1024, "max", 64, 50.0),
+    ]
+
+    def merged(**kw) -> list:
+        return line_view(cloud, dims=POINT_DIMS, x="num_gpus",
+                         fix={"context": [1024], **kw.pop("fix", {})},
+                         **kw)["merged"]
+
+    # One line for the card: three points meet at 8 GPUs, on the mode, the
+    # deployment it names and the batch. The held context merges nothing.
+    assert merged(group_by=["gpu_sku"]) == ["mode", "layout", "batch_key"]
+    # A line per mode: at one X the mode's deployment comes with it (a
+    # layout is one mode at one GPU count), so the batch is what is left.
+    assert merged(group_by=["gpu_sku", "mode"]) == ["batch_key"]
+    # Nothing meets once the batch is held to one value: every point of a
+    # line is at its own X, and the chart is of all of them.
+    assert merged(group_by=["gpu_sku", "layout"], fix={"batch_key": ["max"]}) == []
+
+
 def test_a_line_along_batch_reads_each_points_own_batch():
     """`batch` is the point's per-GPU decode batch: the `max` rung lands on
     its ceiling, and a ladder rung equal to that ceiling is the same X."""

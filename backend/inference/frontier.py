@@ -541,24 +541,49 @@ def line_view(cloud: Sequence[dict], *, dims: Sequence[str], x: str,
     can say which deployment it is. A point with no value on the phase's
     track (an absent one) is not drawn. Whether a line along `x` says
     anything about this phase is `view_forms`' answer, published beside the
-    series rather than refused here."""
+    series rather than refused here.
+
+    Which dimensions that keeping cost is the view's own answer, published
+    as `merged`: every dimension whose points met at one X of some line and
+    all but one were dropped. A reader is owed this — the chart of eight
+    held batches is otherwise pixel for pixel the chart of the best one —
+    and no page can work it out from its request: whether two points meet
+    is a fact about the cloud, not about what was asked. A dimension a page
+    groups by never merges, so splitting the lines by one is the answer to
+    seeing it; `merged` is what is left after that choice, not a judgement
+    on it."""
     if x not in LINE_AXES:
         raise ValueError(f"unknown line axis {x!r}; one of {tuple(LINE_AXES)}")
     if x != "batch" and x not in dims:
         raise ValueError(f"line axis {x!r} is not a dimension of this cloud")
     gpu = AXES[phase][track][1]
     groups, values = _view_groups(cloud, dims=dims, fix=fix, group_by=group_by)
+    coords = point_coords(cloud, dims)
+    loose = [d for d in dims if d not in group_by]
+    merged: Dict[str, None] = {}
     series = []
     for k, pts in groups.items():
-        best: Dict[Any, dict] = {}
+        met: Dict[Any, List[dict]] = {}
         for p in pts:
             at = p.get(x)
             if at is None or p.get(gpu) is None:
                 continue
-            if at not in best or p[gpu] > best[at][gpu]:
-                best[at] = p
+            met.setdefault(at, []).append(p)
+        for ps in met.values():
+            if len(ps) < 2:
+                continue
+            for d in loose:
+                if d in merged:
+                    continue
+                held = fix.get(d)
+                seen = {v for p in ps for v in coords(p, d)
+                        if held is None or v in held}
+                if len(seen) > 1:
+                    merged[d] = None
         series.append({"group": dict(zip(group_by, k, strict=True)),
-                       "points": [best[at] for at in sorted(best)]})
+                       "points": [max(met[at], key=lambda p: p[gpu])
+                                  for at in sorted(met)]})
     return {"series": series,
+            "merged": [d for d in dims if d in merged],
             **_view_payload(cloud, dims=dims, values=values, phase=phase,
                             track=track)}

@@ -924,7 +924,19 @@ type CloudView = {
   /** What each dimension's value fixes (`frontier.POINT_FIXES`): a
    *  deployment its mode and GPU count. A group by one states them. */
   fixes?: Partial<Record<CloudDim, CloudDim[]>>;
+  /** A line view only: the dimensions whose points met at one X and all
+   *  but the best were dropped (`frontier.line_view`). Whether two points
+   *  meet is a fact about the cloud, so the view says it and the chart
+   *  reads it — no page works it out from its own request. */
+  merged?: CloudDim[];
 };
+
+/** How many lines a reader can still tell apart: the palette's own length,
+ *  past which two lines wear one colour. The default splits the chart by
+ *  the dimensions a reader holds several values of (`heldAsLines`) while
+ *  the lines they make still fit; past that the view reports them as
+ *  `merged` instead, which the subtitle says out loud. */
+const LINES_A_CHART_TELLS_APART = SWEEP_COLORS.length;
 
 /** The GPU count the vs-batch and vs-context forms hold first: the KV
  *  storage default where it serves. */
@@ -1041,11 +1053,11 @@ async function postView(body: unknown, signal: AbortSignal): Promise<CloudView> 
 const SUBTITLE: Record<CloudPhase, Record<"frontier" | "line", string>> = {
   decode: {
     frontier: "Every layout of the parallel sweep at every per-GPU decode batch, kept to the held values; by default each line is one deployment through the batches it serves (on one card: its colour the GPU count, its marker the mode), and keeps the points no other point of it beats on both axes. Up and to the right is better — faster for one request AND more tokens per GPU.",
-    line: "Decode tokens/s per GPU, every layout of the parallel sweep kept to the held values; where several points of a line share an X, the line keeps the best (the hover names it). One GPU is the first point of every mode's line.",
+    line: "Decode tokens/s per GPU, every layout of the parallel sweep kept to the held values. One GPU is the first point of every mode's line.",
   },
   prefill: {
     frontier: "Every layout of the parallel sweep, kept to the held values, at one request: how fast that request's prompt is read (its tokens over its time to first token) against what each GPU contributes. The knob along a line is the deployment — more GPUs cut the time to first token and cost per-GPU efficiency — so up and to the right is better, as decode's is.",
-    line: "Prefill tokens/s per GPU at one request, every layout of the parallel sweep kept to the held values; where several points of a line share an X, the line keeps the best (the hover names it). One GPU is the first point of every mode's line.",
+    line: "Prefill tokens/s per GPU at one request, every layout of the parallel sweep kept to the held values. One GPU is the first point of every mode's line.",
   },
 };
 
@@ -1215,9 +1227,20 @@ function ThroughputSection({
   // by them. Not on the front, where the batch is the knob ALONG a line
   // and splitting by it would leave single points. Setting Lines overrides.
   // Read in the cloud's own order (as the hold controls are), so the lines
-  // a chart is split into do not depend on which hold the reader set first.
-  const heldAsLines: CloudDim[] = drawnForm === "frontier" || cardsHeld !== 1 ? []
-    : cloudDims.filter((d) => canBeLine(d) && (picked[d]?.length ?? 0) > 1);
+  // a chart is split into do not depend on which hold the reader set
+  // first, and only while those lines stay apart on the palette: two
+  // dimensions multiply. What is left merged the view itself reports.
+  const heldAsLines: CloudDim[] = [];
+  if (drawnForm !== "frontier" && cardsHeld === 1) {
+    let lines = 1;
+    for (const d of cloudDims) {
+      const held = picked[d]?.length ?? 0;
+      if (held < 2 || !canBeLine(d)
+        || lines * held > LINES_A_CHART_TELLS_APART) continue;
+      lines *= held;
+      heldAsLines.push(d);
+    }
+  }
   const lineDims: CloudDim[] = (pickedLines ?? [...new Set([
     ...(drawnForm === "batch" ? ["context" as CloudDim]
       : drawnForm !== "frontier" ? []
@@ -1446,7 +1469,17 @@ function ThroughputSection({
       {applied ? <span className="text-11 text-green-600">{applied}</span> : null}
     </div>
   );
+  // What the chart cost to be a line: the dimensions whose points met at
+  // one X, said in the reader's words (the hold controls' labels) and
+  // only while any are left — a chart split by all of them says nothing.
+  // The view answers this; the page does not work it out from its request.
+  const mergedOver = (view?.merged || []).map((d) => HOLD_LABEL[d] ?? String(d));
   const subtitle = SUBTITLE[phase][drawnForm === "frontier" ? "frontier" : "line"]
+    + (mergedOver.length
+      ? ` Several points meet at one X here: each drawn is the best of the ${
+        mergedOver.join(" / ")} it stands for, and the hover names which.`
+        + " Hold fewer, or take one into Lines, to see them apart."
+      : "")
     + (envelopeOn ? " The broad band is each card's envelope: the front over every line drawn." : "")
     + (phase === "prefill" ? PREFILL_SCHEDULE_NOTE : "") + specNote + ` SOL${measuredOn ? ", measured beside it where every op of the step is measured" : " only"}.`
     + (drawnForm === "frontier" ? " Click a line to highlight it (again, or Esc, to clear)." : "")
@@ -1467,7 +1500,7 @@ function ThroughputSection({
         <div className="text-sm font-medium text-gray-800 min-w-0 truncate">{title}</div>
         {switches}
       </div>
-      <p className="text-10 leading-snug text-gray-400 mb-2 max-w-[90ch]">{subtitle}</p>
+      <p data-subtitle className="text-10 leading-snug text-gray-400 mb-2 max-w-[90ch]">{subtitle}</p>
       <div className="mb-2">
         {controls}
         {pending ? null : <FixedNote dims={fixedDims} values={lastValues} />}

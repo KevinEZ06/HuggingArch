@@ -1206,8 +1206,9 @@ def test_throughput_a_hold_of_several_values_draws_a_line_apiece(browser_base):
     s = Session(browser, base)
     view = "/inference/parallel-sweep/frontier"
     # Two GPU counts, so the X of this form is a dimension the Lines
-    # control would otherwise offer.
-    answered = {**_FRONTIER_VIEW,
+    # control would otherwise offer; and a view that says it kept the best
+    # of several layouts at one X (`frontier.line_view`'s `merged`).
+    answered = {**_FRONTIER_VIEW, "merged": ["layout"],
                 "values": {**_FRONTIER_VIEW["values"], "num_gpus": [4, 8]}}
 
     def answer(route) -> None:
@@ -1239,6 +1240,12 @@ def test_throughput_a_hold_of_several_values_draws_a_line_apiece(browser_base):
     assert last()["fix"]["batch_key"] == ["max", "b8"]
     s.page.keyboard.press("Escape")
     assert "Batch" in s.page.inner_text("#infer-throughput-lines summary")
+
+    # What the chart cost to be a line, in the reader's own words: the
+    # view says which dimensions it kept the best of, and the page says so
+    # rather than drawing one of them and calling it the chart of all.
+    note = s.page.inner_text("#infer-throughput [data-subtitle]")
+    assert "best of the Layout" in note and "meet at one X" in note
 
     # What this form can draw a line of: not its own X, and not a
     # deployment (a layout fixes the GPU count it is drawn along).
