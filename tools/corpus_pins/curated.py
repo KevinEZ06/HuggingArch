@@ -305,6 +305,14 @@ CURATED_OUT_OF_SCOPE: Tuple[CuratedSet, ...] = (
                'checked is not the walk card; not a corpus sweep '
                '(registered with the branch that folded it into the '
                'manifest, a9d78a4de added the list)'),
+    CuratedSet('tests/backend/inference/test_graph_is_the_priced_step.py',
+               'CASES',
+               'two deployments whose drawn compute graph is held to the step '
+               'its per-op table prices: a sharded MoE whose fused launches '
+               'are card- and world-gated (DeepSeek-V3 at ep=64, the case the '
+               'page drew without `mla_q_concat_kv_insert`) and a dense '
+               'control at tp=2; not a corpus sweep — a new model is held to '
+               'the law by the two routes agreeing, not by this list'),
     CuratedSet('tests/backend/inference/test_point_row_template.py', 'CASES',
                'the point-row oracle’s chosen structure cases: a MoE, a '
                'dense model, the widest DSA model, and the two warm-time '

@@ -700,6 +700,15 @@
   },
   {
     "identifiers": [
+      "Qwen/Qwen3-8B",
+      "deepseek-ai/DeepSeek-V3"
+    ],
+    "kind": "curated",
+    "module": "tests/backend/inference/test_graph_is_the_priced_step.py",
+    "name": "CASES"
+  },
+  {
+    "identifiers": [
       "deepseek-ai__DeepSeek-V3",
       "deepseek-ai__DeepSeek-V3.2",
       "deepseek-ai__DeepSeek-V4-Pro"
