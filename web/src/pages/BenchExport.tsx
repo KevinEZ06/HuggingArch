@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { fetchJson } from "../api";
 import { precisionBody } from "../precision";
-import type { GraphPhase, GraphTarget } from "./ComputeGraph";
+import { writeDeployment, type DeploymentSink, type GraphPhase, type GraphTarget } from "./ComputeGraph";
 
 /** The answer of `/inference/bench/plan-jobs`: the jobs.jsonl text the
  *  harness's own writer produced, and the ops of this step that carry no
@@ -13,36 +13,44 @@ type PlanJobs = {
   filename: string;
 };
 
+/** The deployment as `/inference/bench/plan-jobs` body fields. The same
+ *  inventory the graph query writes (`GraphDeployment`), in this endpoint's
+ *  shape: the mesh is one nested `parallel` object, not flattened axes — the
+ *  per-rank shape of every job comes from all of it, including the CP scheme
+ *  and the routing skew the estimate priced the expert cells at. */
+const BENCH_DEPLOYMENT: DeploymentSink<Record<string, unknown>> = {
+  modelId: (v, body) => { body.model_id = v.trim(); },
+  // The estimate's card. Framework dispatch can make a mixed-precision key
+  // card-dependent, so a queue plan is never card-free.
+  gpuSku: (v, body) => { body.gpu_sku = v; },
+  framework: (v, body) => { if (v) body.framework = v; },
+  precision: (v, body) => Object.assign(body, precisionBody(v)),
+  par: (v, body) => { body.parallel = { ...(body.parallel as object), ...v }; },
+  cpScheme: (v, body) => {
+    if (v) body.parallel = { ...(body.parallel as object), cp_scheme: v };
+  },
+  epLoadFactor: (v, body) => {
+    if (Number.isFinite(v)) {
+      body.parallel = { ...(body.parallel as object), ep_load_factor: v };
+    }
+  },
+};
+
 /** The request body for `/inference/bench/plan-jobs` — the step on screen, as
  *  the estimate reported it.
  *
  *  Every field is an input of `kernel_bench.plan.build_jobs_over_points` under
  *  the name that builder reads it by; the numbers are the estimate's own
  *  (`graphWorkload`), which is why a job exported here is keyed at the shapes
- *  the per-op table showed. Same four workload fields `computeGraphQuery`
- *  sends, so the graph drawn and the jobs exported describe one step.
+ *  the per-op table showed. The same deployment inventory
+ *  (`GraphDeployment`) and the same four workload fields
+ *  `computeGraphQuery` sends, so the graph drawn and the jobs exported
+ *  describe one step on one card.
  */
 export function benchJobsBody(target: GraphTarget, phase: GraphPhase): Record<string, unknown> {
-  const { par, workload: w } = target;
-  const body: Record<string, unknown> = {
-    model_id: target.modelId.trim(),
-    // The estimate's card. Framework dispatch can make a mixed-precision key
-    // card-dependent, so a queue plan is never card-free.
-    gpu_sku: target.gpuSku,
-    phase,
-    // The deployment whole: the mesh the user chose, its CP scheme, and the
-    // routing skew the estimate priced the expert cells at. Not a flattened
-    // TP degree — the per-rank shape of every job comes from all of it.
-    parallel: {
-      ...par,
-      ...(target.cpScheme ? { cp_scheme: target.cpScheme } : {}),
-      ...(typeof target.epLoadFactor === "number" && Number.isFinite(target.epLoadFactor)
-        ? { ep_load_factor: target.epLoadFactor }
-        : {}),
-    },
-    ...precisionBody(target.precision),
-  };
-  if (target.framework) body.framework = target.framework;
+  const { workload: w } = target;
+  const body = writeDeployment(
+    target, { phase } as Record<string, unknown>, BENCH_DEPLOYMENT);
   if (phase === "encode") {
     // The encode step is the media's, with no language-model workload.
     if (!target.encode) throw new Error("an encode export needs the encoder's step");

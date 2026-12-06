@@ -484,7 +484,8 @@ class TestRefusals(unittest.TestCase):
                      "/inference/compute-graph"):
             with self.subTest(path=path):
                 resp = client.get(path, params={
-                    "model_id": MTP_MODEL, "speculative_window": 3})
+                    "model_id": MTP_MODEL, "gpu_sku": "H100-SXM",
+                    "speculative_window": 3})
                 self.assertEqual(resp.status_code, 422)
                 self.assertEqual(resp.json()["detail"],
                                  SPECULATIVE_WINDOW_RETIRED)

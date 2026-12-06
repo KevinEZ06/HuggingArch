@@ -17,7 +17,9 @@ from backend.arch.eval.precision import (PRESETS, PrecisionError,
 from backend.arch.schema.model import ModelLayer
 from backend.arch.spec_migrate import symbol_renames
 from backend.inference.calibration_overlay import looks_up
-from backend.inference.framework_bindings import DEFAULT_FRAMEWORK
+from backend.inference.framework_bindings import (DEFAULT_FRAMEWORK,
+                                                  ServingDeployment)
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.defaults import COMM_LATENCY_US_DEFAULT, LAUNCH_FLOOR_US_DEFAULT
 from backend.measure.scope import NONE as NO_MEASUREMENTS, MeasurementScope
 from backend.inference.frontier import CloudPhase, LineAxis, ViewForm
@@ -90,6 +92,45 @@ def precision_from_query(text: Optional[str]) -> PrecisionProfile:
     except PrecisionError as exc:
         raise ValueError("precision: " + "; ".join(
             e["message"] for e in exc.errors)) from None
+
+
+def card_from_query(gpu_sku: str):
+    """The `gpu_specs.csv` row `gpu_sku` names — the card a GET endpoint's
+    answer is for.
+
+    The one place a named card becomes a card, because the failure is
+    otherwise invisible: `get_gpu` answers an unknown name with `None`, and
+    `None` is also how a caller says "no card described" — the deployment on
+    which no device- or capability-gated kernel is claimed. A typo would
+    therefore not fail, it would answer: a graph no card runs, a price
+    merely optimistic. `Card.of` refuses an unknown name the same way where
+    capacity resolves one; this is the GET side of that rule. The caller
+    maps the ValueError, as it does for `precision_from_query`.
+    """
+    gpu = get_gpu(gpu_sku)
+    if gpu is None:
+        raise ValueError(
+            f"unknown GPU SKU {gpu_sku!r}: it is not a row of gpu_specs.csv. "
+            f"An answer is for a card the sheet carries.")
+    return gpu
+
+
+def deployment_from_query(framework_flags: str,
+                          activation_dtype: Optional[str]
+                          ) -> ServingDeployment:
+    """The serving deployment a GET endpoint's query describes: the server
+    flags it turned on and the activation dtype of the walk it asks about.
+    Not the card — a build asks the card through its own environment
+    (`CardEnvironment`), over the card its caller names beside the binding.
+
+    The one parse of those parameters, so the endpoints that ask a framework
+    binding what it claims (`/inference/compute-graph`, `/fusion/fired`)
+    cannot read them two ways.
+    """
+    return ServingDeployment.at(
+        activation_dtype=activation_dtype,
+        server_flags={flag.strip(): True
+                      for flag in framework_flags.split(",") if flag.strip()})
 
 
 class PrecisionRequest(BaseModel):
@@ -750,8 +791,9 @@ class BenchPlanJobsRequest(PrecisionRequest):
     Every field here is an input of `kernel_bench.plan.build_jobs_over_points`
     under the name that builder reads it by; the route passes them and adds
     nothing. The workload fields are the estimate's own
-    (`/inference/compute-graph` takes the same four), so the shapes a job is
-    keyed at are the shapes the per-op table showed: the prompt, how much of
+    (`/inference/compute-graph` takes the same four, and the same card and ρ),
+    so the shapes a job is keyed at are the shapes the per-op table showed:
+    the prompt, how much of
     it the step found cached, the drafted tokens the verify forward covers
     (K → `s_verify = K + 1`, `phases.Speculation`) and the batch the phase
     ran at.

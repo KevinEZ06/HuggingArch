@@ -49,6 +49,9 @@ def compute_graph(**params) -> Any:
     """The endpoint's answer to this request, built once per distinct one."""
     global _CLIENT
     params.setdefault("model_id", "meta-llama/Llama-2-7b-hf")
+    # The card is required: the graph a framework runs depends on the device
+    # and the compute capability its `when:` conditions read.
+    params.setdefault("gpu_sku", "H100-SXM")
     key = tuple(sorted(params.items()))
     if key not in _ANSWERS:
         if _CLIENT is None:
@@ -851,6 +854,79 @@ class TestComputeGraphEndpoint(unittest.TestCase):
                 n.get("detail"), "W:512→4,096",
                 f"{n['id']} is not showing the TP=8 weight",
             )
+
+    def test_a_graph_is_refused_without_a_card_the_sheet_carries(self):
+        """A card nobody can resolve, no graph. A kernel the framework
+        dispatches only on a device or a capability is not claimed for a
+        deployment nobody described, so such a request would answer with a
+        graph no card runs — silently, and only in the regions that card
+        decides.
+
+        Three ways to name no card, and the empty string comes first
+        because it is the one a caller reaches by accident: a page that
+        forgot to fill the field in, or a sink that wrote the key with
+        nothing behind it. A missing parameter at least looks missing; `""`
+        and a typo (`H100` for `H100-SXM`) are what resolve to a card-free
+        deployment without looking like anything.
+        """
+        global _CLIENT
+        if _CLIENT is None:
+            _CLIENT = TestClient(app)
+        for sku in ("", "H100", None):
+            with self.subTest(gpu_sku=sku):
+                params = {"model_id": "meta-llama/Llama-2-7b-hf"}
+                if sku is not None:
+                    params["gpu_sku"] = sku
+                r = _CLIENT.get("/inference/compute-graph", params=params)
+                self.assertEqual(r.status_code, 422, r.text[:300])
+                # Either the parameter or the sheet, by name.
+                self.assertRegex(r.text, r"gpu_sku|GPU SKU")
+
+    def test_the_card_reaches_the_fusion_rewrite(self):
+        """The drawn graph is the one THAT CARD runs: a card-gated plan
+        fires only because the request named a card.
+
+        The premise is read off the binding tables, not asserted here. A
+        dispatch's card half is a predicate over the card's variables
+        (`DispatchCondition.card_predicate`, asked through `Answers` as a
+        build asks it), so the op below is checked to be one whose
+        predicate holds on this card and fails on the card nobody
+        described. This case therefore cannot pass by the gate
+        disappearing: drop the `when:` and the premise fails, and the case
+        is re-read rather than silently satisfied.
+
+        Llama and Qwen3 cannot stand in — their fused sets are identical
+        with and without a card, which is why every other case in this file
+        was blind to a card-free graph.
+        """
+        from backend.arch.eval.domain import Answers
+        from backend.inference.framework_bindings import (CardEnvironment,
+                                                          UNKNOWN_CARD,
+                                                          get_binding)
+        from backend.inference.gpu_specs import get_gpu
+
+        held = CardEnvironment.of(get_gpu("H100-SXM"))
+
+        def gated(op_name):
+            """Whether this op runs on the card and not on no card."""
+            for name, impl in get_binding("vllm").op_implementations:
+                if name != op_name:
+                    continue
+                for when in impl.whens:
+                    predicate = when.card_predicate()
+                    if (Answers(held).decide(predicate)
+                            and not Answers(UNKNOWN_CARD).decide(predicate)):
+                        return True
+            return False
+
+        self.assertTrue(gated("mla_q_concat_kv_insert"),
+                        "premise: vLLM gates this launch on the card")
+
+        data = compute_graph(model_id="deepseek-ai/DeepSeek-V3",
+                             phase="decode", gpu_sku="H100-SXM").json()
+        drawn = {n["op"] for n in self._all_nodes(data)
+                 if n.get("style") == "fused"}
+        self.assertIn("mla_q_concat_kv_insert", drawn)
 
     def test_serialize_post_tree_requires_the_pre_fusion_walk(self):
         from backend.rendering._compute_graph import serialize_post_tree

@@ -742,7 +742,8 @@ class TestRankSlicing:
         from fastapi.testclient import TestClient
         from backend.api import app
         resp = TestClient(app).get("/inference/compute-graph", params={
-            "model_id": model, "pp": pp, "pp_rank": rank})
+            "model_id": model, "gpu_sku": "H100-SXM",
+            "pp": pp, "pp_rank": rank})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         return {**body["graph"], "stage": body["stage"]}

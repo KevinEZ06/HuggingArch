@@ -172,7 +172,8 @@ class TestEncodeGraph:
     def test_the_graph_is_the_encoders_alone(self):
         snapshot_config(KIMI)
         response = _client().get("/inference/compute-graph", params={
-            "model_id": KIMI, "phase": "encode", "stack": "vision",
+            "model_id": KIMI, "gpu_sku": "H100-SXM",
+            "phase": "encode", "stack": "vision",
             "media": json.dumps({"pixel_values": {
                 "n_img": 1, "img_h": 672, "img_w": 672}})})
         assert response.status_code == 200, response.text
@@ -184,7 +185,7 @@ class TestEncodeGraph:
 
     def test_an_encode_graph_names_its_encoder(self):
         response = _client().get("/inference/compute-graph", params={
-            "model_id": KIMI, "phase": "encode"})
+            "model_id": KIMI, "gpu_sku": "H100-SXM", "phase": "encode"})
         assert response.status_code == 400
 
 

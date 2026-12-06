@@ -26,7 +26,7 @@ from backend.arch.media_processor import ProcessorRefusal, processed_media
 from backend.arch.snapshots import load_processor
 from backend.arch.eval.transforms import Deployment
 from backend.arch.layout.stages import StagePlacement
-from backend.inference.gpu_specs import get_gpu, load_gpu_specs
+from backend.inference.gpu_specs import load_gpu_specs
 from backend.inference.module_rows import served
 from backend.inference.capacity import (
     estimate_pending,
@@ -62,7 +62,7 @@ from backend.arch.loader import get_default_loader
 
 
 from backend.inference.framework_bindings import (
-    DEFAULT_FRAMEWORK, ServingDeployment, get_binding)
+    DEFAULT_FRAMEWORK, get_binding)
 from backend.inference.phases import Speculation
 from backend.inference.pipeline import analyze
 from backend.inference.step_eval import evaluate_encode
@@ -95,6 +95,8 @@ from .._models import (
     ProcessedMediaRequest,
     SPECULATIVE_WINDOW_RETIRED,
     SweepShapesRequest,
+    card_from_query,
+    deployment_from_query,
     precision_from_query,
 )
 
@@ -868,6 +870,7 @@ def _processed_media(model_id: str, raw: Dict[str, Dict[str, int]]
 @app.get("/inference/compute-graph")
 async def inference_compute_graph(
     model_id: str,
+    gpu_sku: str = Query(..., min_length=1),
     framework: str = DEFAULT_FRAMEWORK,
     pp: int = 1,
     tp_attention: int = 1,
@@ -886,7 +889,7 @@ async def inference_compute_graph(
     prefix_cached_tokens: int = 0,
     speculative_draft_tokens: int = Query(0, ge=0),
     batch_size: int = 1,
-    gpu_sku: Optional[str] = None,
+    ep_load_factor: float = Query(1.0, ge=1.0),
     framework_flags: str = "",
     precision: Optional[str] = None,
     stack: Optional[str] = None,
@@ -905,6 +908,21 @@ async def inference_compute_graph(
     `sequence_parallel=true` selects Megatron-SP: the 2 all_reduce per
     block become 2 all_gather + 2 reduce_scatter (norm/residual region
     runs Sharded(S)).
+
+    `gpu_sku` is required: a kernel the framework dispatches only on a
+    device or a compute capability (`when: device` /
+    `min_compute_capability`) is not claimed for a deployment nobody
+    described (`ServingDeployment`), so a card-free request would answer
+    with a graph no card runs — a DeepSeek-V3 decode would draw the naive
+    q-concat chain instead of `mla_q_concat_kv_insert`, and a Kimi-K3
+    decode would draw conv1d + recurrent-KDA + gated norm as three
+    launches instead of `fused_kda_decode`. Every other deployment fact
+    the graph depends on is a parameter here for the same reason: the
+    mesh, `cp_scheme`, `precision` (the activation dtype a `when:` reads),
+    `framework_flags` (the server flags turned on) and `ep_load_factor`
+    (ρ = max/mean expert load, which decides how many rows the busiest
+    rank's expert cells run — a language-model step's; an encoder's step
+    is walked at ρ = 1 by the encode evaluation that owns it).
 
     `phase` (prefill / decode) picks the topology the serving stack
     actually runs at that phase. MLA changes its attention form: prefill
@@ -984,6 +1002,7 @@ async def inference_compute_graph(
         speculative_draft_tokens=speculative_draft_tokens,
         batch_size=batch_size,
         gpu_sku=gpu_sku,
+        ep_load_factor=ep_load_factor,
         framework_flags=framework_flags,
         precision=profile,
         stack=stack,
@@ -1012,7 +1031,8 @@ def _compute_graph(
     prefix_cached_tokens: int,
     speculative_draft_tokens: int,
     batch_size: int,
-    gpu_sku: Optional[str],
+    gpu_sku: str,
+    ep_load_factor: float,
     framework_flags: str,
     precision: Any,
     stack: Optional[str] = None,
@@ -1027,13 +1047,23 @@ def _compute_graph(
             detail=f"No framework binding for {framework!r}.",
         )
     # The kernels the framework runs only under conditions (`when:`) are
+    # The card this graph is drawn on, resolved once: a name the sheet does
+    # not carry is the caller's refusal, not a quiet `None`. `get_gpu`
+    # answers an unknown name with `None`, which is the SAME value as "no
+    # card described" — the deployment on which no card-gated kernel is
+    # claimed — so a typo (`H100` for `H100-SXM`) would draw a graph no
+    # card runs rather than fail.
+    try:
+        card = card_from_query(gpu_sku)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    # The kernels the framework runs only under conditions (`when:`) are
     # answered for this deployment: the model's activation dtype under the
-    # profile and the server flags turned on here, the GPU (its device,
+    # profile and the server flags turned on here, the card (its device,
     # compute capability, peaks) as `analyze`'s `gpu=` below.
-    binding = binding.deployed(ServingDeployment.at(
-        activation_dtype=ResolvedPrecision(precision, Program.of(resolved)).model_dtype,
-        server_flags={f.strip(): True
-                      for f in framework_flags.split(",") if f.strip()}))
+    binding = binding.deployed(deployment_from_query(
+        framework_flags,
+        ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
 
     parallel = ParallelConfig.from_dict({
         "pp": pp,
@@ -1066,8 +1096,13 @@ def _compute_graph(
                 framework_binding=binding,
                 # The card the kernels dispatch on: the binding carries
                 # none.
-                gpu=get_gpu(gpu_sku) if gpu_sku else None,
+                gpu=card,
                 batch_size=max(1, int(batch_size)),
+                # No ρ here: an encode step's routing skew is
+                # `evaluate_encode`'s own (it walks the encoder at ρ = 1),
+                # and `analyze` reads `ep_load_factor` only when it builds
+                # the step itself. Passing it would read as if the request's
+                # ρ were honoured.
                 phase=phase,
                 step_eval=evaluate_encode(
                     resolved, parallel, stack=stack,
@@ -1084,11 +1119,12 @@ def _compute_graph(
                 framework_binding=binding,
                 # The card the kernels dispatch on: the binding carries
                 # none.
-                gpu=get_gpu(gpu_sku) if gpu_sku else None,
+                gpu=card,
                 batch_size=max(1, int(batch_size)),
                 avg_input_tokens=avg_input_tokens,
                 avg_output_tokens=avg_output_tokens,
                 s_prefix_cached=prefix_cached_tokens,
+                ep_load_factor=ep_load_factor,
                 phase=phase,
                 s_verify=s_verify,
                 precision=precision,

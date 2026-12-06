@@ -110,6 +110,13 @@ def test_the_graph_keeps_its_dom_ids(browser_base):  # noqa: F811
     assert "dag-container" in classes
     q = s.requests["/inference/compute-graph"][-1]["query"]
     assert q["phase"] == "decode"
+    # The graph is drawn for the deployment above it, card included: the
+    # kernels a framework claims depend on the device and the capability its
+    # `when:` reads, so a request that did not name the link's card would be
+    # answered with a graph no card runs (a DeepSeek-V3 decode without
+    # `mla_q_concat_kv_insert`).
+    assert q["gpu_sku"] == "B200"
+    assert q["ep_load_factor"] == "1"
     # EP=8, PP=1: every GPU of the plan runs this one graph, so there is
     # no rank to pick and none is asked for.
     assert s.page.query_selector("#infer-graph-stage") is None
@@ -345,7 +352,11 @@ def _deepseek_v3_prefill_with_mtp() -> dict:
               dp_attention=1, dp_replicas=1, sequence_parallel=False,
               cp_scheme="ulysses", phase="prefill", avg_input_tokens=1024,
               avg_output_tokens=0, prefix_cached_tokens=0,
-              speculative_draft_tokens=0, batch_size=1, framework_flags="")
+              speculative_draft_tokens=0, batch_size=1, framework_flags="",
+              # A real graph is a card's graph: a device-gated kernel is not
+              # claimed for a deployment nobody described, so a card-free
+              # fixture would be a payload no deployment produces.
+              gpu_sku="H100-SXM", ep_load_factor=1.0)
     payload = routes._compute_graph(**kw)
     graph = payload["graph"]
     dense = next(n["id"] for n in graph["nodes"] if n.get("op") == "block_stack"

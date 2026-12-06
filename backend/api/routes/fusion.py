@@ -4,7 +4,7 @@ Two read-only endpoints powering the Fusion Patterns page:
 
   • GET /fusion/registry            — list every fusion plan + every
                                       framework binding (catalog view).
-  • GET /fusion/fired?model=...&framework=vllm
+  • GET /fusion/fired?model=...&framework=vllm&gpu_sku=H100-SXM
                                     — rewrite the model's evaluated graph
                                       resolved spec and report which
                                       plans fired, the anchor leaves,
@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from backend.arch.schema.fusion import PatternNode
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 
 from backend import analyzer
 from backend.arch.eval.precision import ResolvedPrecision
@@ -37,16 +37,17 @@ from backend.arch.loader import SpecLoader
 from backend.arch.ops import is_comm_op
 from backend.arch.sharding import DECODE, PREFILL
 from backend.inference.framework_bindings import (
-    DEFAULT_FRAMEWORK, FRAMEWORK_BINDINGS, ServingDeployment, get_binding)
+    DEFAULT_FRAMEWORK, FRAMEWORK_BINDINGS, get_binding)
 from backend.inference.fusion_plans import FUSION_SCHEMES
-from backend.inference.gpu_specs import NoPeakForDtype, get_gpu
+from backend.inference.gpu_specs import NoPeakForDtype
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
 from backend.rendering._consts import STYLE_BY_OP
 
 from .._app import app
 from ..offload import offload_response
-from .._models import precision_from_query
+from .._models import (card_from_query, deployment_from_query,
+                       precision_from_query)
 
 
 _PLANS_DIR = os.path.join(
@@ -339,8 +340,8 @@ async def fusion_registry():
 @app.get("/fusion/fired")
 async def fusion_fired(
     model: str,
+    gpu_sku: str = Query(..., min_length=1),
     framework: str = DEFAULT_FRAMEWORK,
-    gpu_sku: Optional[str] = None,
     framework_flags: str = "",
     precision: Optional[str] = None,
 ):
@@ -351,10 +352,16 @@ async def fusion_fired(
     A binding entry that the framework dispatches only under conditions
     (`when:` — a server flag, the activation dtype, the device) is answered
     for the deployment the query describes: `gpu_sku` names the GPU (its
-    `device`), the activation is the analysis's 2-byte BF16, and
-    `framework_flags` is a comma-separated list of server flags turned on
-    (`enable_fused_qk_norm_rope`). Without a `gpu_sku` the device is
-    unknown, and a device-gated kernel is not claimed.
+    `device` and `compute_capability`), the activation is the analysis's
+    2-byte BF16, and `framework_flags` is a comma-separated list of server
+    flags turned on (`enable_fused_qk_norm_rope`).
+
+    `gpu_sku` is required. A kernel is not claimed for a deployment nobody
+    described, so a card-free answer would report a device-gated entry as
+    `unfired_bound` — "bound by this framework, no match on this model" —
+    when the truth is that no device was named for it to be claimed on.
+    Which plans a framework binds at all, card or no card, is
+    `/fusion/registry`'s question, not this one.
 
     Response shape:
       {
@@ -396,7 +403,7 @@ async def fusion_fired(
                          framework_flags, profile)
 
 
-def _fusion_fired(model: str, framework: str, gpu_sku: Optional[str],
+def _fusion_fired(model: str, framework: str, gpu_sku: str,
                   framework_flags: str, precision: Any) -> Dict[str, Any]:
     """The `/fusion/fired` answer; runs in a compute worker (the rewrite
     walks the whole model)."""
@@ -431,13 +438,19 @@ def _fusion_fired(model: str, framework: str, gpu_sku: Optional[str],
     # (`when: phase`), and a prefill walk and a decode walk are rewritten
     # separately, as an estimate rewrites them. No distributed deployment.
     # The kernels the framework runs only under conditions (`when:`) are
+    # The card the report is for, resolved once: a name the sheet does not
+    # carry is refused, never the `None` that means "no card described".
+    try:
+        card = card_from_query(gpu_sku)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    # The kernels the framework runs only under conditions (`when:`) are
     # answered for the deployment the query describes: the model's
     # activation dtype under the profile and the server flags on here, the
-    # GPU (its device, compute capability, peaks) as `analyze`'s `gpu=`.
-    binding = binding.deployed(ServingDeployment.at(
-        activation_dtype=ResolvedPrecision(precision, Program.of(resolved)).model_dtype,
-        server_flags={f.strip(): True
-                      for f in framework_flags.split(",") if f.strip()}))
+    # card (its device, compute capability, peaks) as `analyze`'s `gpu=`.
+    binding = binding.deployed(deployment_from_query(
+        framework_flags,
+        ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
 
     # MatchInfo emits `aggregation_id` (`f"{template}|{display_path}"`),
     # which is also the canonical id the renderer-dict / frontend graph
@@ -456,7 +469,7 @@ def _fusion_fired(model: str, framework: str, gpu_sku: Optional[str],
                 parallel=ParallelConfig.from_dict({}),
                 framework_binding=binding,
                 # The card the kernels dispatch on: the binding carries none.
-                gpu=get_gpu(gpu_sku) if gpu_sku else None,
+                gpu=card,
                 batch_size=1,
                 avg_input_tokens=1, avg_output_tokens=0,
                 phase=phase,
