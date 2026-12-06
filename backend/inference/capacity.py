@@ -3778,9 +3778,9 @@ def _capacity_pending(
         overlay_kwargs=decode_overlay_kwargs)
 
     # The speculative draft, when counted: one forward through the MTP stack,
-    # priced on the step it runs — a K-token decode step for a parallel
-    # draft, a 1-token one for a recursive draft — with only the draft
-    # stack's leaves timed.
+    # priced on the step it runs — a one-token decode step, whatever K the
+    # step verifies (`SpeculativeDraft.tokens_per_forward`, which is why
+    # `.step` needs no K) — with only the draft stack's leaves timed.
     draft_walk = _draft_eval = None
     if p.draft is not None:
         _draft_eval = p.draft.step(

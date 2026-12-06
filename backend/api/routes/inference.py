@@ -85,6 +85,7 @@ from backend.measure.scope import make_key
 
 from backend.fingerprint import engine_version as _code_version
 from .._models import (
+    FRAMEWORK_FLAGS_RETIRED,
     BenchPlanJobsRequest,
     CompareFrontierRequest,
     InferenceEstimateRequest,
@@ -878,6 +879,7 @@ async def inference_compute_graph(
     ep_moe: int = 1,
     tp_moe_expert: int = 1,
     cp: int = 1,
+    dcp: int = 1,
     dp_attention: int = 1,
     dp_replicas: int = 1,
     sequence_parallel: bool = False,
@@ -890,9 +892,11 @@ async def inference_compute_graph(
     speculative_draft_tokens: int = Query(0, ge=0),
     batch_size: int = 1,
     ep_load_factor: float = Query(1.0, ge=1.0),
-    framework_flags: str = "",
+    framework_options: Optional[str] = None,
     precision: Optional[str] = None,
+    framework_flags: Optional[str] = Query(None, include_in_schema=False),
     stack: Optional[str] = None,
+    forward: str = Query("step"),
     media: str = "",
     speculative_window: Optional[str] = Query(None, include_in_schema=False),
 ):
@@ -918,8 +922,12 @@ async def inference_compute_graph(
     decode would draw conv1d + recurrent-KDA + gated norm as three
     launches instead of `fused_kda_decode`. Every other deployment fact
     the graph depends on is a parameter here for the same reason: the
-    mesh, `cp_scheme`, `precision` (the activation dtype a `when:` reads),
-    `framework_flags` (the server flags turned on) and `ep_load_factor`
+    mesh — `dcp` included, because decode context parallelism splits the
+    KV one rank reads and so the shapes on every attention node —
+    `cp_scheme`, `precision` (the activation dtype a `when:` reads),
+    `framework_options` (the server options set, as JSON: a dispatch reads
+    a flag's value — vLLM's `moe_backend` picks between three MoE kernels)
+    and `ep_load_factor`
     (ρ = max/mean expert load, which decides how many rows the busiest
     rank's expert cells run — a language-model step's; an encoder's step
     is walked at ρ = 1 by the encode evaluation that owns it).
@@ -944,6 +952,34 @@ async def inference_compute_graph(
     phase runs it: `batch_size` requests each carrying `media` (JSON, the
     estimate's `media`), no language-model step bound.
 
+    `forward` names WHICH forward of the step this is, because a speculative
+    decode step runs two: the verify forward (`forward=step`, the default —
+    `speculative_draft_tokens` + 1 positions wide) and the draft forward
+    (`forward=draft`), which is one token per sequence through the model's
+    MTP stack, whatever K the step verifies
+    (`SpeculativeDraft.tokens_per_forward`). The draft's own per-op table
+    (`per_op_timing_draft`) prices that forward, so a graph drawn for those
+    rows asks for it here: the step is built by the same
+    `SpeculativeDraft.step` that priced them, and the MTP stack is what it
+    times. Drawn at the verify width the MTP nodes would carry the verify
+    forward's shapes — `[B, K+1, d_model]` where the rows beside them say
+    `[B, 1, d_model]`. `forward=draft` IS this route's statement that the
+    step drafts (the estimate body's `speculative_draft`), so it is refused
+    where the estimate refuses to price one: a model that declares no MTP
+    stack, and `speculative_draft_tokens=0`, which is plain autoregressive
+    decode — both by `SpeculativeDraft.refusal`, the one statement of the
+    rule. No phase but decode runs a draft forward.
+
+    What `forward=draft` answers with is THE STEP THAT FORWARD RUNS ON, not
+    that forward's stacks alone: the whole program, walked at the draft's
+    width, exactly as the draft's rows are priced (`capacity` walks the
+    decode step at one token per sequence and times the MTP stack alone).
+    `forward_stacks` names the stacks the forward actually runs, and it is
+    the only part of a draft answer a reader should price: the backbone
+    blocks in it are drawn at a width no forward of the step runs — the
+    verify forward is K + 1 wide. A reader of one launch (the per-op
+    table's popover, which looks its own node up by `uid`) is unaffected.
+
     A length the sequence world cannot split (a CP prefill of 1 token at
     CP=2) is a 400 whose body carries `reason: "sequence_not_divisible"`
     beside `detail`, with the `extent`, `world` and `degree` involved.
@@ -952,6 +988,8 @@ async def inference_compute_graph(
     (`{"preset": "kv_fp8"}`); absent is as shipped.
     """
     _refuse_retired_window(speculative_window)
+    if framework_flags is not None:
+        raise HTTPException(status_code=422, detail=FRAMEWORK_FLAGS_RETIRED)
     try:
         profile = precision_from_query(precision)
     except ValueError as e:
@@ -969,6 +1007,16 @@ async def inference_compute_graph(
             status_code=400,
             detail="an encode graph names its encoder `stack` (and only an "
                    "encode graph names one)")
+    if forward not in ("step", "draft"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"forward must be 'step' (the phase's own forward) or "
+                   f"'draft' (the speculative draft's), got {forward!r}")
+    if forward == "draft" and phase != "decode":
+        raise HTTPException(
+            status_code=400,
+            detail=f"only a decode step runs a speculative draft forward, "
+                   f"and this is a {phase} graph")
     try:
         media_given = json.loads(media) if media else {}
     except json.JSONDecodeError as e:
@@ -990,6 +1038,7 @@ async def inference_compute_graph(
         ep_moe=ep_moe,
         tp_moe_expert=tp_moe_expert,
         cp=cp,
+        dcp=dcp,
         dp_attention=dp_attention,
         dp_replicas=dp_replicas,
         sequence_parallel=sequence_parallel,
@@ -1003,9 +1052,10 @@ async def inference_compute_graph(
         batch_size=batch_size,
         gpu_sku=gpu_sku,
         ep_load_factor=ep_load_factor,
-        framework_flags=framework_flags,
+        framework_options=framework_options,
         precision=profile,
         stack=stack,
+        forward=forward,
         media=media_given,
     )
 
@@ -1020,6 +1070,7 @@ def _compute_graph(
     ep_moe: int,
     tp_moe_expert: int,
     cp: int,
+    dcp: int,
     dp_attention: int,
     dp_replicas: int,
     sequence_parallel: bool,
@@ -1033,9 +1084,10 @@ def _compute_graph(
     batch_size: int,
     gpu_sku: str,
     ep_load_factor: float,
-    framework_flags: str,
+    framework_options: Optional[str],
     precision: Any,
     stack: Optional[str] = None,
+    forward: str = "step",
     media: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """The `/inference/compute-graph` answer; runs in a compute worker."""
@@ -1059,11 +1111,14 @@ def _compute_graph(
         raise HTTPException(status_code=422, detail=str(e)) from e
     # The kernels the framework runs only under conditions (`when:`) are
     # answered for this deployment: the model's activation dtype under the
-    # profile and the server flags turned on here, the card (its device,
+    # profile and the server options set here, the card (its device,
     # compute capability, peaks) as `analyze`'s `gpu=` below.
-    binding = binding.deployed(deployment_from_query(
-        framework_flags,
-        ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
+    try:
+        binding = binding.deployed(deployment_from_query(
+            framework_options,
+            ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     parallel = ParallelConfig.from_dict({
         "pp": pp,
@@ -1072,6 +1127,7 @@ def _compute_graph(
         "ep_moe": ep_moe,
         "tp_moe_expert": tp_moe_expert,
         "cp": cp,
+        "dcp": dcp,
         "dp_attention": dp_attention,
         "dp_replicas": dp_replicas,
         "sequence_parallel": sequence_parallel,
@@ -1088,6 +1144,23 @@ def _compute_graph(
     # The step's axes come from the estimate's phase binding, so the
     # graph and the numbers beside it describe one step.
     s_verify = Speculation(speculative_draft_tokens).s_verify
+    # Which forward of the step this is. The draft forward's stacks and its
+    # width belong to the module that prices it (`SpeculativeDraft`): asked
+    # here, the graph is the walk `per_op_timing_draft` was timed on, and
+    # neither fact is restated.
+    draft_stacks = ()
+    if forward == "draft":
+        # Whether this step drafts at all is one statement
+        # (`SpeculativeDraft.refusal`), and it reads K too: 0 drafted tokens
+        # is plain autoregressive decode, which runs no draft forward — the
+        # estimate refuses the same request, and a graph drawn for it would
+        # be a picture of a forward no step runs.
+        program = Program.of(resolved)
+        reason = SpeculativeDraft.refusal(
+            program, draft_tokens=speculative_draft_tokens)
+        if reason is not None:
+            raise HTTPException(status_code=400, detail=reason)
+        draft_stacks = SpeculativeDraft.stacks_of(program)
     try:
         if phase == "encode":
             result = analyze(
@@ -1113,6 +1186,28 @@ def _compute_graph(
                 breakdown=True,
             )
         else:
+            # The step's own forward is built here from the request's
+            # workload; the draft forward is built by the module that
+            # prices it, at its own width over the same cache and batch. ρ
+            # goes to whichever of the two builds the step, and only there:
+            # `analyze` reads it when it builds one itself, so passing it
+            # beside a `step_eval` would read as a second arrival of the
+            # same fact.
+            step = (
+                dict(avg_input_tokens=avg_input_tokens,
+                     avg_output_tokens=avg_output_tokens,
+                     s_prefix_cached=prefix_cached_tokens,
+                     s_verify=s_verify,
+                     ep_load_factor=ep_load_factor)
+                if forward == "step" else
+                dict(step_eval=SpeculativeDraft.step(
+                         resolved, parallel,
+                         batch=max(1, int(batch_size)),
+                         avg_input_tokens=avg_input_tokens,
+                         avg_output_tokens=avg_output_tokens,
+                         ep_load_factor=ep_load_factor,
+                         precision=precision),
+                     timed_stacks=frozenset(draft_stacks)))
             result = analyze(
                 resolved,
                 parallel=parallel,
@@ -1121,14 +1216,10 @@ def _compute_graph(
                 # none.
                 gpu=card,
                 batch_size=max(1, int(batch_size)),
-                avg_input_tokens=avg_input_tokens,
-                avg_output_tokens=avg_output_tokens,
-                s_prefix_cached=prefix_cached_tokens,
-                ep_load_factor=ep_load_factor,
                 phase=phase,
-                s_verify=s_verify,
                 precision=precision,
                 breakdown=True,
+                **step,
             )
     except IndivisibleSequence as e:
         return JSONResponse(status_code=400, content={
@@ -1187,6 +1278,10 @@ def _compute_graph(
         },
         "phase": phase,
         "stack": stack,
+        # Which forward of the step was drawn, and — when it is the draft's —
+        # the stacks that forward runs.
+        "forward": forward,
+        "forward_stacks": list(draft_stacks) or None,
         "stage": stage,
         "graph": graph,
     }

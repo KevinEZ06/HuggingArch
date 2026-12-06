@@ -21,13 +21,20 @@ export type GraphResp = {
   graph?: { nodes?: BlockNode[]; edges?: BlockEdge[] };
 };
 
-/** The fused compound standing for `fusedOp` — its children are the
- *  pre-fusion subgraph it replaced. */
-export function findFusedCompound(nodes: BlockNode[], fusedOp: string): BlockNode | null {
+/** The fused compound a per-op row priced — its children are the pre-fusion
+ *  subgraph it replaced.
+ *
+ *  Found by the row's `uid`, which is the launch's identity on both sides
+ *  (the row and the node are the same node of the same walk), NOT by the
+ *  fused op's name: one step runs a fused op many times, and the first one
+ *  drawn is somebody else's. DeepSeek-V3's decode draws
+ *  `allreduce_fused_rmsnorm` four times (3 dense layers, 58 MoE layers, the
+ *  MTP block), and `uid` is what tells the row's from the other three. */
+export function findFusedNode(nodes: BlockNode[], uid: number): BlockNode | null {
   for (const n of nodes) {
-    if (n.style === "fused" && (n.op === fusedOp || n.fused === fusedOp)) return n;
+    if (n.style === "fused" && n.uid === uid) return n;
     if (n.children) {
-      const hit = findFusedCompound(n.children, fusedOp);
+      const hit = findFusedNode(n.children, uid);
       if (hit) return hit;
     }
   }
@@ -124,6 +131,17 @@ export type EncodeStep = {
 /** The phase a graph is drawn for: a language-model step, or an encoder's. */
 export type GraphPhase = "prefill" | "decode" | "encode";
 
+/** Which forward of the step: its own, or the speculative draft's. A
+ *  speculative decode step runs two forwards, and they are different graphs
+ *  at different widths — the verify forward over K + 1 positions, the draft
+ *  forward over one per sequence through the MTP stack. */
+export type GraphForward = "step" | "draft";
+
+/** The step a graph is drawn for, as the per-op table beside it was timed:
+ *  which phase, and which of that phase's forwards. A table that does not
+ *  name a forward is the phase's own. */
+export type GraphStep = { phase: GraphPhase; forward?: GraphForward };
+
 /** The deployment a compute graph is drawn for: the model, the card, the mesh,
  *  the framework/version picked for calibration (empty = the server's default
  *  binding) and the precision preset the estimate ran under.
@@ -140,10 +158,16 @@ export type GraphPhase = "prefill" | "decode" | "encode";
  *  fusion: a Kimi-K3 decode drew conv1d + recurrent KDA + gated norm where the
  *  card runs one `fused_kda_decode`).
  *
- *  The server flags a binding's `when:` can read are not here because the page
- *  edits none; the day it does they belong here, and the endpoints' GET
- *  `framework_flags` (booleans only) will have to grow into the estimate's
- *  `framework_options` (a flag can be `=3`) before it can carry them. */
+ *  The server options a binding's `when:` can read are not here, because no
+ *  page edits one: nothing would write the field. The endpoints can now carry
+ *  them — both GETs take the estimate's own `framework_options` (JSON, so an
+ *  option keeps its value: vLLM's `moe_backend` names a kernel, it is not a
+ *  switch) where they used to take a comma-separated `framework_flags` that
+ *  could only say True — so the day a control appears, this inventory and the
+ *  two sinks are the whole change. `/inference/bench/plan-jobs` is NOT ready
+ *  for it: its request has no `framework_options`, and the kernel identity a
+ *  job is keyed at depends on those options (`kernel_dispatches`' server
+ *  flags), so the planner has to carry them before the sink can write them. */
 export type GraphDeployment = {
   modelId: string;
   gpuSku: string;
@@ -217,10 +241,13 @@ const GRAPH_QUERY: DeploymentSink<URLSearchParams> = {
 /** Query for `/inference/compute-graph` — shared by the full graph and the
  *  fused-op subgraph so both render the same deployment and step. A workload
  *  field the estimate did not report is left to the endpoint's default. */
-export function computeGraphQuery(t: GraphTarget, phase: GraphPhase): URLSearchParams {
+export function computeGraphQuery(t: GraphTarget, step: GraphStep): URLSearchParams {
   const { workload: w } = t;
+  const { phase } = step;
   const qs = writeDeployment(t, new URLSearchParams(), GRAPH_QUERY);
   qs.set("phase", phase);
+  // Which forward of the step; the endpoint's default is the step's own.
+  if (step.forward && step.forward !== "step") qs.set("forward", step.forward);
   if (phase === "encode") {
     // The encoder's own step: its media and batch, none of the text workload.
     if (!t.encode) throw new Error("an encode graph needs the encoder's step");
@@ -277,7 +304,7 @@ export function ComputeGraph({ target }: { target: GraphTarget }) {
   useEffect(() => { setStage(0); }, [stages]);
 
   const query = () => {
-    const qs = computeGraphQuery(target, phase);
+    const qs = computeGraphQuery(target, { phase });
     if (stages > 1) qs.set("pp_rank", String(stage));
     return qs;
   };

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { fetchJson } from "../api";
 import { precisionBody } from "../precision";
-import { writeDeployment, type DeploymentSink, type GraphPhase, type GraphTarget } from "./ComputeGraph";
+import { writeDeployment, type DeploymentSink, type GraphStep, type GraphTarget } from "./ComputeGraph";
 
 /** The answer of `/inference/bench/plan-jobs`: the jobs.jsonl text the
  *  harness's own writer produced, and the ops of this step that carry no
@@ -47,8 +47,19 @@ const BENCH_DEPLOYMENT: DeploymentSink<Record<string, unknown>> = {
  *  `computeGraphQuery` sends, so the graph drawn and the jobs exported
  *  describe one step on one card.
  */
-export function benchJobsBody(target: GraphTarget, phase: GraphPhase): Record<string, unknown> {
+export function benchJobsBody(target: GraphTarget, step: GraphStep): Record<string, unknown> {
   const { workload: w } = target;
+  const { phase } = step;
+  // The planner builds jobs for the step's OWN forward: it takes a framework
+  // name, not a deployment, and nothing in its request names a forward. A
+  // draft forward exported as the verify one would be jobs keyed at the
+  // wrong width, so it is refused here rather than silently widened. (The
+  // planner carrying the forward is the fix; see `GraphDeployment`.)
+  if (step.forward && step.forward !== "step") {
+    throw new Error(
+      `the bench planner cannot plan the ${step.forward} forward: its jobs `
+      + `are the step's own`);
+  }
   const body = writeDeployment(
     target, { phase } as Record<string, unknown>, BENCH_DEPLOYMENT);
   if (phase === "encode") {
@@ -85,7 +96,8 @@ function droppedOp(note: string): string {
  *  the job dicts here would be a second statement of the file format, and the
  *  harness reads this file back line by line.
  */
-export function BenchJobsExport({ target, phase }: { target: GraphTarget; phase: GraphPhase }) {
+export function BenchJobsExport({ target, step }: { target: GraphTarget; step: GraphStep }) {
+  const { phase } = step;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [plan, setPlan] = useState<PlanJobs | null>(null);
@@ -98,7 +110,7 @@ export function BenchJobsExport({ target, phase }: { target: GraphTarget; phase:
       const data = await fetchJson<PlanJobs>("/inference/bench/plan-jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(benchJobsBody(target, phase)),
+        body: JSON.stringify(benchJobsBody(target, step)),
       });
       setPlan(data);
       const blob = new Blob([data.jsonl], { type: "application/x-ndjson" });

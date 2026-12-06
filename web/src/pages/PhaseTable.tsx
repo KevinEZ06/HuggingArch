@@ -11,10 +11,11 @@ import { BlockElkDag, type BlockEdge, type BlockNode } from "./BlockDag";
 import {
   compactFusedSubgraph,
   computeGraphQuery,
-  findFusedCompound,
+  findFusedNode,
   nodesById,
   graphFailureMessage,
   type GraphResp,
+  type GraphStep,
   type GraphTarget,
 } from "./ComputeGraph";
 import { visibleSpan, type DeclarationRow } from "../declarations";
@@ -22,10 +23,6 @@ import { foldDepth, foldKey, hasFoldChildren, visibleFold } from "../moduleFold"
 import { completeTotal, coverageText, fmtMeasured, groupMeasured, partialCoverageText, phaseCoverage, rowMeasured, stateCounts, stateKeysText } from "../measured";
 import type { AbsorbedOp, Estimate, FusionDelta, ModuleFoldRow, Occurrence, OpTableTotal, PerOpRow, PhaseMetrics, RowBound, SourceBadge, SpeculativeDraftTerm, WeightOperand } from "./ResultSummary";
 import { SourceAnchor } from "../SourceAnchor";
-
-/** The step a per-op table describes: a language-model phase, or an
- *  encoder's encode step. */
-export type PhaseKey = "prefill" | "decode" | "encode";
 
 /** Shape cell in the app's `[1,1,7168]` form (the compute graph's
  *  `tensor_out` convention), several tensors joined by `+`. */
@@ -294,10 +291,10 @@ function TimeCell({ t, formula, cls }: {
   );
 }
 
-function LeafOpRow({ row, target, phase, depth = 0, perLayer = 1, totals, measured }: {
+function LeafOpRow({ row, target, step, depth = 0, perLayer = 1, totals, measured }: {
   row: PerOpRow;
   target?: GraphTarget;
-  phase: PhaseKey;
+  step: GraphStep;
   depth?: number;
   /** Enclosing template's instance count: the row's values are that many
    *  invocations rolled up; show ONE invocation's cost (the vanilla
@@ -362,7 +359,7 @@ function LeafOpRow({ row, target, phase, depth = 0, perLayer = 1, totals, measur
           <span className={`ml-1 min-w-0 font-mono ${row.is_comm ? "text-sky-800" : "text-gray-700"}`}>
             {/* OpLabel stays for comm rows too: it carries the fused-op
              *  popover and the pipeline-hop (cut) label. */}
-            <OpLabel row={row} target={target} phase={phase} />
+            <OpLabel row={row} target={target} step={step} />
             {row.is_comm ? (
               <>
                 <span className={`ml-2 inline-block rounded-full px-1.5 font-sans text-10 font-medium leading-4 ${BOUND_PILL.comm}`}>
@@ -523,7 +520,7 @@ export function PhaseTable({ result, target }: { result: Estimate; target: Graph
         {/* This step as measurable jobs. One per STEP, not per table: the
          *  draft breakdown below is part of the decode step, and the
          *  decode export already carries its ops. */}
-        {noStep ? null : <BenchJobsExport target={target} phase={tab} />}
+        {noStep ? null : <BenchJobsExport target={target} step={{ phase: tab }} />}
       </div>
       {noStep ? (
         <div className="text-sm text-gray-500" id="infer-phase-no-step">
@@ -552,7 +549,7 @@ export function PhaseTable({ result, target }: { result: Estimate; target: Graph
         total={active.op_table_total}
         byDeclaration={byDeclaration}
         target={target}
-        phase={tab}
+        step={{ phase: tab }}
         measured={completeTotal(active.t_measured_s, phaseCoverage(active))}
       />
       {tab === "decode" && active.speculative_draft && (result.per_op_timing_draft || []).length > 0 && (
@@ -564,7 +561,10 @@ export function PhaseTable({ result, target }: { result: Estimate; target: Graph
           total={active.speculative_draft.op_table_total}
           byDeclaration={[]}
           target={target}
-          phase={tab}
+          // These rows are one DRAFT forward's, not the verify forward's,
+          // and the backend says so with them (`SpeculativeDraft.FORWARD`):
+          // which walk a table's rows came from is its producer's fact.
+          step={{ phase: tab, forward: active.speculative_draft.forward }}
           measured={active.speculative_draft.per_forward?.t_measured_s ?? null}
         />
       )}
@@ -656,7 +656,7 @@ const perOpCols: ColumnDef<unknown>[] = [
 ];
 
 export function PerOpTable({
-  rows, moduleRows, total, byDeclaration, target, phase, id = "infer-phase-breakdown", caption, measured,
+  rows, moduleRows, total, byDeclaration, target, step, id = "infer-phase-breakdown", caption, measured,
 }: {
   rows: PerOpRow[];
   moduleRows?: ModuleFoldRow[];
@@ -667,7 +667,11 @@ export function PerOpTable({
   /** The deployment the rows were priced for, which a fused row's absorbed
    *  subgraph is fetched from; omitted for rows of no model deployment. */
   target?: GraphTarget;
-  phase: PhaseKey;
+  /** The step these rows were timed on: the phase, and which of its forwards
+   *  (a speculative draft's table is the draft forward's, not the verify
+   *  forward's). A fused row's subgraph is fetched for THIS step, so the
+   *  picture carries the shapes the row beside it was priced at. */
+  step: GraphStep;
   id?: string;
   caption?: string;
   /** The table's measured total as the backend stated it (the one measured
@@ -683,7 +687,7 @@ export function PerOpTable({
   // when the row count shifts under a new batch. Adjusted during render (not
   // in an effect) so the new dataset never paints one frame under the old
   // dataset's fold keys.
-  const dataset = `${target?.modelId ?? id}|${phase}|${JSON.stringify(target?.par)}`;
+  const dataset = `${target?.modelId ?? id}|${step.phase}|${step.forward ?? "step"}|${JSON.stringify(target?.par)}`;
   const [prevDataset, setPrevDataset] = useState(dataset);
   if (prevDataset !== dataset) {
     setPrevDataset(dataset);
@@ -829,7 +833,7 @@ export function PerOpTable({
           key={key}
           row={per}
           target={target}
-          phase={phase}
+          step={step}
           depth={d}
           perLayer={perLayer}
           totals={totals}
@@ -844,7 +848,7 @@ export function PerOpTable({
       if (k !== undefined) {
         const p = byDeclaration[k];
         body.push(
-          <DeclarationOpRow key={`decl-${k}`} parent={p} first={r} open={open.has(k)} onToggle={() => toggle(k)} target={target} phase={phase} />,
+          <DeclarationOpRow key={`decl-${k}`} parent={p} first={r} open={open.has(k)} onToggle={() => toggle(k)} target={target} step={step} />,
         );
         if (open.has(k)) {
           p.children.forEach((c) => body.push(<GroupOpRow key={`decl-${k}-${c}`} row={rows[c]} />));
@@ -857,7 +861,7 @@ export function PerOpTable({
           key={`leaf-${r.spec_id || r.aggregation_id || r.op || i}`}
           row={r}
           target={target}
-          phase={phase}
+          step={step}
           measured={measured}
         />,
       );
@@ -991,14 +995,14 @@ function TotalRow({ total, measured }: { total: OpTableTotal; measured: number |
 /** One op of a declaration split into derived groups: the backend's sums over
  *  its groups, the `m -> layers` histogram, and a toggle for the groups. */
 function DeclarationOpRow({
-  parent, first, open, onToggle, target, phase,
+  parent, first, open, onToggle, target, step,
 }: {
   parent: DeclarationRow;
   first: PerOpRow;
   open: boolean;
   onToggle: () => void;
   target?: GraphTarget;
-  phase: PhaseKey;
+  step: GraphStep;
 }) {
   const d = parent.declaration;
   const hist = parent.histogram
@@ -1025,7 +1029,7 @@ function DeclarationOpRow({
         >
           {open ? "▾" : "▸"}
         </button>
-        <OpLabel row={first} target={target} phase={phase} />
+        <OpLabel row={first} target={target} step={step} />
         <span className="ml-2 text-10 text-gray-400" {...textTip(hist)}>
           {d.base_template} · {parent.layers} layers · {d.axis} {visibleSpan(parent.histogram)}
         </span>
@@ -1159,7 +1163,7 @@ function fusedBadge(row: PerOpRow): SourceBadge | null {
   return row.source_badge || null;
 }
 
-function OpLabel({ row, target, phase }: { row: PerOpRow; target?: GraphTarget; phase: PhaseKey }) {
+function OpLabel({ row, target, step }: { row: PerOpRow; target?: GraphTarget; step: GraphStep }) {
   const [open, setOpen] = useState(false);
   const hideTimer = useRef<number | null>(null);
   const badge = fusedBadge(row);
@@ -1227,7 +1231,7 @@ function OpLabel({ row, target, phase }: { row: PerOpRow; target?: GraphTarget; 
           </div>
           <div className="px-4 py-3">
             <div className="text-10 text-gray-500 uppercase tracking-wide mb-1.5">Absorbed subgraph</div>
-            <FusedSubgraph fusedOp={fusedOp} target={target} phase={phase} absorbed={absorbed} />
+            <FusedSubgraph fusedOp={fusedOp} uid={row.uid} target={target} step={step} absorbed={absorbed} />
             <div className="text-10 text-gray-500 uppercase tracking-wide mt-3 mb-1.5">Shape evolution</div>
             {absorbed.length ? (
               <DataTable
@@ -1272,28 +1276,79 @@ function OpLabel({ row, target, phase }: { row: PerOpRow; target?: GraphTarget; 
   );
 }
 
+/** Why this row's absorbed subgraph cannot be looked up, or null when it
+ *  can. A refusal, never a nearest picture: every one of these cases would
+ *  otherwise open some other launch's subgraph under this row's name.
+ *
+ *  The pipeline case is the live one. The rows are priced on ONE stage (the
+ *  one the memory account binds, `memory.pp_stage`), the graph is built for
+ *  the whole pipeline and sliced afterwards — and the stage decides which
+ *  cross-stage hops get grafted, so the comm nodes differ and every fused
+ *  `uid` shifts with them (measured: Qwen3-8B pp=2 decode prices uids 38–45
+ *  where the graph draws 39–46). A shifted uid lands on a real
+ *  `fused_add_rmsnorm` of another block, which is the defect this whole
+ *  lookup exists to kill. Identifying the row's launch at pp > 1 needs the
+ *  stage it was priced on to travel the way the forward now does; this
+ *  refusal goes away with that. */
+export function fusedSubgraphRefusal(
+  target: GraphTarget, uid: number | undefined, fusedOp: string,
+): string | null {
+  if (!target.modelId.trim()) return "Missing model / TP context.";
+  if (uid === undefined) {
+    return `${fusedOp} row carries no node id, so its subgraph cannot be looked up.`;
+  }
+  if ((target.par?.pp ?? 1) > 1) {
+    return "At pp > 1 the table's rows and the drawn graph are built for "
+      + "different pipeline stages, so this row's launch cannot be "
+      + "identified yet.";
+  }
+  return null;
+}
+
+/** The subgraph one fused row absorbed, drawn from the graph of the step
+ *  that row was timed on (`step`) and found by the row's own `uid`. Both
+ *  matter: the step because a draft forward's MTP launches are one token
+ *  per sequence where the verify forward's are K + 1, and the uid because
+ *  one step runs the same fused op in several blocks. */
 function FusedSubgraph({
-  fusedOp, target, phase, absorbed,
+  fusedOp, uid, target, step, absorbed,
 }: {
   fusedOp: string;
+  /** The row's node in its walk; without one there is nothing to look up. */
+  uid?: number;
   target?: GraphTarget;
-  phase: PhaseKey;
+  step: GraphStep;
   absorbed: AbsorbedOp[];
 }) {
   const [msg, setMsg] = useState("Loading…");
   const [graph, setGraph] = useState<{ nodes: BlockNode[]; edges: BlockEdge[] }>({ nodes: [], edges: [] });
   useEffect(() => {
-    if (!target?.modelId.trim()) {
+    if (!target) {
       setMsg("Missing model / TP context.");
       setGraph({ nodes: [], edges: [] });
       return;
     }
-    const qs = computeGraphQuery(target, phase);
+    const refusal = fusedSubgraphRefusal(target, uid, fusedOp);
+    if (refusal !== null || uid === undefined) {
+      setMsg(refusal ?? "No node id on this row.");
+      setGraph({ nodes: [], edges: [] });
+      return;
+    }
+    const launch: number = uid;
+    const qs = computeGraphQuery(target, step);
     let cancelled = false;
     fetchJson<GraphResp>(`/inference/compute-graph?${qs}`)
       .then((data) => {
         if (cancelled) return;
-        const compound = findFusedCompound(data.graph?.nodes || [], fusedOp);
+        const compound = findFusedNode(data.graph?.nodes || [], launch);
+        // What this launch IS comes first: a uid that resolves to another op
+        // says the two sides are not reading one walk, which is worth more
+        // to a reader than "no subgraph".
+        if (compound && compound.op !== fusedOp && compound.fused !== fusedOp) {
+          setGraph({ nodes: [], edges: [] });
+          setMsg(`The graph draws ${compound.op ?? "another op"} where this row prices ${fusedOp}.`);
+          return;
+        }
         if (!compound?.children?.length) {
           setGraph({ nodes: [], edges: [] });
           setMsg(`No fused subgraph for ${fusedOp}.`);
@@ -1309,7 +1364,10 @@ function FusedSubgraph({
         }
       });
     return () => { cancelled = true; };
-  }, [fusedOp, target, phase, absorbed]);
+    // The step's FACTS, not the object: a caller writes `step={{ phase }}`
+    // inline, so a fresh identity every render would refetch the graph on
+    // every render the popover is open for.
+  }, [fusedOp, uid, target, step.phase, step.forward, absorbed]);
 
   if (msg) return <div id="fusion-popover-dag" className="rounded-lg p-4 text-xs text-gray-400">{msg}</div>;
   return (

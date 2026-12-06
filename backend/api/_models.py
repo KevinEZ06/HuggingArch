@@ -6,6 +6,7 @@ request model here, then declare a route in `routes/<domain>.py`.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Literal, Optional, Union, get_args
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -115,22 +116,44 @@ def card_from_query(gpu_sku: str):
     return gpu
 
 
-def deployment_from_query(framework_flags: str,
+def deployment_from_query(framework_options: Optional[str],
                           activation_dtype: Optional[str]
                           ) -> ServingDeployment:
     """The serving deployment a GET endpoint's query describes: the server
-    flags it turned on and the activation dtype of the walk it asks about.
-    Not the card — a build asks the card through its own environment
+    options it set and the activation dtype of the walk it asks about. Not
+    the card — a build asks the card through its own environment
     (`CardEnvironment`), over the card its caller names beside the binding.
 
     The one parse of those parameters, so the endpoints that ask a framework
     binding what it claims (`/inference/compute-graph`, `/fusion/fired`)
     cannot read them two ways.
+
+    `framework_options` is the estimate body's field of the same name, as
+    JSON text (the way `precision` travels on a query):
+    `{"moe_backend": "deep_gemm"}`. It replaced a comma-separated list of
+    flag names, which could only ever say True, while a dispatch reads
+    VALUES — vLLM's `moe_backend` picks between three MoE kernels and its
+    `linear_backend` between two GEMMs. A deployment the estimate priced
+    with one of those could not be stated here at all, so the graph was
+    drawn, and the fire report written, for the framework's defaults
+    instead.
     """
-    return ServingDeployment.at(
-        activation_dtype=activation_dtype,
-        server_flags={flag.strip(): True
-                      for flag in framework_flags.split(",") if flag.strip()})
+    options = {}
+    if framework_options:
+        try:
+            options = json.loads(framework_options)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"framework_options is not JSON: {e}") from e
+        if not isinstance(options, dict):
+            raise ValueError(
+                f"framework_options is the server options as a JSON object "
+                f"(`{{\"moe_backend\": \"deep_gemm\"}}`), not "
+                f"{type(options).__name__}")
+    # What a server option may BE is the deployment's own rule
+    # (`ServingDeployment.of` refuses anything but a switch, a number or a
+    # name); its ValueError is this function's, and the caller maps it.
+    return ServingDeployment.at(activation_dtype=activation_dtype,
+                                server_flags=options)
 
 
 class PrecisionRequest(BaseModel):
@@ -313,6 +336,19 @@ class ModuleLatencySweepRequest(ModuleBenchRequest):
         if any(n < 1 for n in self.lens):
             raise ValueError("lens must be positive")
         return self
+
+
+#: Why a query naming the old flag list is refused by the GET endpoints
+#: that describe a deployment. It is refused rather than ignored because a
+#: dispatch reads a flag's value, and a list of names cannot carry one: the
+#: caller would be answered for the framework's defaults believing it had
+#: said otherwise.
+FRAMEWORK_FLAGS_RETIRED = (
+    "`framework_flags` is retired: send `framework_options` as JSON, the "
+    "estimate body's own field (`{\"moe_backend\": \"deep_gemm\"}`, "
+    "`{\"enable_fused_qk_norm_rope\": true}`) — a server option is a "
+    "switch, a number or a name, and a comma-separated list could only "
+    "ever say True")
 
 
 #: Why a request naming the old verify window is refused, in every place

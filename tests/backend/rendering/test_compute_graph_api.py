@@ -928,6 +928,68 @@ class TestComputeGraphEndpoint(unittest.TestCase):
                  if n.get("style") == "fused"}
         self.assertIn("mla_q_concat_kv_insert", drawn)
 
+    def test_the_draft_forward_is_drawn_at_its_own_width(self):
+        """A speculative decode step runs two forwards, and `forward` picks
+        which one the graph is. The draft forward is one token per sequence
+        through the MTP stack whatever K the step verifies
+        (`SpeculativeDraft.tokens_per_forward`), so its MTP launches are
+        drawn a factor of K + 1 narrower than the verify forward's — which
+        is exactly what the draft's own per-op table
+        (`per_op_timing_draft`) priced them at.
+
+        Asserted on the MTP block, because the request names K = 3 and the
+        two answers differ on nothing else: same card, same mesh, same
+        batch. Both answers carry the whole program — a draft answer is the
+        STEP that forward runs on, as `capacity` walks it, with
+        `forward_stacks` naming what runs in it — so this compares the same
+        nodes under the two widths. The backbone nodes of a draft answer
+        are therefore drawn at a width no forward runs; that is the
+        endpoint's documented shape, not something this case asserts is
+        right.
+        """
+        shapes = {}
+        for forward in ("step", "draft"):
+            # One rank: the widths this case compares are the workload's,
+            # not the mesh's, and a 64-rank walk costs an order more.
+            data = compute_graph(model_id="deepseek-ai/DeepSeek-V3",
+                                 phase="decode", gpu_sku="H100-SXM",
+                                 speculative_draft_tokens=3, batch_size=8,
+                                 forward=forward).json()
+            self.assertEqual(data["forward"], forward)
+            shapes[forward] = {
+                n["uid"]: n.get("tensor_out") for n in self._all_nodes(data)
+                if n.get("uid") is not None and "@mtp" in (n.get("id") or "")}
+        self.assertEqual(data["forward_stacks"], ["mtp"])
+        self.assertTrue(shapes["draft"], "premise: the MTP stack is drawn")
+        self.assertEqual(set(shapes["step"]), set(shapes["draft"]),
+                         "the same launches, at two widths")
+        narrower = [u for u in shapes["draft"]
+                    if shapes["draft"][u] != shapes["step"][u]]
+        self.assertTrue(narrower,
+                        "the draft forward is drawn at the verify width")
+        # One of them, spelled out: the hidden state of a one-token forward.
+        self.assertIn("[8,1,7168]", set(shapes["draft"].values()))
+        self.assertIn("[8,4,7168]", set(shapes["step"].values()))
+
+    def test_a_forward_no_step_runs_is_refused(self):
+        """Three ways to ask for a forward that does not exist. A graph
+        drawn for the wrong forward is a picture of the wrong step, and the
+        rows beside it would say so in shapes only — so the endpoint
+        refuses rather than falling back on the step's own forward."""
+        for params, expect in (
+            # A model with no MTP stack drafts nothing: the refusal is
+            # `SpeculativeDraft`'s own, the one the estimate gives.
+            ({"model_id": "Qwen/Qwen3-8B", "phase": "decode",
+              "forward": "draft"}, "MTP"),
+            ({"model_id": "deepseek-ai/DeepSeek-V3", "phase": "prefill",
+              "forward": "draft"}, "decode"),
+            ({"phase": "decode", "forward": "verify"}, "forward"),
+        ):
+            with self.subTest(**params):
+                r = compute_graph(**params)
+                self.assertEqual(r.status_code, 400, r.text[:300])
+                self.assertIn(expect, r.json()["detail"])
+
     def test_serialize_post_tree_requires_the_pre_fusion_walk(self):
         from backend.rendering._compute_graph import serialize_post_tree
         with self.assertRaises(TypeError):

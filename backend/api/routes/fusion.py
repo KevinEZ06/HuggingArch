@@ -46,8 +46,8 @@ from backend.rendering._consts import STYLE_BY_OP
 
 from .._app import app
 from ..offload import offload_response
-from .._models import (card_from_query, deployment_from_query,
-                       precision_from_query)
+from .._models import (FRAMEWORK_FLAGS_RETIRED, card_from_query,
+                       deployment_from_query, precision_from_query)
 
 
 _PLANS_DIR = os.path.join(
@@ -342,8 +342,9 @@ async def fusion_fired(
     model: str,
     gpu_sku: str = Query(..., min_length=1),
     framework: str = DEFAULT_FRAMEWORK,
-    framework_flags: str = "",
+    framework_options: Optional[str] = None,
     precision: Optional[str] = None,
+    framework_flags: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Rewrite `model` with the selected framework plans and report which plans
     fired against the framework's binding. A retired `version` query
@@ -353,8 +354,13 @@ async def fusion_fired(
     (`when:` — a server flag, the activation dtype, the device) is answered
     for the deployment the query describes: `gpu_sku` names the GPU (its
     `device` and `compute_capability`), the activation is the analysis's
-    2-byte BF16, and `framework_flags` is a comma-separated list of server
-    flags turned on (`enable_fused_qk_norm_rope`).
+    2-byte BF16, and `framework_options` is the server options set, as
+    JSON text (`{"enable_fused_qk_norm_rope": true}`,
+    `{"moe_backend": "deep_gemm"}`) — the estimate body's own field. The
+    retired `framework_flags` (a comma-separated list of names, which could
+    only say a flag is on) is refused rather than ignored: a dispatch that
+    reads a flag's VALUE would otherwise be answered for the framework's
+    default while the caller believed it had said otherwise.
 
     `gpu_sku` is required. A kernel is not claimed for a deployment nobody
     described, so a card-free answer would report a device-gated entry as
@@ -395,16 +401,19 @@ async def fusion_fired(
     """
     if not model:
         raise HTTPException(status_code=400, detail="model query param required")
+    if framework_flags is not None:
+        raise HTTPException(status_code=422, detail=FRAMEWORK_FLAGS_RETIRED)
     try:
         profile = precision_from_query(precision)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     return await offload_response(_fusion_fired, model, framework, gpu_sku,
-                         framework_flags, profile)
+                         framework_options, profile)
 
 
 def _fusion_fired(model: str, framework: str, gpu_sku: str,
-                  framework_flags: str, precision: Any) -> Dict[str, Any]:
+                  framework_options: Optional[str],
+                  precision: Any) -> Dict[str, Any]:
     """The `/fusion/fired` answer; runs in a compute worker (the rewrite
     walks the whole model)."""
     binding = get_binding(framework)
@@ -448,9 +457,12 @@ def _fusion_fired(model: str, framework: str, gpu_sku: str,
     # answered for the deployment the query describes: the model's
     # activation dtype under the profile and the server flags on here, the
     # card (its device, compute capability, peaks) as `analyze`'s `gpu=`.
-    binding = binding.deployed(deployment_from_query(
-        framework_flags,
-        ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
+    try:
+        binding = binding.deployed(deployment_from_query(
+            framework_options,
+            ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     # MatchInfo emits `aggregation_id` (`f"{template}|{display_path}"`),
     # which is also the canonical id the renderer-dict / frontend graph

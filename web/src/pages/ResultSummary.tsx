@@ -6,6 +6,9 @@ import type { PrecisionReport } from "../precision";
 import type { MeasuredCoverage } from "../measured";
 import type { CommChoice } from "../comm";
 import type { CitedAnchor } from "../SourceAnchor";
+// Type-only (erased at build): the graph request's vocabulary, so a wire
+// value that names a forward is the same word the query sends.
+import type { GraphForward } from "./ComputeGraph";
 
 /** The four bounds of the row roofline (`row_roofline.BOUNDS`). */
 export type RowBound = "compute" | "memory" | "comm" | "launch";
@@ -220,6 +223,12 @@ export type SpeculativeDraftTerm = {
   draft_tokens: number;
   forwards: number;
   tokens_per_forward: number;
+  /** Which forward of the step this term's per-op rows were timed on, as
+   *  the backend names it (`SpeculativeDraft.FORWARD`) — what a graph drawn
+   *  for those rows asks for. Read, never written here, and required: a
+   *  draft table that did not know its own forward would quietly open the
+   *  verify forward's picture, which is the defect this field closes. */
+  forward: GraphForward;
   flops_per_step: number;
   total_bytes: number;
   t_sol_s: number | null;
@@ -264,6 +273,9 @@ export type SourceBadge = {
 export type PerOpRow = {
   spec_id?: string;
   aggregation_id?: string;
+  /** The row's node in the walk it was timed on — the identity it shares
+   *  with that walk's graph node (`findFusedNode`). */
+  uid?: number;
   op?: string;
   name?: string;
   display_path?: string;

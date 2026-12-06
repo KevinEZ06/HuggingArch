@@ -15,6 +15,7 @@ spec / config.
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -271,7 +272,8 @@ class TestFusionFiredEndpoint(unittest.TestCase):
         default it fires nowhere; with the flag on an H100 it fires on
         Qwen3-30B-A3B and not on dense Qwen3-8B, which has no fused path."""
         on = {"gpu_sku": "H100-SXM",
-              "framework_flags": "enable_fused_qk_norm_rope"}
+              "framework_options": json.dumps(
+                  {"enable_fused_qk_norm_rope": True})}
         self.assertNotIn("fused_qk_norm_rope",
                          self._sglang_fired("Qwen/Qwen3-30B-A3B"))
         self.assertIn("fused_qk_norm_rope",

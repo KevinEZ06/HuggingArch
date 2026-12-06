@@ -43,18 +43,18 @@ const EACH_FACT = Object.entries(MOVES) as Array<[string, GraphTarget]>;
 
 describe("the deployment a route describes", () => {
   test.each(EACH_FACT)("the graph query carries the %s", (_what, moved) => {
-    expect(computeGraphQuery(moved, "decode").toString())
-      .not.toBe(computeGraphQuery(TARGET, "decode").toString());
+    expect(computeGraphQuery(moved, { phase: "decode" }).toString())
+      .not.toBe(computeGraphQuery(TARGET, { phase: "decode" }).toString());
   });
 
   test.each(EACH_FACT)("the bench export carries the %s", (_what, moved) => {
-    expect(JSON.stringify(benchJobsBody(moved, "decode")))
-      .not.toBe(JSON.stringify(benchJobsBody(TARGET, "decode")));
+    expect(JSON.stringify(benchJobsBody(moved, { phase: "decode" })))
+      .not.toBe(JSON.stringify(benchJobsBody(TARGET, { phase: "decode" })));
   });
 
   test("both routes name the same card, mesh and ρ", () => {
-    const qs = computeGraphQuery(TARGET, "decode");
-    const body = benchJobsBody(TARGET, "decode");
+    const qs = computeGraphQuery(TARGET, { phase: "decode" });
+    const body = benchJobsBody(TARGET, { phase: "decode" });
     const parallel = body.parallel as Record<string, number | string>;
     expect(qs.get("gpu_sku")).toBe(body.gpu_sku);
     expect(qs.get("model_id")).toBe(body.model_id);

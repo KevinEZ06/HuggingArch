@@ -126,12 +126,22 @@ class SpeculativeDraft:
     def from_wire(cls, wire: Mapping[str, Any]) -> "SpeculativeDraft":
         return cls(int(wire["draft_tokens"]), tuple(wire["stacks"]))
 
+    #: Which forward of the step the draft's own per-op rows
+    #: (`per_op_timing_draft`) were timed on, named as every reader of that
+    #: table asks for it — `/inference/compute-graph?forward=draft` draws
+    #: this one. Published here because this module is where that forward is
+    #: defined: a reader that worked the name out for itself (from the table
+    #: it happens to be rendering, say) would be the second place that says
+    #: which walk those rows came from.
+    FORWARD = "draft"
+
     def to_wire(self) -> Dict[str, Any]:
         """Which draft this is, as a decode phase states it (`from_wire`
         reads it back), with the forwards it runs."""
         return {"stacks": list(self.stacks),
                 "draft_tokens": self.draft_tokens, "forwards": self.forwards,
-                "tokens_per_forward": self.tokens_per_forward}
+                "tokens_per_forward": self.tokens_per_forward,
+                "forward": self.FORWARD}
 
     def cache_scope(self, program: Any) -> FrozenSet[str]:
         """The stacks whose cache a request running this draft keeps: the
@@ -157,17 +167,24 @@ class SpeculativeDraft:
         return {**point,
                 Workload.symbols()["s_verify"].name: cls.tokens_per_forward}
 
-    def step(self, resolved: Any, parallel: Any, *,
+    @classmethod
+    def step(cls, resolved: Any, parallel: Any, *,
              batch: int, avg_input_tokens: int, avg_output_tokens: int,
              ep_load_factor: Any = 1,
              precision: Any = None, cells: Any = None) -> Any:
         """The step one draft forward runs on: a `tokens_per_forward`-token
         decode step at the verify's cache length and batch. The verify step
-        itself is K + 1 positions wide, which no draft forward is."""
+        itself is K + 1 positions wide, which no draft forward is.
+
+        A classmethod because a draft forward's step is the same at every K
+        (`tokens_per_forward`): the caller that PRICES the draft has the
+        draft in hand, and the caller that DRAWS one forward's graph
+        (`/inference/compute-graph?forward=draft`) asks for the step without
+        choosing a K. Both get the one step, built here once."""
         return evaluate_step(
             resolved, parallel, phase="decode", batch=max(1, int(batch or 1)),
             input_tokens=avg_input_tokens, output_tokens=avg_output_tokens,
-            s_verify=self.tokens_per_forward, ep_load_factor=ep_load_factor,
+            s_verify=cls.tokens_per_forward, ep_load_factor=ep_load_factor,
             precision=precision, cells=cells)
 
     def forward_flops_law(self, step_eval: Any, book: Any) -> Any:

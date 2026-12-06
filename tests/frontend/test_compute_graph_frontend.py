@@ -352,7 +352,7 @@ def _deepseek_v3_prefill_with_mtp() -> dict:
               dp_attention=1, dp_replicas=1, sequence_parallel=False,
               cp_scheme="ulysses", phase="prefill", avg_input_tokens=1024,
               avg_output_tokens=0, prefix_cached_tokens=0,
-              speculative_draft_tokens=0, batch_size=1, framework_flags="",
+              speculative_draft_tokens=0, batch_size=1, framework_options=None,
               # A real graph is a card's graph: a device-gated kernel is not
               # claimed for a deployment nobody described, so a card-free
               # fixture would be a payload no deployment produces.
