@@ -34,6 +34,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -100,8 +101,42 @@ def _cache_dir(env_name: str, default: str) -> pathlib.Path:
     return pathlib.Path(os.environ.get(env_name, default)).expanduser()
 
 
+def _gallery_entries_can_ship(gallery: pathlib.Path) -> None:
+    """Build the Gallery archive now and throw it away, so a directory this
+    release cannot publish says so before the warm instead of after it.
+
+    A Gallery entry names the code trace it was computed under, and the
+    archive carries each named trace so a pulling machine can serve the
+    entries; an entry whose trace this machine no longer keeps is refused —
+    by the whole directory, since one archive is one build. The cache keeps
+    every generation's entries, so the refusal is about entries a release
+    did not write and would not have noticed: on 2026-12-06, 441 of them
+    (seven generations) stopped the publish after a 6h45m warm had already
+    run.
+
+    It is the publisher's own `build` (`GALLERY_CACHE.build`, what
+    `publish_gallery_cache.py` calls), not a second reading of the same
+    question — a check with its own idea of what ships would drift from
+    what does. An empty or absent cache is nothing to prove and not this
+    step's business: the warm writes the entries, and a publish of none
+    fails on its own terms.
+    """
+    from backend.gallery_cache_artifact import GALLERY_CACHE
+
+    if not gallery.is_dir() or not GALLERY_CACHE.files(gallery):
+        return
+    with tempfile.TemporaryDirectory(prefix="gallery-probe.") as temporary:
+        count = GALLERY_CACHE.build(
+            gallery, pathlib.Path(temporary) / "probe.tar.gz")
+    print(f"gallery cache {gallery}: {count} entries can ship", flush=True)
+
+
 def prepare(workers: int) -> None:
-    """Warm and publish SOL, Gallery and Scaling from this exact checkout."""
+    """Warm and publish SOL, Gallery and Scaling from this exact checkout.
+
+    The Gallery cache is probed first (`_gallery_entries_can_ship`): what a
+    release can publish of it is knowable in minutes, and the warm takes
+    hours."""
     _load_credentials()
     home = pathlib.Path.home() / ".cache" / "huggingarch"
     # The workstation's home cache is NFS; a full Scaling warm writes one
@@ -114,6 +149,9 @@ def prepare(workers: int) -> None:
     gallery = _cache_dir("HA_GALLERY_CACHE_DIR", str(home / "gallery"))
     sweep = local_sweep
 
+    # Before the warm, because this is the one failure a release can know
+    # about in minutes rather than hours (`_gallery_entries_can_ship`).
+    _gallery_entries_can_ship(gallery)
     _run([sys.executable, "-m", "backend.warm_caches",
           "--workers", str(workers), "--nice", "0"],
          env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
