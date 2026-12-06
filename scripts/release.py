@@ -46,14 +46,51 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+#: Proxy variables a release drops, so the artifact store is reached
+#: directly. The box's proxy is for the general internet and uploads
+#: through it at ~17 KB/s against ~1-4.5 MB/s direct (measured 2026-12-06:
+#: the 126 MB SOL artifact took 53 minutes to get half way through the
+#: proxy and 2 minutes without it). A release that genuinely needs one sets
+#: HA_RELEASE_PROXY=keep; without that, a store the box can only reach
+#: through a proxy fails the publish loudly rather than crawling.
+_PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
+               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
 def _load_credentials() -> None:
-    """Load the local release credentials without overriding the host."""
+    """Load the local release credentials and the release's network policy.
+
+    Both are facts the release path would otherwise take from whatever
+    shell started it."""
     load_dotenv(ROOT / ".env", override=False)
+    if os.environ.get("HA_RELEASE_PROXY") != "keep":
+        dropped = [name for name in _PROXY_VARS if os.environ.pop(name, None)]
+        if dropped:
+            print(f"publishing direct, not through {', '.join(dropped)} "
+                  "(HA_RELEASE_PROXY=keep to use it)", flush=True)
+
+
+def _child_env() -> dict[str, str]:
+    """The environment a producer runs in.
+
+    Which checkout a release publishes from is this script's own location,
+    not whichever one the shared venv's editable install points at. A child
+    started as `python scripts/<name>.py` puts the SCRIPT's directory on
+    sys.path, so without this it imported `backend` from the install —
+    another worktree, on another branch (2026-12-06: that worktree's
+    sol_data had no ServingLawPool and the publish died on import; had it
+    merely differed, the release would have published numbers computed by
+    code nobody was releasing)."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT)]
+        + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
+    return env
 
 
 def _run(command: list[str], env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(command), flush=True)
-    child = os.environ.copy()
+    child = _child_env()
     if env is not None:
         child.update(env)
     subprocess.run(command, cwd=ROOT, env=child, check=True)
