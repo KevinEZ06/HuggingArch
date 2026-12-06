@@ -499,7 +499,7 @@ class Deployer:
             log(f"{sha[:12]}: deployed")
             return "deployed"
         self.record(failed=sha)
-        log(f"{sha[:12]}: DEPLOY FAILED; the previous release keeps serving if it still runs")
+        log(f"{sha[:12]}: DEPLOY FAILED; what serves now is in deploy.sh's output above")
         return "deploy-failed"
 
     def loop(self) -> None:

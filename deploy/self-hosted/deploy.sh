@@ -3,6 +3,8 @@
 # post-deploy content smoke. The deployer (deployer/autodeploy.py) runs it in
 # its own clone inside the Docker VM; whichever checkout runs it, the compose
 # project (`name:`), its volume and the secrets file are this host's one copy.
+# A smoke the new release fails puts the image that was serving back, so a
+# failed deploy leaves the last release that passed its smoke serving.
 #   deploy/self-hosted/deploy.sh            # pull, build, restart
 #   NO_PULL=1 deploy/self-hosted/deploy.sh  # build what is checked out
 set -euo pipefail
@@ -25,19 +27,45 @@ services="$(HA_NO_PROXY=- "${compose[@]}" --env-file "$HA_ENV_FILE" config --ser
 extra="$(secret NO_PROXY)"
 export HA_NO_PROXY="localhost,127.0.0.1,::1,$services${extra:+,$extra}"
 compose+=(--env-file "$HA_ENV_FILE")
+# The image serving right now, read off the running container — not the
+# `huggingarch:local` tag, which the build below moves. This is what a failed
+# smoke puts back; empty on the first deploy, when there is nothing to put back.
+serving=""
+container="$("${compose[@]}" ps -q app 2>/dev/null | head -n1 || true)"
+if [ -n "$container" ]; then
+  serving="$(docker inspect -f '{{.Image}}' "$container" 2>/dev/null || true)"
+fi
+put_back() {
+  if [ -z "$serving" ]; then
+    echo "deploy.sh: the smoke failed and no earlier image was running:" \
+         "THE RELEASE THAT FAILED ITS SMOKE IS SERVING" >&2
+    return 0
+  fi
+  echo "deploy.sh: the smoke failed; putting $serving back" >&2
+  if docker tag "$serving" huggingarch:local && "${compose[@]}" up -d; then
+    echo "deploy.sh: rolled back to $serving" >&2
+  else
+    echo "deploy.sh: THE ROLL-BACK TO $serving FAILED; check what serves" >&2
+  fi
+}
 "${compose[@]}" build app
 "${compose[@]}" up -d
 # The engine hash the new image serves, read inside it (no host Python env).
 engine="$("${compose[@]}" run --rm --no-deps --entrypoint python app \
   -c 'from backend.fingerprint import engine_version; print(engine_version())')"
+failed=0
 python3 tools/post_deploy_smoke.py http://127.0.0.1:8000 \
-  --expect-version "$engine" --version-wait 900 --gallery-wait 600
+  --expect-version "$engine" --version-wait 900 --gallery-wait 600 || failed=1
 # Through the public edge too (Cloudflare -> tunnel -> app) when the host names
 # its public URL (HA_PUBLIC_URL): the loopback smoke cannot see a broken
 # tunnel or DNS record.
-if [ -n "${HA_PUBLIC_URL:-}" ]; then
+if [ "$failed" = 0 ] && [ -n "${HA_PUBLIC_URL:-}" ]; then
   python3 tools/post_deploy_smoke.py "$HA_PUBLIC_URL" \
-    --expect-version "$engine" --version-wait 300 --gallery-wait 300
+    --expect-version "$engine" --version-wait 300 --gallery-wait 300 || failed=1
+fi
+if [ "$failed" = 1 ]; then
+  put_back
+  exit 1
 fi
 # Each build leaves the previous image dangling; the VM's disk is bounded.
 docker image prune -f >/dev/null

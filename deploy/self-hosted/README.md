@@ -32,8 +32,11 @@ What is where:
 3. Passed: it checks the commit out in its own clone and runs `deploy.sh`
    (build, roll, smoke on the loopback port and on `HA_PUBLIC_URL`). Failed:
    the commit is never deployed; the next head is.
-4. A failed deploy is not retried on its own; the previous release keeps
-   serving if it still runs. Logs: `docker logs -f huggingarch-deployer-deployer-1`.
+4. A smoke the new release fails puts the image that was serving back
+   (`deploy.sh`, `rolled back to <image>` in the log), so what serves is the
+   last release that passed its smoke; on the very first deploy there is
+   nothing to put back and the log says so. A failed deploy is not retried
+   on its own. Logs: `docker logs -f huggingarch-deployer-deployer-1`.
 
 ## One-time setup
 

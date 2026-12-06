@@ -284,9 +284,10 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
         "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
         "RECORD": str(record)}, capture_output=True, check=False)   # the stub fails the build
-    no_proxy, args = record.read_text().splitlines()[0].split("|")
+    recorded = [line.split("|") for line in record.read_text().splitlines()]
+    no_proxy, _args = recorded[0]
     assert no_proxy.split(",") == ["localhost", "127.0.0.1", "::1", "app", "tunnel", "beszel"]
-    assert "build app" in args
+    assert any("build app" in line for _no_proxy, line in recorded), recorded
 
 
 def test_the_deployer_reaches_github_through_the_route(world, deployer, tmp_path):
@@ -307,3 +308,76 @@ def test_the_deployer_runs_under_an_init_that_reaps_orphans():
     PID 1 never reaps it, so the container needs Docker's init."""
     compose = yaml.safe_load((HOST / "deployer.compose.yml").read_text())
     assert compose["services"]["deployer"].get("init") is True
+
+
+def _deploy_sh_host(tmp_path, *, smoke_fails: bool, running: bool):
+    """deploy.sh end to end against stubs: a docker that answers
+    `config --services`, `ps -q` and `inspect`, and a smoke that passes or
+    fails. Returns the recorded docker command lines."""
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "docker").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
+        f'  *"ps -q app"*) {"printf old-container"} ; exit 0;;\n'
+        '  *inspect*) printf "sha256:oldimage"; exit 0;;\n'
+        '  *"entrypoint python app"*) printf "engine0"; exit 0;;\n'
+        "esac\n"
+        'echo "$*" >> "$RECORD"; exit 0\n'
+        if running else
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
+        '  *"ps -q app"*) exit 0;;\n'
+        '  *"entrypoint python app"*) printf "engine0"; exit 0;;\n'
+        "esac\n"
+        'echo "$*" >> "$RECORD"; exit 0\n')
+    (stub / "docker").chmod(0o755)
+    (stub / "python3").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *post_deploy_smoke*) echo "smoke $*" >> "$RECORD"; '
+        f'exit {1 if smoke_fails else 0};; esac\n'
+        'exec /usr/bin/python3 "$@"\n')
+    (stub / "python3").chmod(0o755)
+    secrets = tmp_path / "prod.env"
+    secrets.write_text("HA_PUBLIC_URL=https://example.test\n")
+    record = tmp_path / "record"
+    record.write_text("")
+    done = subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
+        "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
+        "HA_EGRESS_HOST": "172.17.0.1", "HA_EGRESS_PORT": "3128",
+        "HA_PUBLIC_URL": "https://example.test",
+        "RECORD": str(record)}, capture_output=True, text=True, check=False)
+    return done, record.read_text().splitlines()
+
+
+def test_a_release_that_fails_its_smoke_does_not_keep_serving(tmp_path):
+    """deploy.sh rolls first and smokes after, so a failed smoke must put
+    the image that was serving back: three deploys were recorded DEPLOY
+    FAILED while the release that failed its smoke served (2026-12-06)."""
+    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True, running=True)
+    assert done.returncode == 1
+    tag = [line for line in lines if line.startswith("tag ")]
+    assert tag == ["tag sha256:oldimage huggingarch:local"], lines
+    # Put back after the smoke, and the stack rolled again onto it.
+    assert lines.index("tag sha256:oldimage huggingarch:local") > \
+        max(i for i, line in enumerate(lines) if line.startswith("smoke "))
+    assert lines[-1].endswith("up -d"), lines
+    assert "rolled back to sha256:oldimage" in done.stderr
+    assert "prune" not in "\n".join(lines)          # the bad image is not what to keep
+
+
+def test_a_passing_smoke_keeps_the_new_release(tmp_path):
+    done, lines = _deploy_sh_host(tmp_path, smoke_fails=False, running=True)
+    assert done.returncode == 0
+    assert [line for line in lines if line.startswith("tag ")] == []
+    assert len([line for line in lines if line.startswith("smoke ")]) == 2   # loopback, public
+
+
+def test_a_first_deploy_has_nothing_to_put_back_and_says_so(tmp_path):
+    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True, running=False)
+    assert done.returncode == 1
+    assert [line for line in lines if line.startswith("tag ")] == []
+    assert "no earlier image was running" in done.stderr
+    assert "IS SERVING" in done.stderr
