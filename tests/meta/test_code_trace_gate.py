@@ -15,6 +15,10 @@ each closed here at the source rather than hoped for:
     trace's, so `get_type_hints` of a class stays allowed;
   * the provider itself must sit below what it names: `code_trace` imports
     nothing else from `backend`, and `arch/eval` imports only its memos.
+    It does name the engine trees by path and read their source, which is
+    how `GlobalHash` can answer the engine's code hash itself
+    (`code_trace.engine_hash`) — reading a file is not importing it, and
+    the trees are declared once, there.
 """
 from __future__ import annotations
 
@@ -26,8 +30,14 @@ from typing import Iterator, List, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+import backend.code_trace.engine_hash as engine_hash
+
 BACKEND = PROJECT_ROOT / "backend"
-TRACED = (BACKEND / "arch", BACKEND / "inference")
+#: The engine trees, as the module that hashes them names them
+#: (`code_trace.engine_hash.TREES`): one declaration, so a tree added to
+#: the engine is held to these rules without anyone remembering to add it
+#: here.
+TRACED = tuple(BACKEND / sub for sub in sorted(engine_hash.TREES))
 FUNCTOOLS_MEMOS = {"lru_cache", "cache", "cached_property"}
 SIGNATURE_READS = {"__defaults__", "__kwdefaults__", "__annotations__",
                    "__code__"}

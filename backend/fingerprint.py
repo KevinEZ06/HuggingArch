@@ -1,4 +1,7 @@
-"""Engine and spec identity hashes — the one definition.
+"""Engine and spec identity hashes — the one definition, except the
+engine's code alone: the engine trees' own hash is produced where the trace
+provider can read it too (`backend.code_trace.engine_hash`), and read from
+here.
 
 `engine_version()` is a semantic hash of the estimation engine's source and
 all its data; `spec_fingerprint(resolved)` is a content hash of one resolved
@@ -20,12 +23,12 @@ import json
 import pathlib
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from typing import Any, ClassVar, Dict, FrozenSet, Iterator, Tuple
+from typing import Any, ClassVar, Dict, FrozenSet, Tuple
 
 
 from backend.arch.eval.program import Program
 from backend.code_trace import provider as code_trace_provider
-from backend.code_trace.source import normalized_py_source
+from backend.code_trace import engine_hash
 from backend.arch.eval.transforms import (rebind_decode_variants,
                                           splice_sampled_head)
 from backend.arch.loader import ResolvedSpec, strip_machine_paths
@@ -41,8 +44,6 @@ from backend.inference.materialize_cast import GRAFTED_OPS
 # ---------------------------------------------------------------------------
 
 
-#: `backend/`, under which the engine trees live.
-_ROOT = pathlib.Path(__file__).resolve().parent
 
 
 def _key_derivation(fn: Any) -> Any:
@@ -59,63 +60,22 @@ def _key_derivation(fn: Any) -> Any:
     return run
 
 
-def _engine_files(suffixes: Tuple[str, ...]) -> Iterator[pathlib.Path]:
-    """Every file of the engine trees with one of `suffixes`, in one order."""
-    for sub in ("inference", "arch"):
-        for p in sorted((_ROOT / sub).rglob("*")):
-            if p.suffix in suffixes and p.is_file():
-                yield p
-
-
-@lru_cache(maxsize=1)
-def _code_chunks() -> Tuple[bytes, ...]:
-    """What `_hash_code` hashes, in order: each engine `.py`'s path and its
-    normalized source. Normalizing parses every file (seconds), and both
-    `engine_code_version` and `engine_version` hash it: read once per
-    process, like the versions themselves."""
-    chunks = []
-    for p in _engine_files((".py",)):
-        chunks.append(p.relative_to(_ROOT).as_posix().encode())
-        raw = p.read_bytes()
-        try:
-            chunks.append(normalized_py_source(raw.decode("utf-8")).encode())
-        except UnicodeDecodeError:
-            # A non-UTF-8 engine file (encoding cookie) still hashes
-            # distinctly — semantics we cannot parse we take verbatim.
-            chunks.append(b"\x00raw-bytes\x00" + raw)
-    return tuple(chunks)
-
-
-def _hash_code(h: Any) -> None:
-    for chunk in _code_chunks():
-        h.update(chunk)
-
-
 def _hash_data(h: Any, skipped: FrozenSet[str]) -> None:
-    for p in _engine_files((".yaml", ".yml", ".csv")):
-        rel = p.relative_to(_ROOT)
+    for p in engine_hash.engine_files((".yaml", ".yml", ".csv")):
+        rel = p.relative_to(engine_hash.ROOT)
         if rel.parts[1] in skipped:
             continue
         h.update(rel.as_posix().encode())
         h.update(p.read_bytes())
 
 
-@lru_cache(maxsize=1)
 @_key_derivation
 def engine_code_version() -> str:
-    """Semantic hash of the engine's code alone: the normalized source of
-    every `.py` under `backend/inference` and `backend/arch`. Global by
-    nature — code is shared, and which functions one model's run reaches is
-    not something a key can enumerate."""
-    h = hashlib.sha256()
-    _hash_code(h)
-    return h.hexdigest()[:16]
-
-
-# `GlobalHash` traces are this hash; the provider cannot import the engine
-# trees it describes, so the hash is named to it here. A lambda, so a test
-# that clears or patches `engine_code_version` is followed.
-code_trace_provider.use_engine_code_version(lambda: engine_code_version())  # noqa: PLW0108
+    """Semantic hash of the engine's code alone, as key derivation: the
+    engine trees own it (`code_trace.engine_hash.engine_code_version`,
+    where `GlobalHash` reads it too), this names it among the versions a
+    key is built from."""
+    return engine_hash.engine_code_version()
 
 
 @lru_cache(maxsize=1)
@@ -145,7 +105,7 @@ def engine_version() -> str:
     the source can't change under a live server, and ``ha restart``
     re-imports and recomputes."""
     h = hashlib.sha256()
-    _hash_code(h)
+    engine_hash.hash_code(h)
     # Engine data (component library, dims/roles, quant schemes, fusion
     # plans, GPU table). Per-model specs (models/, snapshots/) invalidate one
     # model at a time via spec_fingerprint.

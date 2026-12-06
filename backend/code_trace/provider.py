@@ -7,8 +7,9 @@ small interface:
 
   * `GlobalHash` — today's answer: the code is every engine `.py`, so the
     trace of any computation is the one global hash
-    (`backend.fingerprint.engine_code_version`), and any edit anywhere makes
-    every trace stale.
+    (`engine_hash.engine_code_version`, read here rather than handed to us:
+    a process that could not say what engine code it runs would read every
+    warmed record as stale), and any edit anywhere makes every trace stale.
   * `TracedFunctions` — a verifying trace (Shake, Salsa; "Build Systems à la
     Carte"): the functions the computation actually executed, each with the
     hash of its normalized source (`source.FileIdentity`), recorded with
@@ -117,6 +118,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 from . import import_state
+from .engine_hash import engine_code_version
 from .source import FileIdentity, digest
 
 logger = logging.getLogger(__name__)
@@ -268,11 +270,11 @@ class GlobalHash:
     #: and a trace (the same hash) is only ever valid.
     keys_code = True
 
-    def __init__(self, code_version: Callable[[], str]) -> None:
-        self._code_version = code_version
-
     def trace(self) -> Trace:
-        return Trace(((ENGINE_ITEM, self._code_version()),))
+        # Read where the engine trees own it, never handed in: a provider
+        # that could be given the wrong hash, or none, answers every
+        # warmed record "stale" and says nothing.
+        return Trace(((ENGINE_ITEM, engine_code_version()),))
 
     def begin(self, *, nested: bool = False) -> Recording:
         return Recording()
@@ -1104,25 +1106,6 @@ TRACES = TraceStore(os.environ.get(
 # ---------------------------------------------------------------------------
 
 _PROVIDER: Any = None
-_ENGINE_CODE_VERSION: Optional[Callable[[], str]] = None
-
-
-def use_engine_code_version(fn: Callable[[], str]) -> None:
-    """Name the global code hash `GlobalHash` traces are (`backend.
-    fingerprint.engine_code_version`, which reads the engine trees this
-    package must not import)."""
-    global _ENGINE_CODE_VERSION
-    _ENGINE_CODE_VERSION = fn
-
-
-def _engine_code_version() -> str:
-    """The engine's code hash, or — in a process that never imported the
-    engine (`backend.fingerprint` names the hash when it is) — a marker that
-    no engine code ran: what such a process computed depends on none, and a
-    process that has the engine reads it as stale."""
-    if _ENGINE_CODE_VERSION is None:
-        return "engine-not-imported"
-    return _ENGINE_CODE_VERSION()
 
 
 def install() -> Any:
@@ -1133,7 +1116,7 @@ def install() -> Any:
         if mode == "functions":
             _PROVIDER = TracedFunctions(strict=bool(os.environ.get(STRICT_ENV)))
         elif mode == "global":
-            _PROVIDER = GlobalHash(_engine_code_version)
+            _PROVIDER = GlobalHash()
         else:
             raise ValueError(f"{ENV}={mode!r}: expected 'global' or 'functions'")
     return _PROVIDER

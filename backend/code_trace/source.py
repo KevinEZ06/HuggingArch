@@ -1,7 +1,7 @@
 """Source identity: what counts as a semantic edit of Python source.
 
 `normalized_py_source` is the one definition of it. The global engine hash
-(`backend.fingerprint.engine_code_version`) hashes whole files through it, and
+(`engine_hash.engine_code_version`) hashes whole files through it, and
 the per-function hashes of a verifying trace (`function_table`) hash each
 def through it, so a comment, docstring or formatting edit moves neither.
 Stdlib only: this sits below every package it describes.
