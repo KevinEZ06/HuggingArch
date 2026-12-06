@@ -643,19 +643,21 @@ def _build_jobs_over_points(
             return _Forward(analyze(
                 resolved, parallel=parallel, framework_binding=binding,
                 batch_size=point.batch,
-                step_eval=draft.step(
+                phase="decode",
+                # What that walk IS — its width, the stacks it times, the
+                # stage its draft graph is placed on — is the draft's own
+                # statement (`SpeculativeDraft.walk`), the same one the
+                # estimate prices `per_op_timing_draft` on. This harness
+                # measures the forward the estimate priced, so it must be
+                # the same walk, and the way to keep it the same is not to
+                # describe it again here.
+                **draft.walk(
                     resolved, parallel,
                     batch=point.batch,
                     avg_input_tokens=point.seq_len,
                     avg_output_tokens=avg_output_tokens,
                     ep_load_factor=point.ep_load_factor,
                     precision=precision, cells=cells),
-                phase="decode",
-                # The MTP stack runs after its latest computed input: the
-                # last pipeline stage, not whichever stage the memory
-                # account happened to bind.
-                stage=(parallel.pp - 1) if parallel.pp > 1 else None,
-                timed_stacks=draft.stacks,
                 precision=precision,
                 gpu=card,
                 breakdown=False,

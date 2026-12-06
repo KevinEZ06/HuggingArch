@@ -966,8 +966,9 @@ async def inference_compute_graph(
     Drawn at the verify width the MTP nodes would carry the verify
     forward's shapes — `[B, K+1, d_model]` where the rows beside them say
     `[B, 1, d_model]`. At pp > 1 a draft forward runs on the stage its
-    draft graph is placed on and no other, so a `pp_rank` naming another
-    stage is refused. `forward=draft` IS this route's statement that the
+    draft graph is placed on and no other, so that is the stage the answer
+    is of — `stage` names it, whether or not the request did — and a
+    `pp_rank` naming another stage is refused. `forward=draft` IS this route's statement that the
     step drafts (the estimate body's `speculative_draft`), so it is refused
     where the estimate refuses to price one: a model that declares no MTP
     stack, and `speculative_draft_tokens=0`, which is plain autoregressive
@@ -1092,7 +1093,7 @@ def _compute_graph(
     framework_options: Optional[str],
     precision: Any,
     stack: Optional[str] = None,
-    forward: str = "step",
+    forward: str = STEP_FORWARD,
     media: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """The `/inference/compute-graph` answer; runs in a compute worker."""
@@ -1257,28 +1258,32 @@ def _compute_graph(
         pre_full_shapes=result.pre_full_shapes,
         kv=KVMarks.of_serving(result),
     )
+    if pp_rank is not None and (pp <= 1 or not (0 <= pp_rank < pp)):
+        raise HTTPException(
+            status_code=400,
+            detail=f"pp_rank requires pp > 1 and 0 <= pp_rank < pp "
+                   f"(pp={pp}, pp_rank={pp_rank})",
+        )
+    # A draft forward runs on ONE stage — the one its draft graph is placed
+    # on, which is the stage the walk was built on
+    # (`SpeculativeDraft.walk`), read from that walk and not worked out
+    # again here. So that is the stage this answer is of, whether or not
+    # the request names a rank; naming another one is a request for a
+    # picture of a stage that runs no draft forward, which is a
+    # contradiction and not something to answer.
+    if (draft_stage is not None and pp_rank is not None
+            and pp_rank != draft_stage):
+        raise HTTPException(
+            status_code=400,
+            detail=f"the speculative draft forward runs on pipeline "
+                   f"stage {draft_stage} (where this model's draft "
+                   f"graph is placed); stage {pp_rank} runs none of it",
+        )
     stage = None
-    if pp_rank is not None:
-        if pp <= 1 or not (0 <= pp_rank < pp):
-            raise HTTPException(
-                status_code=400,
-                detail=f"pp_rank requires pp > 1 and 0 <= pp_rank < pp "
-                       f"(pp={pp}, pp_rank={pp_rank})",
-            )
-        # A draft forward runs on the one stage its draft graph is placed
-        # on — the stage `SpeculativeDraft.walk` priced it at, read from
-        # that walk and not worked out again here. Asked for any other
-        # stage, the request contradicts itself: that stage runs no draft
-        # forward, so there is no graph of one to draw there.
-        if draft_stage is not None and pp_rank != draft_stage:
-            raise HTTPException(
-                status_code=400,
-                detail=f"the speculative draft forward runs on pipeline "
-                       f"stage {draft_stage} (where this model's draft "
-                       f"graph is placed); stage {pp_rank} runs none of it",
-            )
+    at_rank = pp_rank if pp_rank is not None else draft_stage
+    if at_rank is not None:
         graph = slice_pipeline_fragment(
-            graph, StagePlacement.of(result.analysis).view(pp_rank))
+            graph, StagePlacement.of(result.analysis).view(at_rank))
         stage = graph.pop("stage")
     # Shown per declaration: the derived groups of one fold into one box,
     # themselves unchanged inside it. Last, so the stage slice saw the

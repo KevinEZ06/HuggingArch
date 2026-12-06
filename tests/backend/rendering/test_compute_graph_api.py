@@ -1002,6 +1002,18 @@ class TestComputeGraphEndpoint(unittest.TestCase):
                          if "@mtp" in (n.get("id") or "")],
                         "the stage that drafts draws the draft graph")
 
+        # Naming no rank asks for the forward, and the forward runs on one
+        # stage: the answer is that stage's, and says which. The whole
+        # pipeline is a picture of no forward — the stages that run none of
+        # it are in it — and publishing one with `stage: null` would not
+        # even say which build it was.
+        unnamed = compute_graph(
+            model_id="deepseek-ai/DeepSeek-V3", phase="decode", pp=2,
+            speculative_draft_tokens=3, forward="draft")
+        self.assertEqual(unnamed.status_code, 200, unnamed.text[:300])
+        self.assertEqual(unnamed.json()["stage"]["rank"], 1)
+        self.assertEqual(unnamed.json()["graph"], answer["graph"])
+
     def test_a_forward_no_step_runs_is_refused(self):
         """Three ways to ask for a forward that does not exist. A graph
         drawn for the wrong forward is a picture of the wrong step, and the

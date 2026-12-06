@@ -38,6 +38,7 @@ from .row_roofline import RowRoofline, StepSum
 from .step_eval import evaluate_step
 from backend.arch.eval.dim import value_of
 from backend.arch.eval.transforms import Workload
+from backend.arch.layout.stages import StagePlacement
 
 
 #: The phase's own forward — prefill's, and a decode step's verify forward
@@ -193,10 +194,15 @@ class SpeculativeDraft:
           `timed_stacks`  the model's MTP stacks alone: the forward runs the
               draft graph, and the backbone leaves of the same walk belong
               to the verify forward, at a width this walk does not hold.
-          `stage`  the MTP stack is placed on the LAST pipeline stage (after
-              its latest computed input), which is not the stage the memory
-              account binds. On any other stage its rows come out empty and
-              the draft silently drops out of the step.
+          `stage`  the pipeline stage the draft graph is placed on, which is
+              not the stage the memory account binds. On any other stage its
+              rows come out empty and the draft silently drops out of the
+              step. WHICH stage that is belongs to the layout
+              (`StagePlacement.stack_stage`): an aux stack is placed whole,
+              after its latest computed input. `pp - 1` answers the same for
+              every draft graph that reads the backbone's last hidden state
+              — which is every one in the corpus today — and silently
+              wrongly for one that reads an earlier layer.
 
         Both readers ask here: the estimate that PRICES this forward
         (`capacity`, whose rows are `per_op_timing_draft`) and the one that
@@ -204,19 +210,41 @@ class SpeculativeDraft:
         naming a width or a stack itself would be the second place that says
         what this walk is, free to drift from this one with nothing to go
         red."""
+        step_eval = evaluate_step(
+            resolved, parallel, phase="decode",
+            batch=max(1, int(batch or 1)),
+            input_tokens=avg_input_tokens,
+            output_tokens=avg_output_tokens,
+            s_verify=self.tokens_per_forward,
+            ep_load_factor=ep_load_factor,
+            precision=precision, cells=cells)
         return {
-            "step_eval": evaluate_step(
-                resolved, parallel, phase="decode",
-                batch=max(1, int(batch or 1)),
-                input_tokens=avg_input_tokens,
-                output_tokens=avg_output_tokens,
-                s_verify=self.tokens_per_forward,
-                ep_load_factor=ep_load_factor,
-                precision=precision, cells=cells),
+            "step_eval": step_eval,
             "s_verify": self.tokens_per_forward,
             "timed_stacks": frozenset(self.stacks),
-            "stage": (int(parallel.pp) - 1) if int(parallel.pp) > 1 else None,
+            "stage": self.stage(step_eval, parallel),
         }
+
+    def stage(self, step_eval: Any, parallel: Any) -> Optional[int]:
+        """The pipeline stage a draft forward runs on — the one its draft
+        graph is placed on, asked of the layout that places it
+        (`StagePlacement.stack_stage`); None at pp = 1, where there is one
+        stage and naming it says nothing.
+
+        A draft graph of several stacks that the layout splits across
+        stages is one forward that no single stage runs, which this cannot
+        answer: it raises rather than pick one and price a forward that is
+        half missing."""
+        if int(parallel.pp) <= 1:
+            return None
+        placement = StagePlacement.of(step_eval.analysis, int(parallel.pp))
+        stages = {stack: placement.stack_stage(stack) for stack in self.stacks}
+        if len(set(stages.values())) != 1:
+            raise ValueError(
+                f"this model's draft graph is split across pipeline stages "
+                f"({stages}), so no one stage runs a draft forward; a draft "
+                f"forward's walk is read on the stage that runs it")
+        return next(iter(stages.values()))
 
     def forward_flops_law(self, step_eval: Any, book: Any) -> Any:
         """One draft forward's unsharded FLOPs — one data-parallel
