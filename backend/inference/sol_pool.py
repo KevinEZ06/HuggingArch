@@ -156,14 +156,7 @@ class SolPool:
                     trace = (traces or {}).get(recordId) or carried.get(recordId)
                     if trace is None:
                         if fallback is None:
-                            fallback = provider().snapshot()
-                        if fallback is None:
-                            message = ("an SOL record names no trace and no "
-                                       "computation is open to take one from")
-                            # Strict (tests): loud, past the write's own
-                            # failure-is-a-miss handling below.
-                            raise (RuntimeError if provider().strict
-                                   else ValueError)(message)
+                            fallback = provider().trace()
                         trace = fallback
                     recordTraces[recordId] = TRACES.put(trace)
                     bodies[trace.id] = trace.to_json()
@@ -354,6 +347,55 @@ class SolPool:
         index = self._index(key)
         return None if index is None else tuple(index["order"])
 
+    def recordDigests(self, key: str) -> dict[str, str]:
+        """Each record's stored-byte digest, by record id, without asking
+        the running code to match the trace it was written with.
+
+        A record's bytes are the canonical JSON of its law
+        (`write`: sorted keys, no spaces), so two generations' records are
+        the same law exactly when these agree — which is what an engine
+        change is audited by (`tools/sol_formula_diff.py`). Every other
+        reader wants `record`: a record whose code has moved is a miss to
+        anything that would serve its numbers.
+        """
+        index = self._index(key)
+        if index is None:
+            return {}
+        return {recordId: RecordSlot(*slot).digest
+                for recordId, slot in (index.get("records") or {}).items()
+                if isinstance(slot, list) and len(slot) == 4}
+
+    def storedRecord(self, key: str, recordId: str) -> Any:
+        """One record as it was stored, without asking the running code to
+        match the trace it was written with — and without keeping it in the
+        hot cache, which serves readers that do ask.
+
+        The one road for a producer comparing two engine generations
+        (`tools/sol_formula_diff.py`, through `ServingLawPool.storedLink`):
+        a previous release's records were written by code this process is
+        not, so `record` answers every one of them with a miss, and what the
+        comparison needs is what is on disk. Nothing that serves a number
+        may come this way: a record whose code has moved is a miss BY
+        DESIGN, and `record` is where that is decided.
+        """
+        index = self._index(key)
+        slot = index and index["records"].get(recordId)
+        if slot is None:
+            return None
+        try:
+            recordSlot = RecordSlot(*slot)
+            with (self._directory(key)
+                  / f"records-{recordSlot.shard:05d}.jsonl").open("rb") as shard:
+                shard.seek(recordSlot.offset)
+                encoded = shard.read(recordSlot.length)
+            if hashlib.sha256(encoded).hexdigest() != recordSlot.digest:
+                return None
+            return json.loads(encoded)
+        except (OSError, ValueError, TypeError):
+            logger.debug("SOL pool stored record read failed for %s/%s",
+                         key, recordId, exc_info=True)
+            return None
+
     def records(self, key: str) -> Iterator[tuple[str, Any]]:
         """Every record, one object at a time, in written order."""
         index = self._index(key)
@@ -366,9 +408,7 @@ class SolPool:
 
     def record(self, key: str, recordId: str) -> Any:
         """One record, seeking its byte range; missing, corrupt, or computed
-        by code the running code no longer matches (its trace) is a miss. A
-        record read hands its trace to the computations open around the
-        read: what they read depends on the code that computed it."""
+        by code the running code no longer matches (its trace) is a miss."""
         answer = self.record_with_digest(key, recordId)
         return None if answer is None else answer[0]
 
@@ -380,10 +420,8 @@ class SolPool:
         re-deriving the record's content identity at every cache read.
         """
         trace = self.recordTrace(key, recordId)
-        p = provider()
-        if trace is None or not p.valid(trace):
+        if trace is None or not provider().valid(trace):
             return None
-        p.merge(trace)
         cacheKey = (key, recordId)
         with self._lock:
             if cacheKey in self._hot:

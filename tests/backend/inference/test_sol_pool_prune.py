@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from backend.code_trace.provider import recording
 from backend.inference.sol_data import (ServingLawPool, ServingWalkFacts,
                                         walkRecordSchema)
-from backend.sol_pool_artifact import _expand_traces
 from backend.inference.sol_pool import SolPool
 from backend.measure.scope import of_walk
 
@@ -119,11 +118,11 @@ def test_publish_ships_only_live_bundles(pool, tmp_path):
                    if len(Path(name).parts) > 2}
     assert shipped == {keys["current"], keys["content"]}
     # Oracle, by the reader rather than the directory: install the archive
-    # and every record of every shipped bundle reads back.
+    # and every record of every shipped bundle reads back. The archive ships
+    # each bundle's own files, trace bodies included (`publish_sol_pool`).
     installed = tmp_path / "installed"
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(installed, filter="data")
-    _expand_traces(installed / "sol")
     there = ServingLawPool(SolPool(installed / "sol"))
     with recording():
         for key in there.pool.bundleKeys():

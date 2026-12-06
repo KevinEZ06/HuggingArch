@@ -47,7 +47,6 @@ from concurrent.futures.process import BrokenProcessPool
 from typing import Any, Callable, List, Optional, Tuple, TypeVar
 
 from backend.arch.loader import default_loader_generation, invalidate_default_loader
-from backend.code_trace.provider import current, provider, run_recorded
 
 logger = logging.getLogger(__name__)
 
@@ -321,16 +320,10 @@ def run_parallel(fn: Callable[[_T], _R], items: List[_T]) -> List[_R]:
         raise RuntimeError("sweep pool unavailable")
     # Submit in order, collect by index — `.result()` re-raises any
     # worker exception here so the caller's try/except can fall back.
-    inherited, requester = provider().snapshot(), current()
     try:
-        futures = [pool.submit(_run_recorded_with_cleanup, inherited, fn, item)
+        futures = [pool.submit(_run_with_cleanup, fn, item)
                    for item in items]
-        out = []
-        for f in futures:
-            value, trace = f.result()
-            provider().merge(trace, into=requester)
-            out.append(value)
-        return out
+        return [f.result() for f in futures]
     except BrokenProcessPool:
         # A worker died (OOM kill, segfault) and the executor refuses all
         # further work. Drop it so the next call builds a fresh pool.
@@ -356,14 +349,9 @@ def submit(fn: Callable[..., _R], /, *args: Any,
     pool = _get_pool(min_workers=1)
     if pool is None:
         raise RuntimeError("compute pool unavailable")
-    # The job is a computation of its own in the worker; it starts from what
-    # the requester had computed when it handed the job over (its arguments
-    # came from there), and its trace comes back to the requester's
-    # computations — not to every computation this process has open.
-    inherited, requester = provider().snapshot(), current()
     try:
         fut = pool.submit(_run_job, default_loader_generation(), fn, args,
-                          kwargs, progress_tag, inherited)
+                          kwargs, progress_tag)
     except BrokenProcessPool:
         _discard(pool)
         raise
@@ -389,9 +377,7 @@ def submit(fn: Callable[..., _R], /, *args: Any,
         # answer must not overwrite it.
         if out.cancelled():
             return
-        value, trace = done.result()
-        provider().merge(trace, into=requester)
-        out.set_result(value)
+        out.set_result(done.result())
 
     fut.add_done_callback(_settle)
     return out
@@ -415,11 +401,10 @@ def prestart() -> None:
 
 
 def _run_job(loader_generation: int, fn: Callable[..., _R],
-             args: tuple, kwargs: dict, progress_tag: Any = None,
-             inherited: Any = None) -> Tuple[_R, Any]:
+             args: tuple, kwargs: dict,
+             progress_tag: Any = None) -> _R:
     """Worker side of `submit`: the job, under the tag its ticks travel
-    under (`send_progress`), as one recorded computation
-    (`code_trace.provider.run_recorded`) — its value and its trace."""
+    under (`send_progress`)."""
     global _seen_loader_generation, _progress_tag
     if loader_generation != _seen_loader_generation:
         # The loader this worker holds answered for another generation (or
@@ -428,7 +413,7 @@ def _run_job(loader_generation: int, fn: Callable[..., _R],
         _seen_loader_generation = loader_generation
     _progress_tag = progress_tag
     try:
-        return run_recorded(inherited, fn, *args, **kwargs)
+        return fn(*args, **kwargs)
     except Exception as exc:
         try:
             pickle.loads(pickle.dumps(exc))
@@ -453,12 +438,11 @@ def _cleanup_worker() -> None:
             logger.exception("worker cleanup failed: %s", fn)
 
 
-def _run_recorded_with_cleanup(inherited: Any,
-                               fn: Callable[[_T], _R], item: _T) -> Tuple[_R, Any]:
-    """`run_recorded` for `run_parallel`, with the cleanup hook after the job."""
-    value, trace = run_recorded(inherited, fn, item)
+def _run_with_cleanup(fn: Callable[[_T], _R], item: _T) -> _R:
+    """`run_parallel`'s worker job, with the cleanup hook after it."""
+    value = fn(item)
     _cleanup_worker()
-    return value, trace
+    return value
 
 
 def _rebuild_exception(cls: type, args: tuple, state: dict) -> BaseException:

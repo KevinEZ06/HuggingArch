@@ -17,7 +17,6 @@ spans every model (the gallery frontier request, `code_version`).
 from __future__ import annotations
 
 from backend.arch.yaml_load import load_yaml
-import functools
 import hashlib
 import json
 import pathlib
@@ -27,7 +26,6 @@ from typing import Any, ClassVar, Dict, FrozenSet, Tuple
 
 
 from backend.arch.eval.program import Program
-from backend.code_trace import provider as code_trace_provider
 from backend.code_trace import engine_hash
 from backend.arch.eval.transforms import (rebind_decode_variants,
                                           splice_sampled_head)
@@ -46,20 +44,6 @@ from backend.inference.materialize_cast import GRAFTED_OPS
 
 
 
-def _key_derivation(fn: Any) -> Any:
-    """Run `fn` as key derivation: no recorded computation counts the code
-    it runs (`code_trace.provider.untraced`). Every version here names what
-    a cached value is keyed on, never what the value is: a computation that
-    asks for a key — or for a stamp — does not depend on how it is hashed,
-    and whether it ran the hashing or hit a memo of it would otherwise be
-    two traces of one computation."""
-    @functools.wraps(fn)
-    def run(*args: Any, **kwargs: Any) -> Any:
-        with code_trace_provider.provider().untraced():
-            return fn(*args, **kwargs)
-    return run
-
-
 def _hash_data(h: Any, skipped: FrozenSet[str]) -> None:
     for p in engine_hash.engine_files((".yaml", ".yml", ".csv")):
         rel = p.relative_to(engine_hash.ROOT)
@@ -69,17 +53,14 @@ def _hash_data(h: Any, skipped: FrozenSet[str]) -> None:
         h.update(p.read_bytes())
 
 
-@_key_derivation
 def engine_code_version() -> str:
-    """Semantic hash of the engine's code alone, as key derivation: the
-    engine trees own it (`code_trace.engine_hash.engine_code_version`,
-    where `GlobalHash` reads it too), this names it among the versions a
-    key is built from."""
+    """Semantic hash of the engine's code alone: the engine trees own it
+    (`code_trace.engine_hash.engine_code_version`, where `GlobalHash` reads
+    it too), this names it among the versions a key is built from."""
     return engine_hash.engine_code_version()
 
 
 @lru_cache(maxsize=1)
-@_key_derivation
 def shared_data_version() -> str:
     """Hash of the engine data every model reads, or may read in a way its
     spec does not name: the dims / roles / cache-family / migration
@@ -92,7 +73,6 @@ def shared_data_version() -> str:
 
 
 @lru_cache(maxsize=1)
-@_key_derivation
 def engine_version() -> str:
     """Semantic hash of the estimation/rendering engine: normalized source of
     every ``.py`` under ``backend/inference`` and ``backend/arch`` (see
@@ -113,7 +93,6 @@ def engine_version() -> str:
     return h.hexdigest()[:16]
 
 
-@_key_derivation
 def spec_fingerprint(resolved: Any) -> str:
     """Per-model spec identity: a content hash of a *resolved* spec — its own
     params + inlined components, config-independent. Identical specs collide (as
@@ -272,15 +251,10 @@ _FOOTPRINTS_MAX = 4096
 
 
 def _key_code() -> str:
-    """The code half of a cache key: the engine's code hash when the
-    process's provider keys on the code (`GlobalHash`), else a constant — the
-    code is then each entry's trace (`backend.code_trace.provider`)."""
-    if code_trace_provider.provider().keys_code:
-        return engine_code_version()
-    return "code:traced"
+    """The code half of a cache key: the engine's code hash."""
+    return engine_code_version()
 
 
-@_key_derivation
 def result_version(resolved: Any) -> str:
     """The engine identity one model's cached result is keyed on: the code
     (`_key_code`), the shared data, and that model's own footprint
@@ -290,25 +264,17 @@ def result_version(resolved: Any) -> str:
         _footprint_digest(resolved))).encode()).hexdigest()[:16]
 
 
-@_key_derivation
 def cache_engine_version() -> str:
-    """`engine_version()` as a key or an artifact path names what spans every
-    model: exactly `engine_version()` when the provider keys on the code;
-    else the engine's data alone, the code being each entry's trace. A stamp
-    that reports which engine answered stays `engine_version()`."""
-    if code_trace_provider.provider().keys_code:
-        return engine_version()
-    h = hashlib.sha256(_key_code().encode())
-    _hash_data(h, frozenset({"models", "snapshots"}))
-    return h.hexdigest()[:16]
+    """The engine identity an artifact path names, spanning every model."""
+    return engine_version()
 
 
-@_key_derivation
 def data_version(resolved: Any) -> str:
     """`result_version` without the code: the shared data and the model's
     footprint. What a key names when the code half is answered elsewhere —
-    a process-local memo, whose code cannot change under it, or a trace
-    (`backend.code_trace.provider`)."""
+    a process-local memo, whose code cannot change under it, or an entry
+    stored beside its trace and checked against the running engine when it
+    is read (`backend.code_trace.provider`)."""
     return hashlib.sha256("\x00".join((
         shared_data_version(), _footprint_digest(resolved))).encode()
     ).hexdigest()[:16]

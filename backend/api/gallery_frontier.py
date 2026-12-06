@@ -2040,7 +2040,7 @@ async def _keptSharedWalks(model_id: str, gpu_skus: List[str]) -> int:
     order = list(byLayout)
     fraction = float(GPU_MEMORY_FRACTION_DEFAULT)
     results = await map_off_loop(
-        functools.partial(run_recorded, None, _layoutLawsOnCards),
+        functools.partial(run_recorded, _layoutLawsOnCards),
         [(model_id, [(list(bundle.plan["cards"]), gallery)
                      for bundle, gallery in byLayout[key]],
           fraction, _GALLERY_PRECISION.canonical(),
@@ -2117,7 +2117,7 @@ async def _compute_frontier(model_id: str, view: FrontierView,
     # (`_walk_plan`), and this bundle is grown rather than replaced.
     drawn = plan["drawLayouts"]
     recorded = await map_off_loop(
-        functools.partial(run_recorded, None, _layoutLawsOnCards),
+        functools.partial(run_recorded, _layoutLawsOnCards),
         [(model_id, [(plan["cards"], True)], float(view.gpu_memory_fraction),
           _GALLERY_PRECISION.canonical(), p, siblings)
          for p in drawn], name=model_id)
@@ -2235,7 +2235,7 @@ def _layout_job(work: _WarmLayoutWork) -> tuple[dict, Any]:
     """One offline layout walk, isolated to that layout's own answer."""
     started = time.perf_counter()
     try:
-        return run_recorded(None, _layout_law, work.item)
+        return run_recorded(_layout_law, work.item)
     except Exception as exc:
         return ({"error": str(exc)}, None)
     finally:

@@ -36,9 +36,9 @@ _TP2 = ParallelConfig(tp_attention=2, tp_dense_ffn=2,
 def _one_computation():
     """Each test drives the worker side of a Gallery job directly — the
     fold, the read, a bundle written — so each is one recorded computation,
-    as the job it stands in for is (`measure.pool.submit` runs every job in
-    one: `code_trace.provider.run_recorded`). What it keeps is stored with
-    the code it ran."""
+    as the job it stands in for is (Gallery wraps `_layout_law` in
+    `code_trace.provider.run_recorded`). What it keeps is stored with the
+    global code trace."""
     with recording():
         yield
 

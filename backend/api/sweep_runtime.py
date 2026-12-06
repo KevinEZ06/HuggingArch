@@ -915,11 +915,8 @@ async def _publish_partials(sweep: _CachedSweep, start: _SweepStart,
 
 
 async def _run_sweep(sweep: _CachedSweep, req: Any, render: bool) -> Any:
-    """`_sweep_computed` as one recorded computation
-    (`code_trace.provider.recording`): its start, its cells (their worker
-    jobs' traces come back to it, `measure.pool.submit`) and its finish, so
-    the answer and every step it keeps are stored with the code that made
-    them."""
+    """`_sweep_computed` as one recorded computation: its answer and every
+    step it keeps are stored with the global code trace."""
     with recording():
         return await _sweep_computed(sweep, req, render)
 

@@ -24,12 +24,11 @@ invalidation pass runs.
 The code a value was computed by is the value's own: every entry is stored
 with the id of its trace (`backend.code_trace.provider`), the trace body
 once beside it (`TRACES`, and the remote tier for a shareable entry). A read
-returns a value only while the code this process runs still satisfies its
-trace, and hands the trace to every recording open around the read — a hit
-names the code it did not run. A stale entry reads as a miss, and the
-recomputed value overwrites it. Under `GlobalHash` the trace is the code
-hash the key already carries, so every stored entry is valid. Stdlib only
-(and `backend.code_trace`, which is).
+returns a value only while its trace matches this process's global engine
+hash. A stale entry reads as a miss, and the recomputed value overwrites it.
+Under `GlobalHash` the trace is the code hash the key already carries, so
+every stored entry of the current engine is valid. Stdlib only (and
+`backend.code_trace`, which is).
 """
 
 from __future__ import annotations
@@ -693,20 +692,9 @@ class KeyedCache:
         remote_if: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         """Store `value`, computed by the code `trace` names — by default
-        what the computation open around this call (`code_trace.provider.
-        recording`) has run so far. With no computation open there is no
-        telling what computed the value, and it is not stored."""
+        this process's global engine trace."""
         if trace is None:
-            p = provider()
-            trace = p.snapshot()
-            if trace is None:
-                message = (f"cache {self.name}: {key} put outside any "
-                           f"recorded computation (code_trace.provider."
-                           f"recording); nothing says what computed it")
-                if p.strict:
-                    raise RuntimeError(message)
-                _log.warning("%s; not stored", message)
-                return
+            trace = provider().trace()
         self._store(key, value, trace, remote_ok, remote_if)
 
     def resize(self, key: str, value: Any) -> bool:
@@ -743,10 +731,8 @@ class KeyedCache:
         if not (isinstance(stored, dict) and TRACE_FIELD in stored):
             return None
         trace = self._trace(stored[TRACE_FIELD], remote_ok)
-        p = provider()
-        if trace is None or not p.valid(trace):
+        if trace is None or not provider().valid(trace):
             return None
-        p.merge(trace)
         return stored["value"]
 
     def _trace(self, tid: str, remote_ok: bool) -> Optional[Trace]:

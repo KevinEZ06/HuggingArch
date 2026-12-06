@@ -12,11 +12,8 @@ A release is not a sequence of facts remembered by an operator.  It is:
 5. wait for the self-hosted host to deploy it (it pulls main once the gate
    passed) and let the public content smoke fail the release.
 
-The trace provider is the error that motivated this entry point: warm, publish
-and deployment must all name the same one.  The production host's runtime
-configuration (``deploy/self-hosted/runtime.env``, read through
-``tools.deploy_env``) is that single source; this script sets ``HA_CODE_TRACE`` from it before any backend module
-is imported in this process or in a child.
+Warm, publish and deployment all derive identity from the one global engine
+hash in this checkout.
 
 Run it from the release checkout:
 
@@ -47,37 +44,16 @@ from dotenv import load_dotenv
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.deploy_env import host_env
-TRACE_MODES = {"global", "functions"}
 
 
-def _trace_mode(root: pathlib.Path = ROOT) -> str:
-    """The deployment's trace provider, the one fact every producer shares:
-    the production host's environment."""
-    mode = host_env(root).get("HA_CODE_TRACE")
-    if mode not in TRACE_MODES:
-        raise ValueError(
-            f"the production host's HA_CODE_TRACE must be one of "
-            f"{sorted(TRACE_MODES)}, got {mode!r}")
-    return str(mode)
-
-
-def _load_release_env() -> str:
-    """Load credentials, then return the deployment's trace provider."""
+def _load_credentials() -> None:
+    """Load the local release credentials without overriding the host."""
     load_dotenv(ROOT / ".env", override=False)
-    return _trace_mode()
 
 
-def _child_env(mode: str) -> dict[str, str]:
-    env = os.environ.copy()
-    env["HA_CODE_TRACE"] = mode
-    return env
-
-
-def _run(command: list[str], *, mode: str,
-         env: dict[str, str] | None = None) -> None:
+def _run(command: list[str], env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(command), flush=True)
-    child = _child_env(mode)
+    child = os.environ.copy()
     if env is not None:
         child.update(env)
     subprocess.run(command, cwd=ROOT, env=child, check=True)
@@ -89,7 +65,7 @@ def _cache_dir(env_name: str, default: str) -> pathlib.Path:
 
 def prepare(workers: int) -> None:
     """Warm and publish SOL, Gallery and Scaling from this exact checkout."""
-    mode = _load_release_env()
+    _load_credentials()
     home = pathlib.Path.home() / ".cache" / "huggingarch"
     # The workstation's home cache is NFS; a full Scaling warm writes one
     # model-level answer per model plus its local projections, and that I/O
@@ -102,14 +78,14 @@ def prepare(workers: int) -> None:
     sweep = local_sweep
 
     _run([sys.executable, "-m", "backend.warm_caches",
-          "--workers", str(workers), "--nice", "0"], mode=mode,
+          "--workers", str(workers), "--nice", "0"],
          env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
     _run([sys.executable, "scripts/publish_sol_pool.py",
-          "--pool-dir", str(sol)], mode=mode)
+          "--pool-dir", str(sol)])
     _run([sys.executable, "scripts/publish_gallery_cache.py",
-          "--cache-dir", str(gallery)], mode=mode)
+          "--cache-dir", str(gallery)])
     _run([sys.executable, "scripts/publish_sweep_cache.py",
-          "--cache-dir", str(sweep)], mode=mode)
+          "--cache-dir", str(sweep)])
     verify()
     # Last, and only for this box's disk: `publish` already ships the live
     # bundles alone (`ServingLawPool.liveKeys`), so pruning is no part of
@@ -118,14 +94,12 @@ def prepare(workers: int) -> None:
     # the way to publishing a pool this warm had not finished (`warm_caches`
     # exits 0 when any model succeeded), with nothing between.
     _run([sys.executable, "scripts/prune_sol_pool.py",
-          "--pool-dir", str(sol)], mode=mode)
+          "--pool-dir", str(sol)])
 
 
 def verify() -> None:
     """Every layer this deployment pulls has an index for its cache version."""
-    mode = _load_release_env()
-    # Imports below install the provider at import time; the environment is
-    # already set, so they and the children above compute the same version.
+    _load_credentials()
     from backend.fingerprint import cache_engine_version
     from backend.gallery_cache_artifact import GALLERY_CACHE
     from backend.inference.sol_data import walkRecordSchema
@@ -149,7 +123,7 @@ def verify() -> None:
             30.0, request)
         if selected is None:
             raise RuntimeError(
-                f"{label} has no {mode} artifact index for {prefix}/{engine}")
+                f"{label} has no artifact index for {prefix}/{engine}")
         parts = "" if not selected.parts else f" ({len(selected.parts)} parts)"
         print(f"RELEASE INDEX {label}: {selected.path}{parts}", flush=True)
 
@@ -224,6 +198,7 @@ def _wait_for_release_workflow(
 def promote(timeout_minutes: int) -> None:
     """Publish ``HEAD`` through the repository's tests -> release gate, then
     wait for the host to serve it."""
+    _load_credentials()
     verify()
     subprocess.run(["git", "fetch", "origin"], cwd=ROOT, check=True)
     if _git("status", "--porcelain"):
@@ -234,8 +209,7 @@ def promote(timeout_minutes: int) -> None:
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", remote, head],
             cwd=ROOT, check=True)
-        _run(["git", "push", "origin", "HEAD:main"],
-             mode=_trace_mode())
+        _run(["git", "push", "origin", "HEAD:main"])
     _wait_for_release_workflow(head, timeout_minutes=timeout_minutes)
     # The host pulls main after the gate; the smoke waits for it to serve
     # this commit's engine.
@@ -244,13 +218,13 @@ def promote(timeout_minutes: int) -> None:
 
 def smoke(base_url: str) -> None:
     """The content smoke the host's deployer runs, against ``base_url``."""
-    mode = _load_release_env()
+    _load_credentials()
     from backend.fingerprint import engine_version
     _run([
         sys.executable, "tools/post_deploy_smoke.py", base_url,
         "--expect-version", engine_version(),
         "--version-wait", "900", "--gallery-wait", "600",
-    ], mode=mode)
+    ])
 
 
 def main(argv: list[str] | None = None) -> int:
