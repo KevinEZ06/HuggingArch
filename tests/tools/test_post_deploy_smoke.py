@@ -288,10 +288,10 @@ def test_a_transport_failure_is_asked_once_more_and_an_http_status_is_not(monkey
     from tools.post_deploy_smoke import Client
     c = Client("https://example.test")
     answers = [(None, None), (200, {"ok": True})]
-    monkeypatch.setattr(c, "_call_once", lambda *_a: answers.pop(0))
-    assert c.call("/x") == (200, {"ok": True})
+    monkeypatch.setattr(c, "_request", lambda *_a: answers.pop(0))
+    assert c.call_once("/x") == (200, {"ok": True})
     answers[:] = [(502, None), (200, {"ok": True})]
-    assert c.call("/x") == (502, None)
+    assert c.call_once("/x") == (502, None)
 
 
 class _Scripted:
@@ -307,40 +307,65 @@ class _Scripted:
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
 
+def _client(monkeypatch, answers: dict, *, ready: bool = True):
+    """A real Client whose single requests are scripted, so the waiting under
+    test is the one every check goes through."""
+    from tools.post_deploy_smoke import Client
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    c = Client("https://example.test", out=lambda _s: None)
+    c.ready_by = time.time() + (600 if ready else -1)
+    scripted = _Scripted(answers)
+    monkeypatch.setattr(c, "_request", lambda path, body, timeout: scripted.call(path))
+    return c, scripted
+
+
 def test_a_starting_deployment_is_not_a_verdict(monkeypatch):
     """The 2026-12-06 deploy: seconds after the roll the frontier had not
-    answered yet (no answer, then 503, then 200 with no models while its
-    cache filled). Each was read as a verdict — `answered 200 (got None)`,
-    `has models (0)` — on a deployment that served normally minutes later."""
-    from tools.post_deploy_smoke import answered
-    monkeypatch.setattr("time.sleep", lambda _s: None)
-    rep = Report(out=lambda _s: None)
-    c = _Scripted({"/gallery/frontier": [
+    answered yet (no answer, then still_computing, then a gateway 502). Each
+    was read as a verdict — `answered 200 (got None)` — on a deployment that
+    served normally minutes later."""
+    c, scripted = _client(monkeypatch, {"/gallery/frontier": [
         (None, None),
         (503, {"reason": "still_computing", "retry_after_s": 2}),
-        (200, {"models": []}),
+        (503, None),                       # an edge's own 503, unexplained
         (502, None),
         (200, _frontier(True)),
     ]})
-    status, body = answered(c, "/gallery/frontier", deadline=time.time() + 600,
-                            rep=rep, label="frontier")
+    status, body = c.call("/gallery/frontier")
     assert status == 200 and len(body["models"]) == 2
-    assert len(c.asked) == 5
-    assert rep.fails == []
+    # Every scripted answer was used: the transport failure is asked again at
+    # once (`call_once`), the pending ones after a wait.
+    assert len(scripted.asked) == 5
+
+
+def test_a_503_the_server_explains_otherwise_is_a_verdict(monkeypatch):
+    """`compute_unavailable` is no pool to run on — a defect of this
+    release, not a release still starting. Waiting it out would hide it for
+    the whole budget and then report it as the lake's."""
+    c, _scripted = _client(monkeypatch, {"/x": [
+        (503, {"reason": "compute_unavailable"}), (200, {"ok": True})]})
+    assert c.call("/x")[0] == 503
 
 
 def test_past_the_deadline_the_last_answer_is_the_verdict(monkeypatch):
     """A release that never gets ready is red: waiting must not become a
     deployment that cannot fail."""
-    from tools.post_deploy_smoke import answered
-    monkeypatch.setattr("time.sleep", lambda _s: None)
+    c, _scripted = _client(monkeypatch, {"/gallery/frontier": [
+        (503, {"reason": "still_computing"})]}, ready=False)
     rep = Report(out=lambda _s: None)
-    c = _Scripted({"/gallery/frontier": [(503, {"reason": "still_computing"})]})
-    status, _body = answered(c, "/gallery/frontier", deadline=time.time() - 1,
-                             rep=rep, label="frontier")
+    status, _body = c.call("/gallery/frontier")
     assert status == 503
     check_frontier(rep, "H100-SXM", status, None, lake_serving=True, lake_gpus=[])
     assert any("answered 200 (got 503)" in f for f in rep.fails)
+
+
+def test_a_timed_revisit_is_not_waited_out(monkeypatch):
+    """The revisit check times one request; waiting out a pending answer
+    would time the wait and call a slow deployment fast."""
+    c, scripted = _client(monkeypatch, {"/gallery/frontier": [
+        (503, {"reason": "still_computing"}), (200, _frontier(True))]})
+    assert c.call_once("/gallery/frontier")[0] == 503
+    assert len(scripted.asked) == 1
 
 
 def test_browse_answering_nothing_is_not_a_try_the_smoke_spends(monkeypatch):
@@ -359,6 +384,6 @@ def test_browse_answering_nothing_is_not_a_try_the_smoke_spends(monkeypatch):
         "/api/bench/browse?view=rows&source=shared&page_size=1&key=": [(None, None)],
         "/inference/estimate": [(200, est)],
     })
-    run_estimate(rep, c, ["H100-SXM"], 30.0)
+    run_estimate(rep, c, ["H100-SXM"])
     assert [f for f in rep.fails if "0 answered tries" in f], rep.fails
     assert any("not a try" in n for n in notes), notes

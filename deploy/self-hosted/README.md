@@ -14,7 +14,7 @@ What is where:
 | | |
 |---|---|
 | Image | `Dockerfile` (shared with Fly) |
-| Machine-independent runtime config (release cache identity and locations, artifact source, rate limits) | `runtime.env` — also what `scripts/release_warm.py` publishes under |
+| Machine-independent runtime config (release cache identity and locations, artifact source, rate limits) | `runtime.env` — also what `scripts/release.py` publishes under |
 | This host's volume, sizing, edge, machine id | `docker-compose.yml` |
 | Secrets | the `huggingarch-secrets` volume in the VM (template `env.example`) |
 | Build + restart + content smoke | `deploy.sh` |
@@ -37,12 +37,21 @@ What is where:
    release is published before the push (`scripts/release.py`): a release
    whose SOL / Gallery / Scaling artifacts are missing boots cold and
    computes every view on request, which is hours of 503 on the public site.
-   `HA_ALLOW_COLD=1 deploy/self-hosted/deploy.sh` rolls one anyway.
-4. A smoke the new release fails puts the image that was serving back
-   (`deploy.sh`, `rolled back to <image>` in the log), so what serves is the
-   last release that passed its smoke; on the very first deploy there is
-   nothing to put back and the log says so. A failed deploy is not retried
-   on its own. Logs: `docker logs -f huggingarch-deployer-deployer-1`.
+   To roll one anyway, set `HA_ALLOW_COLD=1` in the deployer's environment
+   (`deployer.compose.yml`) and run `autodeploy deploy` — `deploy.sh` by hand
+   also needs the route the deployer passes (`HA_EGRESS_HOST`,
+   `HA_EGRESS_PORT`), and an unreadable artifact index is never waived: it
+   says nothing about the release.
+4. Any failure once the stack is rolled — the roll itself, the smoke on
+   either URL — puts the image that was serving back (`deploy.sh`, `rolled
+   back to <image>` in the log) and smokes it, so the log says whether what
+   serves now answers. It restores the IMAGE, not state the failed release
+   may have written. On the very first deploy there is nothing to put back
+   and the log says so. What runs before the roll (the artifact check, the
+   engine hash) fails without touching what serves. A failed deploy is not
+   retried on its own; a host that cannot say what serves, or has no bridge
+   address for the route, rolls nothing and is retried.
+   Logs: `docker logs -f huggingarch-deployer-deployer-1`.
 
 ## One-time setup
 

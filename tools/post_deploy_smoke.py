@@ -38,11 +38,16 @@ none of them could fail. This smoke asserts content instead:
 
 A deployment that has just rolled is not wrong, it is starting: the lake
 restores, the pools compute their first answers. "Not an answer yet" is one
-notion here (`pending`) and every check waits on it until the deadline
-(`--gallery-wait`) instead of reading it as a verdict — no answer at all, an
-edge gateway error, a pool still computing, a frontier with no models. Past
-the deadline the last answer IS the verdict, so a release that never gets
-there is still red.
+notion here (`pending`: no answer at all, an edge gateway status, or the
+server's own `still_computing`) and `Client` waits it out — once, against
+one clock, set when the new engine answers and bounded by `--gallery-wait`.
+Every check goes through it, so a check cannot be written that reads a
+starting deployment as a verdict; `call_once` is the explicit exception, for
+timing a revisit. Past the deadline the last answer IS the verdict, so a
+release that never gets there is still red.
+
+A 503 the server explains as anything else (`compute_unavailable`: no pool
+to run on) is NOT pending — it is a verdict about this release.
 
 Nothing about the corpus is hard-coded: the model, GPU and batch come from
 browse. Standard library only (runs on a bare CI runner); urllib honours
@@ -179,30 +184,23 @@ def _kernel_bench(health: Any) -> dict:
     return kb if isinstance(kb, dict) else {}
 
 
+#: The only reason a 503 is a deployment still starting rather than a
+#: verdict about it (`backend/api/offload.py`: the other, `compute_unavailable`,
+#: is no pool to run on).
+STARTING = "still_computing"
+
+
 def pending(status: Optional[int], body: Any) -> bool:
     """Whether this answer says "not yet" rather than anything about the
     release: no answer at all (the port is there but nothing replies in
-    time), an edge or app gateway status, a pool still computing, or a
-    frontier that answered with no models while its cache fills."""
-    if status is None or status in (502, 503, 504):
+    time), a gateway status, or a 503 the server explains as `still_computing`
+    — or does not explain, which an edge's own 503 does not."""
+    if status is None or status in (502, 504):
         return True
-    return status == 200 and isinstance(body, dict) and "models" in body \
-        and not body.get("models")
-
-
-def answered(c: "Client", path: str, body: Optional[dict] = None, *,
-             deadline: float, rep: Report, label: str, timeout: float = 120) -> tuple:
-    """The answer to judge: polled while `pending`, until the deadline."""
-    while True:
-        status, parsed = c.call(path, body, timeout=timeout)
-        if not pending(status, parsed) or time.time() >= deadline:
-            return status, parsed
-        reason = (parsed or {}).get("reason") if isinstance(parsed, dict) else None
-        after = float((parsed or {}).get("retry_after_s") or 5) if isinstance(parsed, dict) else 5
-        delay = min(max(after, 1.0), 30.0)
-        rep.note(f"{label}: not ready yet ({status}"
-                 f"{', ' + str(reason) if reason else ''}); asking again in {delay:.0f}s")
-        time.sleep(delay)
+    if status != 503:
+        return False
+    reason = body.get("reason") if isinstance(body, dict) else None
+    return reason in (None, STARTING)
 
 
 def lake_state(health: Optional[dict]) -> Optional[str]:
@@ -218,7 +216,7 @@ def check_lake(rep: Report, health: Optional[dict]) -> bool:
 
 
 def check_frontier(rep: Report, gpu: str, status: Optional[int], body: Optional[dict], *,
-                   lake_serving: bool, lake_gpus: Iterable[str]) -> None:
+                   lake_serving: bool, lake_gpus: Optional[Iterable[str]]) -> None:
     """The frontier answered, and its measured tracks are what the lake's
     state says they must be: all `reads` under a serving lake, and measured
     points drawn when the lake holds shared decode rows for `gpu`."""
@@ -242,7 +240,10 @@ def check_frontier(rep: Report, gpu: str, status: Optional[int], body: Optional[
         rep.check(bool(models) and reading == len(models),
                   f"frontier {gpu}: with the lake serving every measured track reads "
                   f"({reading}/{len(models)}; states {dict(states)})")
-    if gpu in set(lake_gpus):
+    if lake_gpus is None:
+        rep.check(False, f"frontier {gpu}: browse did not say which GPUs the lake holds "
+                         f"rows for, so measured points could not be required")
+    elif gpu in set(lake_gpus):
         rep.check(drawn > 0, f"frontier {gpu}: the lake holds shared decode rows for {gpu}, "
                              f"and some model draws measured points ({drawn}/{reading})")
     else:
@@ -270,8 +271,17 @@ def check_health(rep: Report, health: Optional[dict]) -> None:
 # HTTP.
 
 class Client:
-    def __init__(self, base: str, insecure: bool = False):
+    """Every request the smoke makes. While `ready_by` is in the future a
+    `pending` answer is waited out rather than returned, so no check can
+    read a starting deployment as a verdict; `call_once` asks exactly once."""
+
+    def __init__(self, base: str, insecure: bool = False,
+                 out: Callable[[str], None] = print):
         self.base = base.rstrip("/")
+        self.out = out
+        #: Until when this deployment may answer "not yet" (`main` sets it
+        #: once the new engine answers): one clock for the whole smoke.
+        self.ready_by: float = 0.0
         self.ctx = ssl.create_default_context()
         if insecure:
             self.ctx.check_hostname = False
@@ -279,17 +289,33 @@ class Client:
 
     def call(self, path: str, body: Optional[dict] = None,
              timeout: float = 300) -> tuple:
-        """(status, parsed JSON or None). Never raises on an HTTP status. A
-        transport failure (no status at all: a TLS reset on the way) is asked
-        once more — it is no answer from the site; a site that is down fails
-        both."""
+        """The answer to judge: `call_once`, and while it is `pending` and
+        `ready_by` has not passed, asked again."""
+        while True:
+            status, parsed = self.call_once(path, body, timeout)
+            if not pending(status, parsed) or time.time() >= self.ready_by:
+                return status, parsed
+            reason = parsed.get("reason") if isinstance(parsed, dict) else None
+            after = parsed.get("retry_after_s") if isinstance(parsed, dict) else None
+            delay = min(max(float(after or 5), 1.0), 30.0)
+            self.out(f"  {path.split('?')[0]}: not ready yet ({status}"
+                     f"{', ' + str(reason) if reason else ''}); "
+                     f"asking again in {delay:.0f}s")
+            time.sleep(delay)
+
+    def call_once(self, path: str, body: Optional[dict] = None,
+                  timeout: float = 300) -> tuple:
+        """(status, parsed JSON or None), asked once. Never raises on an HTTP
+        status. A transport failure (no status at all: a TLS reset on the way)
+        is asked once more — it is no answer from the site; a site that is
+        down fails both."""
         for _ in range(2):
-            status, parsed = self._call_once(path, body, timeout)
+            status, parsed = self._request(path, body, timeout)
             if status is not None:
                 break
         return status, parsed
 
-    def _call_once(self, path: str, body: Optional[dict], timeout: float) -> tuple:
+    def _request(self, path: str, body: Optional[dict], timeout: float) -> tuple:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(
             self.base + path, data=data, method="POST" if data else "GET",
@@ -323,7 +349,7 @@ def wait_for_version(c: Client, expect: str, wait_s: float) -> bool:
     """A rolling deploy: poll /inference/version until the new engine answers."""
     deadline = time.time() + wait_s
     while True:
-        _, body = c.call("/inference/version", timeout=60)
+        _, body = c.call_once("/inference/version", timeout=60)
         got = (body or {}).get("code_version")
         if got == expect:
             print(f"  version {got} is live", flush=True)
@@ -334,27 +360,32 @@ def wait_for_version(c: Client, expect: str, wait_s: float) -> bool:
         time.sleep(15)
 
 
-def shared_decode_gpus(c: Client) -> list:
+def shared_decode_gpus(c: Client) -> Optional[list]:
     """The GPUs the lake holds shared decode measurements for (browse's
-    `gpu` facet)."""
-    _, browse = c.call("/api/bench/browse?view=rows&source=shared&phase=decode&page_size=1",
-                       timeout=120)
-    return list(((browse or {}).get("facets") or {}).get("gpu") or [])
+    `gpu` facet); None when browse did not answer — an unanswered browse
+    once passed as "the lake holds rows for no GPU", which also let the
+    frontier's measured-points check through."""
+    status, browse = c.call("/api/bench/browse?view=rows&source=shared&phase=decode&page_size=1",
+                            timeout=120)
+    if status != 200 or not isinstance(browse, dict):
+        return None            # not an empty corpus: no answer about the corpus
+    return list((browse.get("facets") or {}).get("gpu") or [])
 
 
 def wait_for_lake(c: Client, wait_s: float) -> Optional[dict]:
     """`/health`, polled until the lake serves or `wait_s` passes."""
     deadline = time.time() + wait_s
     while True:
-        _, health = c.call("/health", timeout=60)
+        _, health = c.call_once("/health", timeout=60)
         if lake_state(health) == "serving" or time.time() > deadline:
             return health
         print(f"  lake {lake_state(health)}, waiting for it to serve", flush=True)
         time.sleep(15)
 
 
-def run_estimate(rep: Report, c: Client, gpus: list, wait_s: float) -> None:
-    if not rep.check(bool(gpus), "browse lists GPUs with shared decode measurements"):
+def run_estimate(rep: Report, c: Client, gpus: Optional[list]) -> None:
+    if not rep.check(bool(gpus), "browse lists GPUs with shared decode measurements "
+                                 f"(answered {gpus if gpus is not None else 'nothing'})"):
         return
     rows: list = []
     for gpu in gpus:
@@ -364,15 +395,13 @@ def run_estimate(rep: Report, c: Client, gpus: list, wait_s: float) -> None:
     groups = candidate_groups(rows)
     rep.note(f"browse: {len(rows)} shared decode rows, "
              f"{len(groups)} (model, gpu, parallel, B, K) groups")
-    deadline = time.time() + wait_s
     tried = 0
     for group, _n in groups:
-        if tried >= MAX_ESTIMATE_TRIES or time.time() >= deadline:
+        if tried >= MAX_ESTIMATE_TRIES:
             break
         model, gpu, parallel, b, k = group
         label = f"estimate {model} @{gpu} {parallel or 'tp1'} B={b} K={k}"
-        status, est = answered(c, "/inference/estimate", estimate_request(group),
-                               deadline=deadline, rep=rep, label=label)
+        status, est = c.call("/inference/estimate", estimate_request(group))
         if status != 200 or not est:
             rep.note(f"{label}: {status}, trying the next group")
             continue
@@ -391,7 +420,7 @@ def run_estimate(rep: Report, c: Client, gpus: list, wait_s: float) -> None:
         rep.note(f"{label}: the lake holds none of its {len(keys)} priced keys, next group")
     rep.check(False, f"no estimate priced a key the shared lake holds in {tried} "
                      f"answered tries" + ("" if tried else
-                     f" (nothing the lake could be asked about answered in {wait_s:.0f}s)"))
+                     " (nothing the lake could be asked about answered at all)"))
 
 
 def lake_holds(c: Client, keys: dict) -> dict:
@@ -425,22 +454,23 @@ def page_frontier_path(landing_gpu: str, defaults: dict) -> str:
     return "/gallery/frontier?" + urllib.parse.urlencode(query)
 
 
-def run_gallery(rep: Report, c: Client, wait_s: float, *, lake_serving: bool,
-                lake_gpus: list) -> None:
+def run_gallery(rep: Report, c: Client, *, lake_serving: bool,
+                lake_gpus: Optional[list]) -> None:
     landing = json.loads(GALLERY_AXES.read_text())["landing_gpu"]
-    _, defaults = answered(c, "/inference/defaults", deadline=time.time() + wait_s,
-                           rep=rep, label="/inference/defaults", timeout=60)
-    if not rep.check(isinstance(defaults, dict), "/inference/defaults answered"):
+    status, defaults = c.call("/inference/defaults", timeout=60)
+    # The floors below are the page's request: without them this check would
+    # pass while asking for another one.
+    if not rep.check(status == 200 and isinstance(defaults, dict),
+                     f"/inference/defaults answered (got {status})"):
         return
     path = page_frontier_path(landing, defaults)
     rep.note(f"frontier request (as the page sends it): {path}")
-    status, body = answered(c, path, deadline=time.time() + wait_s, rep=rep,
-                            label=f"frontier {landing}")
+    status, body = c.call(path, timeout=120)
     check_frontier(rep, landing, status, body, lake_serving=lake_serving, lake_gpus=lake_gpus)
     if status != 200:
         return
     t0 = time.time()
-    status, _ = c.call(path, timeout=60)
+    status, _ = c.call_once(path, timeout=60)   # timed: waiting would time the wait
     check_revisit(rep, landing, status, time.time() - t0)
 
 
@@ -456,18 +486,21 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--insecure", action="store_true", help="skip TLS verification")
     a = ap.parse_args(argv)
     rep = Report(out=lambda s: print(s, flush=True))
-    c = Client(a.base_url, a.insecure)
+    c = Client(a.base_url, a.insecure, out=rep.out)
     if a.expect_version and not rep.check(
             wait_for_version(c, a.expect_version, a.version_wait),
             f"deployed engine {a.expect_version} answers /inference/version"):
         return _summary(rep)
+    # From here the deployment is the new engine's, and it may still be
+    # starting: one clock for every "not yet" answer the smoke waits out.
+    c.ready_by = time.time() + a.gallery_wait
     lake_serving = check_lake(rep, wait_for_lake(c, a.gallery_wait))
     gpus = shared_decode_gpus(c)
     # The landing frontier is the product's first request and the warmest
     # cache after a restart.  Waiting for it also lets the estimate pool leave
     # its boot-time still_computing state before the estimate probe runs.
-    run_gallery(rep, c, a.gallery_wait, lake_serving=lake_serving, lake_gpus=gpus)
-    run_estimate(rep, c, gpus, a.gallery_wait)
+    run_gallery(rep, c, lake_serving=lake_serving, lake_gpus=gpus)
+    run_estimate(rep, c, gpus)
     _, health = c.call("/health", timeout=60)
     check_health(rep, health)
     return _summary(rep)

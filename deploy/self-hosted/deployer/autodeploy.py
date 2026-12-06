@@ -445,12 +445,7 @@ class Deployer:
 
     # ---- doing it
 
-    def deploy(self, sha: str) -> bool:
-        host = route_host()
-        if host is None:
-            log(f"NO {BRIDGE} ADDRESS: the app's containers and its build would have no "
-                f"way out; not rolling {sha[:12]}")
-            return False
+    def deploy(self, sha: str, host: str) -> bool:
         git = ["git", "-C", str(self.checkout)]
         net = dict(os.environ, **self.route)
         if not (self.checkout / ".git").exists():
@@ -492,9 +487,17 @@ class Deployer:
         if gate != "passed":
             self._announce(sha, f"release gate {gate}")
             return f"gate-{gate}"
+        host = route_host()
+        if host is None:
+            # This host, not this commit: nothing about `sha` failed, so it
+            # is not recorded failed (which is never retried on its own) —
+            # the next pass tries again.
+            self._announce(sha, f"NO {BRIDGE} ADDRESS: the app's containers and its build "
+                                f"would have no way out; not rolling")
+            return "no-route"
         log(f"{sha[:12]}: release gate passed; deploying")
         self.ensure_egress()
-        if self.deploy(sha):
+        if self.deploy(sha, host):
             self.record(deployed=sha)
             log(f"{sha[:12]}: deployed")
             return "deployed"

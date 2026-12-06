@@ -249,13 +249,19 @@ def test_the_deployer_passes_the_route_address_it_reads_off_the_bridge(world, de
     assert env["HA_EGRESS_PORT"] == "3128"
 
 
-def test_without_a_bridge_address_nothing_is_rolled(world, deployer):
-    """A build and an app pointed at a route they cannot reach serve nothing;
-    the release that runs keeps running."""
+def test_without_a_bridge_address_nothing_is_rolled_and_the_commit_is_not_blamed(world,
+                                                                                 deployer):
+    """A build and an app pointed at a route they cannot reach serve nothing,
+    so nothing is rolled — but this host is what is wrong, not the commit: a
+    commit recorded failed is never retried on its own, and a bridge that
+    comes back would leave a good head undeployed until an operator noticed."""
     world.bridge = None
     world.gates[A] = ("completed", "success")
-    assert deployer.step() == "deploy-failed"
+    assert deployer.step() == "no-route"
     assert world.deployed == []
+    assert deployer.state() == {}                               # not blamed
+    world.bridge = "172.17.0.1"
+    assert deployer.step() == "deployed"
 
 
 def test_the_route_outlives_the_app_stack_and_shares_the_deployers_port():
@@ -275,7 +281,10 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     stub.mkdir()
     (stub / "docker").write_text(
         "#!/bin/sh\n"
-        'case "$*" in *"config --services"*) printf "app\\ntunnel\\n"; exit 0;; esac\n'
+        'case "$*" in\n'
+        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
+        '  *"ps -q app"*) exit 0;;\n'          # nothing running: the first deploy
+        "esac\n"
         'echo "$HA_NO_PROXY|$*" >> "$RECORD"; exit 1\n')
     (stub / "docker").chmod(0o755)
     secrets = tmp_path / "prod.env"
@@ -310,29 +319,34 @@ def test_the_deployer_runs_under_an_init_that_reaps_orphans():
     assert compose["services"]["deployer"].get("init") is True
 
 
-def _deploy_sh_host(tmp_path, *, smoke_fails: bool, running: bool):
+def _deploy_sh_host(tmp_path, *, smoke_fails: bool = False, running: bool = True,
+                    layers: int = 0, engine_fails: bool = False, allow_cold: bool = False,
+                    first_roll_fails: bool = False, prune_fails: bool = False):
     """deploy.sh end to end against stubs: a docker that answers
-    `config --services`, `ps -q` and `inspect`, and a smoke that passes or
-    fails. Returns the recorded docker command lines."""
+    `config --services`, `ps -q`, `inspect` and the two `compose run` steps
+    (`layers` is what the artifact check exits with, `engine_fails` the
+    engine read, `first_roll_fails` the first `up -d`, `prune_fails` the
+    image prune), and a smoke that
+    passes or fails. Returns the process and the recorded docker command
+    lines."""
     stub = tmp_path / "bin"
-    stub.mkdir()
+    stub.mkdir(exist_ok=True)
     (stub / "docker").write_text(
         "#!/bin/sh\n"
+        'echo "$*" >> "$RECORD"\n'
         'case "$*" in\n'
         '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
-        f'  *"ps -q app"*) {"printf old-container"} ; exit 0;;\n'
+        + ('  *"ps -q app"*) printf "old-container"; exit 0;;\n' if running else
+           '  *"ps -q app"*) exit 0;;\n')
+        + '  *"image inspect"*) printf "sha256:newimage"; exit 0;;\n'
         '  *inspect*) printf "sha256:oldimage"; exit 0;;\n'
-        '  *"entrypoint python app"*) printf "engine0"; exit 0;;\n'
-        "esac\n"
-        'echo "$*" >> "$RECORD"; exit 0\n'
-        if running else
-        "#!/bin/sh\n"
-        'case "$*" in\n'
-        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
-        '  *"ps -q app"*) exit 0;;\n'
-        '  *"entrypoint python app"*) printf "engine0"; exit 0;;\n'
-        "esac\n"
-        'echo "$*" >> "$RECORD"; exit 0\n')
+        f'  *release_layers*) exit {layers};;\n'
+        f'  *engine_version*) printf "engine0"; exit {1 if engine_fails else 0};;\n'
+        + ('  *"up -d"*) [ -f "$RECORD.rolled" ] && exit 0; '
+           ': > "$RECORD.rolled"; exit 1;;\n' if first_roll_fails else "")
+        + ('  *"image prune"*) exit 1;;\n' if prune_fails else "")
+        + "esac\n"
+        "exit 0\n")
     (stub / "docker").chmod(0o755)
     (stub / "python3").write_text(
         "#!/bin/sh\n"
@@ -344,32 +358,135 @@ def _deploy_sh_host(tmp_path, *, smoke_fails: bool, running: bool):
     secrets.write_text("HA_PUBLIC_URL=https://example.test\n")
     record = tmp_path / "record"
     record.write_text("")
+    environment = {
+        "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
+        "HA_EGRESS_HOST": "172.17.0.1", "HA_EGRESS_PORT": "3128",
+        "HA_PUBLIC_URL": "https://example.test", "RECORD": str(record)}
+    if allow_cold:
+        environment["HA_ALLOW_COLD"] = "1"
+    done = subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT,
+                          env=environment, capture_output=True, text=True, check=False)
+    return done, record.read_text().splitlines()
+
+
+def _rolled(lines: list) -> bool:
+    return any(line.endswith("up -d") for line in lines)
+
+
+def test_a_release_whose_artifacts_are_not_published_is_not_rolled(tmp_path):
+    """The gate of the 2b1dbe7f deploy: a release that pulls no artifact
+    boots cold and computes every view on request, so nothing is rolled and
+    what serves keeps serving."""
+    done, lines = _deploy_sh_host(tmp_path, layers=2)
+    assert done.returncode == 1
+    assert not _rolled(lines), lines
+    assert "not rolling" in done.stderr
+    assert "smoke" not in "\n".join(lines)
+
+
+def test_allowing_a_cold_roll_does_not_waive_unreadable_indexes(tmp_path):
+    """2 is "this layer has none", which an operator may waive; 1 is "the
+    indexes could not be read" — no credentials, or no way out of the
+    container through the route — which says nothing about the release."""
+    done, lines = _deploy_sh_host(tmp_path, layers=2, allow_cold=True)
+    assert done.returncode == 0 and _rolled(lines)
+    done, lines = _deploy_sh_host(tmp_path, layers=1, allow_cold=True)
+    assert done.returncode == 1 and not _rolled(lines)
+
+
+def test_a_partial_roll_puts_the_image_back_as_a_failed_smoke_does(tmp_path):
+    """Everything that fails once the stack is rolled puts the previous
+    image back, not only a failed smoke — `up -d` can recreate the app and
+    then fail on another service, which used to exit straight past the
+    roll-back and leave an unsmoked release serving."""
+    done, lines = _deploy_sh_host(tmp_path, first_roll_fails=True)
+    assert done.returncode == 1
+    assert "tag sha256:oldimage huggingarch:local" in lines, lines
+    assert "putting sha256:oldimage back" in done.stderr
+    # The release's own smoke never ran (the roll did not finish); the one
+    # recorded is the roll-back's own check that what serves now answers.
+    assert [line for line in lines if line.startswith("smoke ")] == [
+        "smoke tools/post_deploy_smoke.py http://127.0.0.1:8000 --gallery-wait 120"], lines
+
+
+def test_nothing_unsmoked_is_rolled(tmp_path):
+    """What can fail is asked before the roll, not after: the artifact check
+    and the engine read run against a container of the new image while the
+    previous release still serves."""
+    done, lines = _deploy_sh_host(tmp_path, engine_fails=True)
+    assert done.returncode == 1
+    assert not _rolled(lines), lines                # nothing was rolled at all
+    steps = [i for i, line in enumerate(lines)
+             if "release_layers" in line or "engine_version" in line
+             or line.endswith("up -d")]
+    done, lines = _deploy_sh_host(tmp_path)
+    order = [("layers" if "release_layers" in line else
+              "engine" if "engine_version" in line else "roll")
+             for line in lines
+             if "release_layers" in line or "engine_version" in line
+             or line.endswith("up -d")]
+    assert order == ["layers", "engine", "roll"], (order, steps)
+
+
+def test_housekeeping_after_the_smoke_is_not_a_failed_deploy(tmp_path):
+    """The image prune runs after the release is accepted; a failure there
+    used to be reported as DEPLOY FAILED while the new release served — and
+    must not put a release that passed its smoke back."""
+    done, lines = _deploy_sh_host(tmp_path, prune_fails=True)
+    assert done.returncode == 0
+    assert [line for line in lines if line.startswith("tag ")] == []
+    assert "prune failed" in done.stderr
+
+
+def test_a_host_that_cannot_say_what_serves_does_not_roll(tmp_path):
+    """Reading the serving image is what makes the roll undoable. "Nothing
+    is running" and "cannot tell" must not be the same state, or a failed
+    smoke leaves the failed release serving."""
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "docker").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
+        '  *"ps -q app"*) echo "cannot connect to the daemon" >&2; exit 1;;\n'
+        "esac\n"
+        'echo "$*" >> "$RECORD"; exit 0\n')
+    (stub / "docker").chmod(0o755)
+    record = tmp_path / "record"
+    record.write_text("")
+    secrets = tmp_path / "prod.env"
+    secrets.write_text("")
     done = subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
         "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
         "HA_EGRESS_HOST": "172.17.0.1", "HA_EGRESS_PORT": "3128",
-        "HA_PUBLIC_URL": "https://example.test",
         "RECORD": str(record)}, capture_output=True, text=True, check=False)
-    return done, record.read_text().splitlines()
+    assert done.returncode == 1
+    assert "cannot say what serves" in done.stderr
+    assert not _rolled(record.read_text().splitlines())
 
 
 def test_a_release_that_fails_its_smoke_does_not_keep_serving(tmp_path):
     """deploy.sh rolls first and smokes after, so a failed smoke must put
     the image that was serving back: three deploys were recorded DEPLOY
     FAILED while the release that failed its smoke served (2026-12-06)."""
-    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True, running=True)
+    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True)
     assert done.returncode == 1
     tag = [line for line in lines if line.startswith("tag ")]
     assert tag == ["tag sha256:oldimage huggingarch:local"], lines
-    # Put back after the smoke, and the stack rolled again onto it.
-    assert lines.index("tag sha256:oldimage huggingarch:local") > \
-        max(i for i, line in enumerate(lines) if line.startswith("smoke "))
-    assert lines[-1].endswith("up -d"), lines
+    # Put back after the smoke it failed, and the stack rolled again onto it.
+    smoked = [i for i, line in enumerate(lines) if line.startswith("smoke ")]
+    tagged = lines.index("tag sha256:oldimage huggingarch:local")
+    assert tagged > min(smoked), lines
     assert "rolled back to sha256:oldimage" in done.stderr
+    # And the release put back is smoked too: the roll-back restores the
+    # image, not the state the failed release may have written.
+    assert max(smoked) > tagged, lines
+    assert "DOES NOT PASS ITS SMOKE" in done.stderr
     assert "prune" not in "\n".join(lines)          # the bad image is not what to keep
 
 
 def test_a_passing_smoke_keeps_the_new_release(tmp_path):
-    done, lines = _deploy_sh_host(tmp_path, smoke_fails=False, running=True)
+    done, lines = _deploy_sh_host(tmp_path)
     assert done.returncode == 0
     assert [line for line in lines if line.startswith("tag ")] == []
     assert len([line for line in lines if line.startswith("smoke ")]) == 2   # loopback, public

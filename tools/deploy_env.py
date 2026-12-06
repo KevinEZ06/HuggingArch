@@ -3,7 +3,7 @@
 `environment:`. Values compose interpolates from the host's secrets file
 (`${...}`) are the machine's, not declared here, and are left out.
 
-Read by scripts/release_warm.py (it warms and publishes the release artifacts
+Read by scripts/release.py (it warms and publishes the release artifacts
 under this environment) and tests/meta/test_volume_dirs.py (the volume gate);
 `root` is the checkout whose files are read, so a release reads its own ref."""
 from __future__ import annotations
