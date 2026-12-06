@@ -187,7 +187,7 @@ _SEQS = [4096, 32768]
 # without a single number moving.
 _EXACT_KEYS = ("max_batch", "max_batch_total", "max_tokens",
                "max_prefill_batch", "kv_shard_divisor",
-               "kv_replication_factor")
+               "kv_replication_factor", "prefill_batch", "decode_batch")
 _REL_KEYS = ("weight_per_rank", "prefill_t_sol", "decode_t_sol",
              "perop_pre_tmin_sum", "perop_dec_tmin_sum",
              "act_peak_per_rank")
@@ -261,6 +261,16 @@ def _measure(snapshot: str, gpu: str, precision: dict, parallel: dict,
         # starts — shows up here rather than in nothing.
         "kv_shard_divisor": (r.get("kv_cache") or {}).get("shard_divisor"),
         "kv_replication_factor": r.get("kv_replication_factor"),
+        # The batch each phase was PRICED at, beside the time it was priced
+        # to. `max_batch` is the ceiling and the `max` point is the largest
+        # power-of-two rung at or below it (`capacity.max_batch_rung`), so
+        # the two are different numbers on purpose — DeepSeek-V3@32768 is a
+        # ceiling of 35 priced at 32 — and a t_sol with neither beside it
+        # moves for two indistinguishable reasons: the workload got cheaper,
+        # or the batch it is quoted at changed. 404ac0f7b changed the second
+        # and this golden could only report the product.
+        "prefill_batch": pre.get("batch"),
+        "decode_batch": dec.get("batch"),
         "prefill_t_sol": float(pre.get("t_sol_s") or 0.0),
         "decode_t_sol": float(dec.get("t_sol_s") or 0.0),
         "perop_pre_tmin_sum": _tmin_sum(r.get("per_op_timing")),
