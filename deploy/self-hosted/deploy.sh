@@ -49,6 +49,15 @@ put_back() {
   fi
 }
 "${compose[@]}" build app
+# Before rolling: this engine's release artifacts must be published
+# (`backend.release_layers`). A release that pulls none boots cold and
+# computes every view on request — the public Gallery and Scaling answered
+# 503 for hours after one shipped unpublished — and rolling it is worse than
+# keeping what serves. HA_ALLOW_COLD=1 rolls anyway.
+if [ "${HA_ALLOW_COLD:-0}" != 1 ]; then
+  "${compose[@]}" run --rm --no-deps --entrypoint python app \
+    -m backend.release_layers check
+fi
 "${compose[@]}" up -d
 # The engine hash the new image serves, read inside it (no host Python env).
 engine="$("${compose[@]}" run --rm --no-deps --entrypoint python app \

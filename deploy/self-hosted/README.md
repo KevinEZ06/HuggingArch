@@ -30,8 +30,14 @@ What is where:
    for the head's `release-gate` check run, and waits while it is pending
    (asking again every 2 minutes).
 3. Passed: it checks the commit out in its own clone and runs `deploy.sh`
-   (build, roll, smoke on the loopback port and on `HA_PUBLIC_URL`). Failed:
+   (build, check that this engine's release artifacts are published, roll,
+   smoke on the loopback port and on `HA_PUBLIC_URL`). Failed:
    the commit is never deployed; the next head is.
+   The artifact check (`python -m backend.release_layers check`) is why the
+   release is published before the push (`scripts/release.py`): a release
+   whose SOL / Gallery / Scaling artifacts are missing boots cold and
+   computes every view on request, which is hours of 503 on the public site.
+   `HA_ALLOW_COLD=1 deploy/self-hosted/deploy.sh` rolls one anyway.
 4. A smoke the new release fails puts the image that was serving back
    (`deploy.sh`, `rolled back to <image>` in the log), so what serves is the
    last release that passed its smoke; on the very first deploy there is

@@ -101,31 +101,18 @@ def verify() -> None:
     """Every layer this deployment pulls has an index for its cache version."""
     _load_credentials()
     from backend.fingerprint import cache_engine_version
-    from backend.gallery_cache_artifact import GALLERY_CACHE
-    from backend.inference.sol_data import walkRecordSchema
-    from backend.release_artifacts import (
-        artifact_to_pull, bucket, request)
-    from backend.supabase_env import configured, service_role
-    from backend.sweep_cache_artifact import SWEEP_CACHE
+    # The layers a deployment pulls are declared in one place
+    # (`backend.release_layers`): the container's entrypoint pulls them, and
+    # the self-hosted deploy refuses to roll a release without them.
+    from backend.release_layers import published
 
-    if not configured():
-        raise RuntimeError("Supabase is not configured; cannot publish")
     engine = cache_engine_version()
-    base, key = service_role()
-    layers = (
-        ("SOL", walkRecordSchema),
-        ("Gallery", GALLERY_CACHE.prefix),
-        ("Scaling", SWEEP_CACHE.prefix),
-    )
-    for label, prefix in layers:
-        selected = artifact_to_pull(
-            "", f"{prefix}/{engine}/index.json", engine, base, key, bucket(),
-            30.0, request)
+    for layer, selected in published():
         if selected is None:
             raise RuntimeError(
-                f"{label} has no artifact index for {prefix}/{engine}")
+                f"{layer.label} has no artifact index for {layer.prefix}/{engine}")
         parts = "" if not selected.parts else f" ({len(selected.parts)} parts)"
-        print(f"RELEASE INDEX {label}: {selected.path}{parts}", flush=True)
+        print(f"RELEASE INDEX {layer.label}: {selected.path}{parts}", flush=True)
 
 
 def _git(*arguments: str) -> str:
