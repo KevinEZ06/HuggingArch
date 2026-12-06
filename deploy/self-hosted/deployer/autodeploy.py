@@ -37,7 +37,9 @@ Environment: HA_REPO_URL, HA_BRANCH, HA_GATE_CHECK, HA_ENV_FILE (the host's
 secrets; this reads HA_DEPLOY_GITHUB_TOKEN, an optional read-only token for
 the API quota, HA_PUBLIC_URL, the public smoke's base URL, and the standard
 HTTP_PROXY / HTTPS_PROXY naming the host's proxy, which only the route uses),
-HA_EGRESS_PORT (the route's port on the VM), HA_WORK (/work), HA_INTERVAL_S,
+HA_EGRESS_PORT (the route's port on the VM; its address is this host's, read
+off the bridge, never a name whose meaning is the engine's — `route_host`),
+HA_WORK (/work), HA_INTERVAL_S,
 HA_GATE_POLL_S.
 """
 from __future__ import annotations
@@ -101,6 +103,12 @@ def route_env(port: str | int, host: str = "127.0.0.1") -> dict[str, str]:
             "NO_PROXY": no_proxy, "no_proxy": no_proxy}
 
 
+#: The bridge whose address on this host is what a container reaches the host
+#: at. Docker's own default bridge: every container, on this network or a
+#: compose one, routes to it.
+BRIDGE = "docker0"
+
+
 def interface_ipv4(name: str) -> str | None:
     """An interface's IPv4 address (Linux SIOCGIFADDR), None without one."""
     import fcntl
@@ -112,6 +120,18 @@ def interface_ipv4(name: str) -> str | None:
         except OSError:
             return None
     return socket.inet_ntoa(packed[20:24])
+
+
+def route_host() -> str | None:
+    """The address a container reaches this host's route at, read off the
+    bridge, or None when this host has no bridge address.
+
+    It is not a name. `host.docker.internal` is resolved by the engine, and
+    the engine decides what it means: on a Linux host it is this host's
+    bridge gateway; under a Linux VM on another OS it is the machine outside
+    the VM, where no route runs. The route listens here, so this host says
+    where that is and every client is given the address."""
+    return interface_ipv4(BRIDGE)
 
 
 class Refused(Exception):
@@ -288,15 +308,15 @@ class Route:
             writer.close()
 
     async def run(self, port: int) -> None:
-        """Listens on loopback (the deployer) and docker0's address, which is
-        what host.docker.internal names in a container — never on every
+        """Listens on loopback (the deployer) and the bridge address
+        containers reach this host at (`route_host`) — never on every
         address, which would make it a proxy for whatever reaches the VM."""
         hosts = ["127.0.0.1"]
-        gateway = interface_ipv4("docker0")
+        gateway = route_host()
         if gateway:
             hosts.append(gateway)
         else:
-            log("NO docker0 ADDRESS: containers cannot reach the route; loopback only")
+            log(f"NO {BRIDGE} ADDRESS: containers cannot reach the route; loopback only")
         server = await asyncio.start_server(self.serve, hosts, port)
         try:
             upstream = self.upstream()
@@ -372,7 +392,8 @@ class Deployer:
         self.work = Path(env.get("HA_WORK", "/work"))
         self.interval = float(env.get("HA_INTERVAL_S", "30"))
         self.gate_poll = float(env.get("HA_GATE_POLL_S", "120"))
-        self.route = route_env(env["HA_EGRESS_PORT"])
+        self.egress_port = str(env["HA_EGRESS_PORT"])
+        self.route = route_env(self.egress_port)
         match = re.search(r"github\.com[/:]([^/]+/[^/.]+?)(?:\.git)?/?$", self.repo_url)
         if not match:
             raise SystemExit(f"HA_REPO_URL is not a GitHub repository: {self.repo_url}")
@@ -425,6 +446,11 @@ class Deployer:
     # ---- doing it
 
     def deploy(self, sha: str) -> bool:
+        host = route_host()
+        if host is None:
+            log(f"NO {BRIDGE} ADDRESS: the app's containers and its build would have no "
+                f"way out; not rolling {sha[:12]}")
+            return False
         git = ["git", "-C", str(self.checkout)]
         net = dict(os.environ, **self.route)
         if not (self.checkout / ".git").exists():
@@ -435,6 +461,10 @@ class Deployer:
         self.run([*git, "checkout", "--quiet", "--detach", sha], check=True)
         secrets = read_env_file(self.env_file)
         env = dict(net, NO_PULL="1", HA_ENV_FILE=str(self.env_file),
+                   # Where the app's containers and its build reach the route:
+                   # this host's address and port, as a pair, from the one
+                   # place that knows both.
+                   HA_EGRESS_HOST=host, HA_EGRESS_PORT=self.egress_port,
                    HA_PUBLIC_URL=secrets.get("HA_PUBLIC_URL", ""))
         return self.run(["bash", str(self.checkout / "deploy/self-hosted/deploy.sh")],
                         env=env).returncode == 0

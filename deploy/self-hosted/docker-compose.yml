@@ -12,22 +12,24 @@ name: huggingarch
 # build's RUN steps and the app reach the internet through it, never the
 # host's proxy on their own. NO_PROXY (deploy.sh) keeps loopback and
 # the services' own names direct.
+#
+# Address and port both come from the deployer (`route_host`, HA_EGRESS_HOST),
+# which reads them off the host the route listens on. Not a name: the engine
+# resolves `host.docker.internal`, and under a Linux VM on another OS it
+# resolves to the machine outside the VM, where no route runs.
 x-route: &route
-  HTTP_PROXY: http://host.docker.internal:${HA_EGRESS_PORT:?run through the deployer}
-  HTTPS_PROXY: http://host.docker.internal:${HA_EGRESS_PORT}
-  http_proxy: http://host.docker.internal:${HA_EGRESS_PORT}
-  https_proxy: http://host.docker.internal:${HA_EGRESS_PORT}
+  HTTP_PROXY: http://${HA_EGRESS_HOST:?run through the deployer}:${HA_EGRESS_PORT:?run through the deployer}
+  HTTPS_PROXY: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
+  http_proxy: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
+  https_proxy: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
   NO_PROXY: ${HA_NO_PROXY:?set by deploy.sh}
   no_proxy: ${HA_NO_PROXY}
-x-route-host: &route-host
-  - host.docker.internal:host-gateway
 
 services:
   app:
     build:
       context: ../..
       dockerfile: Dockerfile
-      extra_hosts: *route-host
       args:
         <<: *route
         HA_GIT_SHA: ${HA_GIT_SHA:-}
@@ -40,7 +42,6 @@ services:
     env_file:
       - runtime.env
       - ${HA_ENV_FILE:?run through deploy.sh, or set HA_ENV_FILE}
-    extra_hosts: *route-host
     environment:
       <<: *route
       # The edge: cloudflared overwrites CF-Connecting-IP and

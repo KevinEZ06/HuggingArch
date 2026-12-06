@@ -18,8 +18,9 @@ services:
     command: ["egress"]
     restart: unless-stopped
     init: true
-    # The VM's own network: containers reach it at host.docker.internal, the
-    # deployer at loopback, and its own way to the host's proxy is not a
+    # The VM's own network: containers reach it at this host's bridge
+    # address (`route_host`, passed to the app's stack as HA_EGRESS_HOST),
+    # the deployer at loopback, and its own way to the host's proxy is not a
     # container's (the egress rules drop containers' private destinations).
     network_mode: host
     environment: *host

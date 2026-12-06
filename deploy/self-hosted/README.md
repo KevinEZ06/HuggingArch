@@ -99,8 +99,11 @@ missing. IPv4 only.
 **The route out.** How the VM reaches the internet is decided in one place.
 The `egress` service (`autodeploy egress`, in the deployer's project so it
 outlives every roll of the app) is an HTTP proxy on the VM's own network,
-port `HA_EGRESS_PORT`, listening on loopback and docker0 only. The app and
-its image build (`host.docker.internal`) and the deployer (loopback) are
+port `HA_EGRESS_PORT`, listening on loopback and the VM's bridge address
+only. The app and its image build (that bridge address, `HA_EGRESS_HOST`,
+read off the VM by the deployer and passed to the app's stack — never a name
+the engine resolves, which under a Linux VM on another OS points outside the
+VM) and the deployer (loopback) are
 pointed at it, with loopback and the compose services' names in `NO_PROXY`
 (plus the secrets' `NO_PROXY` names). Where the host has a proxy, set the
 standard `HTTP_PROXY` / `HTTPS_PROXY` (`http://<host>:<port>`) in the

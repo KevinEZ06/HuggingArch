@@ -31,6 +31,8 @@ class World:
         self.iptables: list[list[str]] = []
         self.now, self.api_calls = 0.0, 0
         self.git_env: list[dict] = []
+        self.deploy_env: list[dict] = []
+        self.bridge: str | None = "172.17.0.1"      # the VM's docker0 address
 
     def run(self, cmd, **kw):
         ok = subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -42,6 +44,7 @@ class World:
             self.checked_out = cmd[-1]
         elif cmd[0] == "bash":
             self.deployed.append(self.checked_out)
+            self.deploy_env.append(kw.get("env") or {})
             ok.returncode = 0 if self.deploy_ok else 1
         elif cmd[0] == "iptables":
             return self._iptables(cmd[1:], ok)
@@ -84,13 +87,15 @@ def world():
 
 
 @pytest.fixture
-def deployer(world, tmp_path):
+def deployer(world, tmp_path, monkeypatch):
     secrets = tmp_path / "prod.env"
     secrets.write_text("HA_PUBLIC_URL='https://example.test'\n")
     (tmp_path / "work").mkdir()
     env = {"HA_REPO_URL": "https://github.com/o/r.git", "HA_GATE_CHECK": "release-gate",
            "HA_ENV_FILE": str(secrets), "HA_WORK": str(tmp_path / "work"),
            "HA_EGRESS_PORT": "3128"}
+    monkeypatch.setattr(autodeploy, "interface_ipv4",
+                        lambda name: world.bridge if name == autodeploy.BRIDGE else None)
     return autodeploy.Deployer(env, run=world.run, api=world.api, clock=lambda: world.now)
 
 
@@ -198,13 +203,13 @@ def _route_vars(environment: dict) -> dict:
 
 
 def test_the_build_and_the_app_go_out_through_the_route():
-    """docker-compose.yml points the app's build and the app at the route, on
-    the VM's gateway at the port the deployer project declares. (The tunnel's
-    edge connection takes no HTTP proxy.)"""
+    """docker-compose.yml points the app's build and the app at the route, at
+    the address AND port the deployer passes in. (The tunnel's edge
+    connection takes no HTTP proxy.)"""
     base = yaml.safe_load((HOST / "docker-compose.yml").read_text())
     port = yaml.safe_load((HOST / "deployer.compose.yml").read_text())[
         "x-host"]["HA_EGRESS_PORT"]
-    route = "http://host.docker.internal:${HA_EGRESS_PORT"
+    route = "http://${HA_EGRESS_HOST"
     users = {"build": base["services"]["app"]["build"], "app": base["services"]["app"]}
     for name, user in users.items():
         env = user["args"] if name == "build" else user["environment"]
@@ -214,8 +219,43 @@ def test_the_build_and_the_app_go_out_through_the_route():
         for key, value in proxies.items():
             assert value.startswith("${HA_NO_PROXY" if "no_" in key.lower() else route), \
                 (name, key, value)
-        assert user["extra_hosts"] == ["host.docker.internal:host-gateway"], name
+            assert "${HA_EGRESS_PORT" in value or "no_" in key.lower(), (name, key, value)
     assert port.isdigit()
+
+
+def test_no_part_of_the_deployment_assumes_what_a_hosts_names_mean():
+    """`host.docker.internal` is the engine's name, not this host's address:
+    on a Linux host the engine points it at the bridge gateway, and under a
+    Linux VM on another OS (colima, Docker Desktop) at the machine outside
+    the VM, where no route runs — the app then has no way out at all, and
+    its build fails fetching dependencies. The deployment names no host:
+    the deployer reads the address and passes it (`route_host`)."""
+    files = [path for path in HOST.rglob("*")
+             if path.is_file() and path.suffix in (".yml", ".yaml", ".sh")]
+    assert [p.name for p in files if p.name == "docker-compose.yml"]    # the scan sees it
+    offenders = {path.name for path in files
+                 for line in path.read_text().splitlines()
+                 if not line.lstrip().startswith("#") and "docker.internal" in line}
+    assert offenders == set(), offenders
+
+
+def test_the_deployer_passes_the_route_address_it_reads_off_the_bridge(world, deployer):
+    """The address and the port travel together, from the one place that
+    knows both: the host the route listens on."""
+    world.gates[A] = ("completed", "success")
+    assert deployer.step() == "deployed"
+    [env] = world.deploy_env
+    assert env["HA_EGRESS_HOST"] == "172.17.0.1"
+    assert env["HA_EGRESS_PORT"] == "3128"
+
+
+def test_without_a_bridge_address_nothing_is_rolled(world, deployer):
+    """A build and an app pointed at a route they cannot reach serve nothing;
+    the release that runs keeps running."""
+    world.bridge = None
+    world.gates[A] = ("completed", "success")
+    assert deployer.step() == "deploy-failed"
+    assert world.deployed == []
 
 
 def test_the_route_outlives_the_app_stack_and_shares_the_deployers_port():
