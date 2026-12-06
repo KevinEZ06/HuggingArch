@@ -159,6 +159,32 @@ def _rounded_axes(row: Dict[str, Any]) -> List[str]:
             if extent > 1 and extent.denominator != 1]
 
 
+#: The job fields that are THE RANK'S OWN: a pipeline stage running the same
+#: launch as its neighbour may hold a different value of each, and the fold
+#: takes the busiest stage's (`_one_job_per_launch`). Every other field of a
+#: job states something about the launch itself and must agree across the
+#: stages, which is what the fold refuses on.
+#:
+#: This is the one declaration of which quantities scale with the rank — the
+#: fold asks it rather than keeping its own list of names. It had no owner
+#: until 2026-12-07: `count_per_step` and the two numerators were named
+#: inside the fold, so `numerator` (6dacf3cac) and `operand_ports`
+#: (0c2123579) were added to a job without the fold learning what they were,
+#: and the first of them made every pp>1 plan raise. `operand_ports` is the
+#: launch's own (which port of its plan each operand fills) and so is NOT
+#: here; `numerator` is the rank's, by the same reasoning as the figure it
+#: closes against (`_numerator`: the terms are the rank's totals, `billed`
+#: is the rank's launch count).
+#:
+#: A field added to a job is covered either way: name it here if a stage may
+#: differ on it, and `tests/kernel_bench/test_kernel_bench_plan_pp.py`
+#: re-derives this set from a walked pipeline, so one that moves without
+#: being named goes red there instead of waiting for a pp>1 plan to raise.
+PER_RANK_FIELDS = frozenset({
+    "count_per_step", "flops_per_rank", "access_bytes_per_rank", "numerator",
+})
+
+
 #: How far the carried terms may miss the numerator and still be called the
 #: same number. Floats divided by a launch count and added back do not land
 #: bit for bit; anything past this is a term that is not in the sum.
@@ -1135,6 +1161,12 @@ def _build_jobs_over_points(
                         # Provenance: the measurement key carries no count,
                         # and `launches x flops_per_rank` is what it has to
                         # multiply back to.
+                        # A field here that is the RANK'S OWN — one a
+                        # pipeline stage may hold a different value of for
+                        # the same launch — has to be named in
+                        # `PER_RANK_FIELDS` above, which is what the fold
+                        # reads. Everything else must agree across the
+                        # stages that run the launch.
                         "count_per_step": cnt,
                         "moe_block_member": bool(row.get("moe_block_member")),
                     }))
@@ -1349,19 +1381,24 @@ def _one_job_per_launch(
     not averaged: a row's FLOPs are rounded once, after scaling by its count
     (`phases.compute_per_op_timing`), so `flops_per_rank / count` differs
     between stages by up to half a FLOP and the longest stage states it most
-    precisely. Everything else a job carries must be equal across the stages
-    it folds, and the fold says which field is not rather than picking one.
+    precisely. The parts the access numerator is a sum of (`numerator`) come
+    from that stage too, so the carried terms still close against the figure
+    beside them. Everything else a job carries must be equal across the
+    stages it folds, and the fold says which field is not rather than
+    picking one — it reads which is which from `PER_RANK_FIELDS` instead of
+    naming them here, so a new field of either kind is declared where the
+    job is built and not inferred by a consumer.
 
     A deployment with one rank (no pipeline, or an encode step) comes back as
     walked: nothing is folded that was not walked twice.
     """
     if len(per_rank) == 1:
         return [job for _launch, job in per_rank[0]]
-    # The three fields the fold is allowed to choose between: how often the
-    # rank runs the launch, and the two numerators which are the walk's
-    # total over exactly that count. Every OTHER field — the geometry a
-    # provider builds its inputs from included — has to agree.
-    chosen = ("count_per_step", "flops_per_rank", "access_bytes_per_rank")
+    # What the fold is allowed to choose between is declared once, where the
+    # job's fields are built (`PER_RANK_FIELDS`): the rank's own quantities.
+    # Every OTHER field — the geometry a provider builds its inputs from
+    # included — has to agree.
+    chosen = PER_RANK_FIELDS
     busiest: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for launches in per_rank:
         for launch, job in launches:

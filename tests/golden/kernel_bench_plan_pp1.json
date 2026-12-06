@@ -27,7 +27,20 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "embed_tokens",
+   "numerator": {
+    "access_terms": {
+     "act_in": 32.0,
+     "act_out": 49152.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 49152.0
+    },
+    "billed": 1.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "embedding",
+   "operand_ports": null,
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -76,7 +89,20 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|input_layernorm",
+   "numerator": {
+    "access_terms": {
+     "act_in": 49152.0,
+     "act_out": 49152.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 6144.0
+    },
+    "billed": 1.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "rmsnorm",
+   "operand_ports": null,
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -126,7 +152,20 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|self_attn.o_proj",
+   "numerator": {
+    "access_terms": {
+     "act_in": 1376256.0,
+     "act_out": 1376256.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 528482304.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "linear",
+   "operand_ports": null,
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -177,7 +216,20 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|mlp.down_proj",
+   "numerator": {
+    "access_terms": {
+     "act_in": 3670016.0,
+     "act_out": 1376256.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 1409286144.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "linear",
+   "operand_ports": null,
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -228,7 +280,20 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "lm_head",
+   "numerator": {
+    "access_terms": {
+     "act_in": 49152.0,
+     "act_out": 2052096.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 788004864.0
+    },
+    "billed": 1.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "linear",
+   "operand_ports": null,
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -279,7 +344,24 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|self_attn.k_proj",
+   "numerator": {
+    "access_terms": {
+     "act_in": 1376256.0,
+     "act_out": 2293760.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 880803840.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "qkv_parallel_linear",
+   "operand_ports": [
+    [
+     "x"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -339,7 +421,24 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|mlp.gate_proj",
+   "numerator": {
+    "access_terms": {
+     "act_in": 1376256.0,
+     "act_out": 7340032.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 2818572288.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "merged_column_parallel_linear",
+   "operand_ports": [
+    [
+     "x"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -395,7 +494,27 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|self_attn.k_rope__gqa_attention",
+   "numerator": {
+    "access_terms": {
+     "act_in": 1835008.0,
+     "act_out": 1835008.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 0.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "fused_qk_rope",
+   "operand_ports": [
+    [
+     "q_pe"
+    ],
+    [
+     "k_pe"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -459,7 +578,27 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|mlp.gate_mul__swiglu_ffn",
+   "numerator": {
+    "access_terms": {
+     "act_in": 7340032.0,
+     "act_out": 3670016.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 0.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "silu_and_mul",
+   "operand_ports": [
+    [
+     "gate"
+    ],
+    [
+     "up"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -513,7 +652,27 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "norm__seam@block",
+   "numerator": {
+    "access_terms": {
+     "act_in": 98304.0,
+     "act_out": 98304.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 6144.0
+    },
+    "billed": 1.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "fused_add_rmsnorm",
+   "operand_ports": [
+    [
+     "x"
+    ],
+    [
+     "residual"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -567,7 +726,27 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|input_layernorm__seam",
+   "numerator": {
+    "access_terms": {
+     "act_in": 2654208.0,
+     "act_out": 2654208.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 165888.0
+    },
+    "billed": 27.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "fused_add_rmsnorm",
+   "operand_ports": [
+    [
+     "x"
+    ],
+    [
+     "residual"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -621,7 +800,27 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|post_attention_layernorm",
+   "numerator": {
+    "access_terms": {
+     "act_in": 2752512.0,
+     "act_out": 2752512.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 172032.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "fused_add_rmsnorm",
+   "operand_ports": [
+    [
+     "x"
+    ],
+    [
+     "residual"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [
@@ -679,7 +878,30 @@
    "model": "meta-llama/Llama-3.2-3B",
    "moe_block_member": false,
    "node_spec_id": "block|self_attn.attn_apply__gqa_attention",
+   "numerator": {
+    "access_terms": {
+     "act_in": 1880424448.0,
+     "act_out": 1376256.0,
+     "convert": 0.0,
+     "metadata": 0.0,
+     "weight_read": 0.0
+    },
+    "billed": 28.0,
+    "closes": true,
+    "geometry_delta": 0.0
+   },
    "op": "flash_attention",
+   "operand_ports": [
+    [
+     "q"
+    ],
+    [
+     "k"
+    ],
+    [
+     "v"
+    ]
+   ],
    "parallel": "tp=1",
    "phase": "decode",
    "physical_key": [

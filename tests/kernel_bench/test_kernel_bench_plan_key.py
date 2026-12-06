@@ -193,3 +193,78 @@ class TestANumeratorBelongsToItsDeployment(unittest.TestCase):
         result = restamp_rows([self._row()], [job])
         self.assertEqual(result.unmatched, [])
         self.assertEqual(result.changed, 1)
+
+
+class TestWhatAStageMayDifferOnIsDeclared(unittest.TestCase):
+    """One key, several pipeline stages: what may differ has one declaration.
+
+    A measurement key names no stage, so when two stages run the same launch
+    the fold has to produce one job (`plan._one_job_per_launch`). Which of a
+    job's fields are the rank's own — the count and the numerators over it —
+    was named inside the fold, and a job field added anywhere else was
+    therefore a field the fold had never heard of. `numerator` (6dacf3cac)
+    and `operand_ports` (0c2123579) were both added that way; the first is
+    the rank's and made every pp>1 plan raise, the second is the launch's
+    and was fine, and nothing in either commit had to decide which.
+
+    `plan.PER_RANK_FIELDS` is that decision, declared where the job is built.
+    These are the cheap half of holding it: the pipeline half re-derives the
+    set from a walked model (`test_kernel_bench_plan_pp.py`) and costs a walk
+    per stage, so it is `regression` and this is not.
+    """
+
+    @staticmethod
+    def _stage(**over):
+        """One stage's (launch, job) pair for the same launch."""
+        job = {"signature": "gemm", "op": "linear", "node_spec_id": "block",
+               "count_per_step": 3, "flops_per_rank": 12.0,
+               "access_bytes_per_rank": 24.0,
+               "numerator": {"billed": 3.0, "closes": True},
+               "operand_ports": ["a", "b"], "dims": {"B": 1}}
+        job.update(over)
+        return [(("one-key",), job)]
+
+    def test_the_busiest_stage_stands_for_the_launch(self):
+        from kernel_bench.plan import _one_job_per_launch
+
+        folded = _one_job_per_launch([
+            self._stage(),
+            self._stage(count_per_step=4, flops_per_rank=16.0,
+                        access_bytes_per_rank=32.0,
+                        numerator={"billed": 4.0, "closes": True}),
+        ])
+        self.assertEqual(len(folded), 1)
+        # Every per-rank field comes from the SAME stage — the busiest — so
+        # the carried parts still close against the figure beside them.
+        self.assertEqual(folded[0]["count_per_step"], 4)
+        self.assertEqual(folded[0]["flops_per_rank"], 16.0)
+        self.assertEqual(folded[0]["access_bytes_per_rank"], 32.0)
+        self.assertEqual(folded[0]["numerator"]["billed"], 4.0)
+
+    def test_every_declared_field_may_differ(self):
+        """Each name in the declaration is a name the fold accepts a
+        difference on. Without this, a field could be declared per-rank and
+        still refused, which is the failure the declaration exists to end."""
+        from kernel_bench.plan import PER_RANK_FIELDS, _one_job_per_launch
+
+        for field in sorted(PER_RANK_FIELDS):
+            with self.subTest(field=field):
+                other = {"count_per_step": 4, "flops_per_rank": 16.0,
+                         "access_bytes_per_rank": 32.0,
+                         "numerator": {"billed": 4.0, "closes": True}}[field]
+                folded = _one_job_per_launch([
+                    self._stage(), self._stage(**{field: other})])
+                self.assertEqual(len(folded), 1)
+
+    def test_a_field_that_is_not_declared_is_refused(self):
+        """The control, and what a wrong declaration costs: a launch's own
+        field differing between stages means one stage's measurement would be
+        recorded as the other's, so the fold says which field and stops."""
+        from kernel_bench.plan import PER_RANK_FIELDS, _one_job_per_launch
+
+        self.assertNotIn("operand_ports", PER_RANK_FIELDS)
+        with self.assertRaises(ValueError) as caught:
+            _one_job_per_launch([
+                self._stage(),
+                self._stage(operand_ports=["a", "c"], count_per_step=4)])
+        self.assertIn("operand_ports", str(caught.exception))
