@@ -11,9 +11,11 @@ second resolution (ours or a proxy's) can move it (DNS rebinding); TLS
 still verifies the certificate against the link's host name.
 
 Uploads and fetched pages are judged by one rule: what the bytes are, not
-what the sender says they are. A PDF or an image is kept as is (the agents
-read them natively); a web page is kept as its text; anything else is
-refused.
+what the sender says they are. An image is kept as is (the agents read one
+natively); a web page is kept as its text; anything else is refused —
+a PDF included, until the agents that cannot read one are given its text
+(only one of the three CLIs reads a PDF today, so accepting one would make
+the model depend on which CLI the caller's key runs).
 """
 from __future__ import annotations
 
@@ -60,8 +62,9 @@ def _refuse(message: str) -> HTTPException:
     return HTTPException(status_code=400, detail=message)
 
 
+#: The bytes this accepts, and what to name them. The one definition of
+#: the kinds: the picker's `accept` list is a hint over it, nothing else.
 _MAGIC = (
-    (b"%PDF-", ".pdf"),
     (b"\x89PNG\r\n\x1a\n", ".png"),
     (b"\xff\xd8\xff", ".jpg"),
     (b"GIF87a", ".gif"),
@@ -70,7 +73,7 @@ _MAGIC = (
 
 
 def _binary_kind(data: bytes) -> str | None:
-    """The extension of a PDF or an image the bytes are, or None."""
+    """The extension of the image the bytes are, or None."""
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return next((ext for magic, ext in _MAGIC if data.startswith(magic)), None)
@@ -105,14 +108,17 @@ def _safe_stem(name: str) -> str:
 
 
 def _as_attachment(stem: str, data: bytes, origin: str, *, page: bool) -> Attachment:
-    """The file the agent reads for `data`: a PDF or image as is; text (a
-    page's, when `page`) as a `.txt` that names its origin."""
+    """The file the agent reads for `data`: an image as is; text (a page's,
+    when `page`) as a `.txt` that names its origin."""
+    if data.startswith(b"%PDF-"):
+        raise _refuse(f"{origin}: a PDF is not supported yet. Attach the "
+                      f"pages it matters for as images, or paste the text.")
     ext = _binary_kind(data)
     if ext is not None:
         return Attachment(f"{stem}{ext}", data, origin)
     text = _text(data)
     if text is None:
-        raise _refuse(f"{origin}: not a PDF, an image or text.")
+        raise _refuse(f"{origin}: not an image or text.")
     if page and re.search(r"<(html|body|p|div)\b", text[:20000], re.I):
         text = _page_text(text)
     return Attachment(f"{stem}.txt", f"Source: {origin}\n\n{text}".encode(), origin)

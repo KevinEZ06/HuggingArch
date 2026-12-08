@@ -218,16 +218,16 @@ def test_an_attachment_is_staged_for_the_agent_and_named_in_its_turn(
         client, user_token, described, monkeypatch):
     import base64
     started = _started(monkeypatch)
-    pdf = b"%PDF-1.7\n" + b"x" * 64
+    png = b"\x89PNG\r\n\x1a\n" + b"x" * 64
     r = client.post("/api/spec/describe", headers=_auth(user_token), json={
-        "name": "tiny", "message": "follow the paper",
-        "files": [{"name": "Paper v2.pdf", "data": base64.b64encode(pdf).decode()}]})
+        "name": "tiny", "message": "follow the figure",
+        "files": [{"name": "Figure 2.png", "data": base64.b64encode(png).decode()}]})
     assert r.json()["status"] == "started", r.json()
-    staged = Path(started["target_root"]) / "source/attachments/1/Paper-v2.pdf"
-    assert staged.read_bytes() == pdf
+    staged = Path(started["target_root"]) / "source/attachments/1/Figure-2.png"
+    assert staged.read_bytes() == png
     prep = started["prep_fn"]()
-    assert f"`{staged}` — Paper v2.pdf" in prep["prompt"]
-    assert prep["snapshot_fields"]["change"]["attached"] == ["Paper v2.pdf"]
+    assert f"`{staged}` — Figure 2.png" in prep["prompt"]
+    assert prep["snapshot_fields"]["change"]["attached"] == ["Figure 2.png"]
 
 
 @pytest.mark.parametrize("attachment", [

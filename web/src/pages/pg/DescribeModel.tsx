@@ -13,7 +13,8 @@ import { fetchSpecJson, pollSpecJob, stopSpecJob, type VerdictChecks } from "../
 
 /** What a turn carries beside its words: a file read into base64, or a
  *  link the server fetches (the agent has no network). The server judges
- *  both by their bytes: PDFs, images and text. */
+ *  both by their bytes: images and text (a PDF is refused for now — only
+ *  one of the agent CLIs can read one). */
 export type Attachment =
   | { kind: "file"; name: string; size: number; data: string }
   | { kind: "url"; url: string };
@@ -65,7 +66,7 @@ function AttachmentBar({ items, onChange, disabled }: {
         </div>
       )}
       <div className="flex items-center gap-3 text-xs">
-        <input ref={picker} type="file" multiple accept=".pdf,image/png,image/jpeg,image/webp,image/gif,.txt,.md"
+        <input ref={picker} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,.txt,.md"
           className="hidden" onChange={async (e) => {
             const picked = Array.from(e.target.files || []);
             e.target.value = "";
@@ -73,7 +74,7 @@ function AttachmentBar({ items, onChange, disabled }: {
             if (added.length) onChange([...items, ...added]);
           }} />
         <button type="button" disabled={disabled || full} onClick={() => picker.current?.click()}
-          className="text-gray-500 hover:text-gray-800 disabled:opacity-40">📎 PDF / image</button>
+          className="text-gray-500 hover:text-gray-800 disabled:opacity-40">📎 Image / text</button>
         {link === null
           ? <button type="button" disabled={disabled || full} onClick={() => setLink("")}
               className="text-gray-500 hover:text-gray-800 disabled:opacity-40">🔗 Link</button>
@@ -535,7 +536,7 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
         <textarea id="pg-describe-text" value={description} onChange={(e) => setDescription(e.target.value)}
           onPaste={(e) => pasteFiles(e, attachments, setAttachments, setAttachErr)}
           className="w-full h-24 text-sm border border-gray-300 rounded-lg px-3 py-2 bg-white"
-          placeholder="e.g. a 48-layer MoE, hidden 4096, MLA attention with kv_lora 512, 128 experts top-8, every 4th layer full attention and the rest sliding window 4096, FP8 weights — or attach the paper / a diagram below" />
+          placeholder="e.g. a 48-layer MoE, hidden 4096, MLA attention with kv_lora 512, 128 experts top-8, every 4th layer full attention and the rest sliding window 4096, FP8 weights — or attach a diagram / a page of the paper below" />
         <AttachmentBar items={attachments} onChange={setAttachments} />
         {attachErr && <div className="text-xs text-red-600">{attachErr}</div>}
         <div className="flex flex-wrap gap-2 mt-2 text-xs">

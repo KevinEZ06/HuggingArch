@@ -803,8 +803,8 @@ def attachments_section(attachments: list[tuple[str, str]]) -> str:
     listed = "\n".join(f"- `{path}` — {origin}" for path, origin in attachments)
     return (
         "## Attached by the user\n\n"
-        "Read each of these files (with the Read tool: PDFs and images "
-        "included) before you write anything. They are part of the ground "
+        "Read each of these files (with the Read tool: images included) "
+        "before you write anything. They are part of the ground "
         "truth: where they and the user's words differ, the words win.\n\n"
         f"{listed}")
 
