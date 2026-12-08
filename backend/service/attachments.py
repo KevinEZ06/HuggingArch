@@ -5,11 +5,10 @@ workspace (`overlay.stage_attachments`).
 The agent runs sandboxed with no network, so a link is fetched here, by the
 server, and only from a public address: the host must resolve to global
 addresses only, at every redirect, on the default port of http or https.
-Sent directly, the request goes to the address that was checked, so a
-second resolution cannot move it (DNS rebinding). A deployment whose way
-out is a proxy (`HTTPS_PROXY`) sends it through the proxy by name — TLS to
-a pinned address cannot be tunnelled with the name's certificate — and
-keeps the check but not the pin.
+The connection goes to the address that was checked — directly, or as a
+CONNECT tunnel to that address through the deployment's proxy — so no
+second resolution (ours or a proxy's) can move it (DNS rebinding); TLS
+still verifies the certificate against the link's host name.
 
 Uploads and fetched pages are judged by one rule: what the bytes are, not
 what the sender says they are. A PDF or an image is kept as is (the agents
@@ -20,14 +19,16 @@ from __future__ import annotations
 
 import base64
 import html
+import http.client
 import ipaddress
 import re
 import socket
+import ssl
+from contextlib import closing
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 from urllib.request import getproxies
 
-import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -117,56 +118,78 @@ def _as_attachment(stem: str, data: bytes, origin: str, *, page: bool) -> Attach
     return Attachment(f"{stem}.txt", f"Source: {origin}\n\n{text}".encode(), origin)
 
 
-def _public(url: str) -> tuple[str, dict, dict]:
-    """How to request `url`, once its host is judged public: directly, the
-    URL with its host replaced by a verified global address, the `Host`
-    header and the TLS server name; through a proxy, the URL as is."""
+def _checked_address(url: str) -> tuple:
+    """`(parts, address, port)` for `url` once its host is judged public:
+    every address it resolves to is global, and the one returned is what
+    the request will connect to."""
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise _refuse(f"{url}: only http and https links.")
     if parts.port not in (None, 80, 443):
         raise _refuse(f"{url}: only links on the default port.")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
-        infos = socket.getaddrinfo(parts.hostname, parts.port or 443,
-                                   type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
         raise _refuse(f"{url}: the host does not resolve.") from None
     addrs = [ipaddress.ip_address(info[4][0]) for info in infos]
     if not addrs or not all(a.is_global for a in addrs):
         raise _refuse(f"{url}: not a public address.")
-    if getproxies().get(parts.scheme):
-        return url, {}, {}
-    host = f"[{addrs[0]}]" if addrs[0].version == 6 else str(addrs[0])
-    netloc = host if parts.port is None else f"{host}:{parts.port}"
-    return (parts._replace(netloc=netloc).geturl(),
-            {"Host": parts.netloc.rsplit("@", 1)[-1]},
-            {"sni_hostname": parts.hostname})
+    return parts, addrs[0], port
+
+
+def _connect(address, port: int) -> socket.socket:
+    """A TCP stream to `address:port` — the checked address itself, never a
+    name: directly, or through the deployment's proxy as a CONNECT tunnel
+    to that address (an `HTTPS_PROXY` the server needs to reach out)."""
+    target = f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+    proxy = getproxies().get("https")
+    if not proxy:
+        return socket.create_connection((str(address), port), timeout=_FETCH_TIMEOUT_S)
+    p = urlsplit(proxy)
+    sock = socket.create_connection((p.hostname, p.port or 80), timeout=_FETCH_TIMEOUT_S)
+    sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    reply = http.client.HTTPResponse(sock, method="CONNECT")
+    reply.begin()
+    if reply.status != 200:
+        sock.close()
+        raise OSError(f"the proxy refused the tunnel ({reply.status})")
+    return sock
+
+
+def _get(url: str) -> http.client.HTTPResponse:
+    """GET a public `url` over a connection to its checked address; TLS
+    verifies the certificate against the URL's host name."""
+    parts, address, port = _checked_address(url)
+    sock = _connect(address, port)
+    if parts.scheme == "https":
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+    conn = http.client.HTTPConnection(parts.hostname, port, timeout=_FETCH_TIMEOUT_S)
+    conn.sock = sock
+    conn.request("GET", (parts.path or "/") + (f"?{parts.query}" if parts.query else ""), headers={
+        "Host": parts.netloc.rsplit("@", 1)[-1],
+        "User-Agent": "HuggingArch-describe/1.0", "Accept-Encoding": "identity"})
+    return conn.getresponse()
 
 
 def _fetch(url: str, budget: int) -> bytes:
     """The body at a public `url` (at most `budget` bytes), following
     redirects that stay public."""
-    with httpx.Client(timeout=_FETCH_TIMEOUT_S, follow_redirects=False,
-                      headers={"User-Agent": "HuggingArch-describe/1.0"}) as client:
-        for _ in range(_MAX_REDIRECTS + 1):
-            target, headers, extensions = _public(url)
-            with client.stream("GET", target, headers=headers,
-                               extensions=extensions) as r:
-                if r.is_redirect:
-                    location = r.headers.get("location")
-                    if not location:
-                        raise _refuse(f"{url}: a redirect with no destination.")
-                    url = urljoin(url, location)
-                    continue
-                if r.status_code >= 400:
-                    raise _refuse(f"{url}: the server answered {r.status_code}.")
-                body = bytearray()
-                for chunk in r.iter_bytes():
-                    body += chunk
-                    if len(body) > budget:
-                        raise _refuse(f"{url}: larger than the "
-                                      f"{budget >> 20} MB left for this turn.")
-                return bytes(body)
+    for _ in range(_MAX_REDIRECTS + 1):
+        r = _get(url)
+        with closing(r):
+            if 300 <= r.status < 400:
+                location = r.getheader("location")
+                if not location:
+                    raise _refuse(f"{url}: a redirect with no destination.")
+                url = urljoin(url, location)
+                continue
+            if r.status >= 400:
+                raise _refuse(f"{url}: the server answered {r.status}.")
+            body = r.read(budget + 1)
+            if len(body) > budget:
+                raise _refuse(f"{url}: larger than the {budget >> 20} MB left for this turn.")
+            return body
     raise _refuse(f"{url}: too many redirects.")
 
 
@@ -194,7 +217,7 @@ def collect(files: list[UploadedFile], urls: list[str]) -> list[Attachment]:
         budget = min(MAX_BYTES, MAX_TOTAL_BYTES - sum(len(a.data) for a in out))
         try:
             body = _fetch(url, budget)
-        except httpx.HTTPError as exc:   # the site's answer, not ours: say it
+        except (OSError, http.client.HTTPException) as exc:   # the site's answer, not ours: say it
             raise _refuse(f"{url}: could not fetch it ({exc}).") from None
         out.append(_as_attachment(stem, body, url, page=True))
     return out
