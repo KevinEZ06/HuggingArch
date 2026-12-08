@@ -544,7 +544,11 @@ class TestThroughputCloud(unittest.TestCase):
         env = _base_env(llama, "meta-llama/Llama-3.2-1B")
         cloud = estimate_parallel_sweep(base_env=env, **kw)["throughput_cloud"]
         (line,) = cloud_view(cloud, fix={}, group_by=["gpu_sku"])["series"]
-        front = [p for p in line["frontier"] if p["batch_key"] != "max"]
+        # A line of a whole card is several deployments, so it is the best
+        # any one of them reaches (`frontier.line_front`) and bends where
+        # they hand over; the rungs are the points to re-price.
+        front = [p for p in line["frontier"]
+                 if not p.get("interpolated") and p["batch_key"] != "max"]
         self.assertGreater(len(front), 2)
         for pt in front[:3]:
             # Pinned, the layout's own point is priced at that batch

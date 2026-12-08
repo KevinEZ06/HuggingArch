@@ -1,6 +1,6 @@
 import type { EChartsOption, EChartsType } from "echarts";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { binaryUnit, escapeHtml, fmtCompact, formatGiB } from "../format";
+import { batchKeyLabel, binaryUnit, escapeHtml, fmtCompact, formatGiB } from "../format";
 import { AXIS, HaChart, interactiveBits } from "../charts/HaChart";
 import { formulaHTML, type FormulaFields } from "../tooltip";
 import { makeLineEndLabelLayout, makeScatterLabelLayout } from "../charts/labelLayout";
@@ -481,10 +481,22 @@ export function KvBarChart({
 export type FrontierPt = {
   tok_s_per_user: number;
   tok_s_per_gpu: number;
-  tpot_s: number;
-  batch: number | null;
-  layout: string;
-  num_gpus: number;
+  /** What a RUNG carries and a band vertex does not: a point between
+   *  two batches of one deployment (`interpolated`) is a bend of an
+   *  envelope, not something anyone runs, so it states the two axes and
+   *  the line it belongs to and nothing else. Read these behind a check,
+   *  or behind the `interpolated` one. */
+  tpot_s?: number;
+  batch?: number | null;
+  batch_key?: string;
+  layout?: string;
+  num_gpus?: number;
+  /** A vertex of an ENVELOPE that is no rung of any line: where two lines
+   *  cross, or where one's flat part begins (`frontier.envelope_front`).
+   *  It carries the two axes and the owning deployment and nothing else —
+   *  no batch, no step time — so it is drawn without a marker and says so
+   *  when hovered. */
+  interpolated?: boolean;
   /** Requests the cluster decodes at once. */
   concurrent_requests?: number;
   tok_s_per_user_measured?: number | null;
@@ -579,9 +591,12 @@ export type FrontierSeries<P extends FrontierPt = FrontierPt> = {
    *  layouts). */
   lineType?: "solid" | "dashed" | "dotted";
   symbol?: string;
-  /** An envelope over other series of the chart (a card's front over all
-   *  its deployments): drawn as a broad translucent band under the lines it
-   *  bounds, so it reads as their hull and not as one more line. */
+  /** An envelope over other series of the chart — the best any ONE of a
+   *  card's deployments reaches at each interactivity
+   *  (`frontier.envelope_front`), which rides those lines rather than
+   *  cutting across them. Drawn as a broad translucent band under the
+   *  lines it follows, so it reads as the best of them and not as one
+   *  more line. */
   envelope?: boolean;
   /** Name the line at its most interactive end (the default). A line that
    *  is one deployment is named on the curve already — its layout at its
@@ -708,6 +723,20 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
       if (!best || gap < best.gap) best = { p, gap, dot };
     };
     const to = (a: number[]) => Math.hypot(a[0] - at.offsetX, a[1] - at.offsetY);
+    // What a click can OPEN is a rung — a point of the cloud, with a
+    // deployment and a batch. A line of several deployments also bends
+    // where two of them hand over (`frontier.line_front`), and those
+    // vertices are nothing to open, so a click near one opens the
+    // nearest rung along the line instead of applying a plan nobody
+    // priced. The curve a click highlights is unaffected: the gap is
+    // still measured to the segments as drawn.
+    const rung = (i: number, step: number): P | null => {
+      for (let k = i; k >= 0 && k < points.length; k += step) {
+        if (!points[k].interpolated) return points[k];
+      }
+      return null;
+    };
+    const opens = (i: number): P | null => rung(i, -1) ?? rung(i, 1);
     for (let i = 0; i < points.length; i += 1) {
       const a = xy[i];
       if (!a) continue;
@@ -715,13 +744,16 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
       // The last point, or one whose neighbour is not on the plot, is a
       // target on its own.
       if (!b) {
-        take(points[i], to(a), to(a));
+        const p = opens(i);
+        if (p) take(p, to(a), to(a));
         continue;
       }
       const near = to(a) <= to(b);
-      take(near ? points[i] : points[i + 1],
-           gapToSegment(a, b, at.offsetX, at.offsetY),
-           near ? to(a) : to(b));
+      const p = opens(near ? i : i + 1);
+      if (p) {
+        take(p, gapToSegment(a, b, at.offsetX, at.offsetY),
+             near ? to(a) : to(b));
+      }
     }
     return best;
   };
@@ -833,11 +865,25 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
         const s = byId(it.seriesId);
         const p = it.data?.pt;
         if (!s || !p) return "";
+        // A vertex between rungs names its deployment and its two rates,
+        // and stops there: it has no batch and no step time to report.
+        if (p.interpolated) {
+          // Two kinds, told apart by whether the vertex knows its batch
+          // (`frontier.envelope_front`): on the flat part the deployment
+          // is held at one batch and simply serves faster than asked;
+          // elsewhere it is between two of its batches.
+          const what = p.batch_key != null
+            ? `${batchKeyLabel(p.batch_key)}, faster than asked here`
+            : "between its batches";
+          return [`<b>${escapeHtml(s.full || s.label)}</b>`,
+            escapeHtml(p.layout ? `${p.layout} · ${what}` : what),
+            `${perUser(xOf(p))} · ${perGpu(yOf(p))}`].join("<br/>");
+        }
         const lines = [
           `<b>${escapeHtml(s.full || s.label)}</b>`,
           escapeHtml(`${p.num_gpus}×GPU · ${p.layout}`),
           escapeHtml(hover ? hover(p)
-            : `batch ${p.batch ?? "—"} / GPU${p.concurrent_requests != null ? ` · ${p.concurrent_requests} concurrent` : ""} · TPOT ${(p.tpot_s * 1000).toPrecision(3)} ms`),
+            : `batch ${p.batch ?? "—"} / GPU${p.concurrent_requests != null ? ` · ${p.concurrent_requests} concurrent` : ""} · TPOT ${p.tpot_s != null ? `${(p.tpot_s * 1000).toPrecision(3)} ms` : "—"}`),
           `${perUser(xOf(p))} · ${perGpu(yOf(p))}`,
         ];
         for (const [name, pair] of [["measured", axes.measured],
@@ -881,6 +927,9 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
           .map((p, i, sorted) => ({
             value: [xOf(p), yOf(p)],
             pt: p,
+            // A vertex between rungs is a bend of the band, not a point
+            // anyone can run: it carries no marker.
+            ...(p.interpolated ? { symbol: "none" } : {}),
             label: { show: !faded
               && (i === 0 || sorted[i - 1].layout !== p.layout) },
           })),

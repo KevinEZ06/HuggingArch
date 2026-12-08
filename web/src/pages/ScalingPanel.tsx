@@ -5,7 +5,7 @@ import { AXIS, HaChart, interactiveBits } from "../charts/HaChart";
 import { ApiError, fetchJson, isAbort, stillComputingNote } from "../api";
 import { ComputeProgress } from "../ProgressBar";
 import { fetchSweepCached, isTheory, readSweepCache, solOnly } from "../sweepCache";
-import { binaryUnit, fmtCompact, fmtSeqLabel, formatGiB } from "../format";
+import { batchKeyLabel, binaryUnit, fmtCompact, fmtSeqLabel, formatGiB } from "../format";
 import { legendRows, useWidth } from "../charts/useWidth";
 import { DEFAULT_PREFILL_CHUNK_SIZE, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
 import { SPEC_ACCEPTANCE_DEFAULT, SPEC_ACCEPTANCE_RATES, SPEC_COUNT_LABELS, SPEC_DRAFT_TOKENS, specRequestFields } from "../speculative";
@@ -831,7 +831,7 @@ const MODE_LINE: Record<ParSweepMode, { lineType: "solid" | "dashed" | "dotted";
 function cloudLabel(d: CloudDim, v: CloudValue): string {
   if (d === "mode") return v === "tp1" ? "1 GPU" : MODE_LABEL[v as ParSweepMode] ?? String(v);
   if (d === "num_gpus") return `${v} GPU${v === 1 ? "" : "s"}`;
-  if (d === "batch_key") return v === "max" ? "max batch" : `batch ${String(v).replace(/^b/, "")}`;
+  if (d === "batch_key") return batchKeyLabel(String(v));
   if (d === "context") return `ctx ${fmtSeqLabel(Number(v))}`;
   return String(v);
 }
@@ -960,7 +960,9 @@ function baseRequest(sweepBody: Record<string, unknown>) {
 function cloudBase(view: CloudView): CloudBase {
   const served = new Map<string, Map<string, number[]>>();
   for (const s of view.series) {
-    const ns = (s.points || []).map((p) => p.num_gpus);
+    // A line's points are rungs; a band's vertices between them carry
+    // no GPU count of their own.
+    const ns = (s.points || []).flatMap((p) => p.num_gpus ?? []);
     if (!ns.length) continue;
     const card = String(s.group.gpu_sku);
     if (!served.has(card)) served.set(card, new Map());
@@ -1480,7 +1482,7 @@ function ThroughputSection({
         mergedOver.join(" / ")} it stands for, and the hover names which.`
         + " Hold fewer, or take one into Lines, to see them apart."
       : "")
-    + (envelopeOn ? " The broad band is each card's envelope: the front over every line drawn." : "")
+    + (envelopeOn ? " The broad band is each card's envelope: the best any one of its lines reaches at each interactivity, so it rides them and switches where they cross." : "")
     + (phase === "prefill" ? PREFILL_SCHEDULE_NOTE : "") + specNote + ` SOL${measuredOn ? ", measured beside it where every op of the step is measured" : " only"}.`
     + (drawnForm === "frontier" ? " Click a line to highlight it (again, or Esc, to clear)." : "")
     + (onApply ? " Click a point to apply it." : "");
@@ -1577,7 +1579,7 @@ function ThroughputSection({
           xTitle={AXIS_TITLE[phase].x}
           yTitle={AXIS_TITLE[phase].y}
           hover={(p) => (phase === "decode"
-            ? `batch ${p.batch ?? "—"} / GPU${p.concurrent_requests != null ? ` · ${p.concurrent_requests} concurrent` : ""} · TPOT ${(p.tpot_s * 1000).toPrecision(3)} ms`
+            ? `batch ${p.batch ?? "—"} / GPU${p.concurrent_requests != null ? ` · ${p.concurrent_requests} concurrent` : ""} · TPOT ${p.tpot_s != null ? `${(p.tpot_s * 1000).toPrecision(3)} ms` : "—"}`
             : `one request · ctx ${fmtSeqLabel(p.context)} · TTFT ${p.prefill_t_s != null ? fmtT(p.prefill_t_s) : "—"}`)}
           height={420}
           empty={empty}

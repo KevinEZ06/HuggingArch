@@ -184,7 +184,7 @@ pareto_front = _pareto_front
 # drawn view). A drawing's fields change without the entry's, and an entry is
 # priced again only when its own do.
 _FRONTIER_SCHEMA = "gallery-frontier-v16"
-_DRAWING_SCHEMA = "gallery-frontier-drawing-v6"
+_DRAWING_SCHEMA = "gallery-frontier-drawing-v7"
 _GALLERY_SELECTION = "envelope"
 #: The precision profile every frontier is priced under: as shipped.
 _GALLERY_PRECISION = AS_SHIPPED
@@ -1144,8 +1144,11 @@ def _draw(core: dict, view: FrontierView, state: str,
     cloud = produce_cloud(records)
 
     def fronts(track: str) -> Dict[str, List[dict]]:
-        """The one `frontier_view`, one line per context, as the Gallery
-        always drew them (the front across every layout and batch)."""
+        """The one `frontier_view`, one line per context: the best any ONE
+        of the model's deployments reaches at each interactivity
+        (`frontier.line_front`), which rides their batch curves and bends
+        where two of them hand over — not a front over all their points,
+        whose chords join rungs of two deployments nobody runs between."""
         drawn = frontier_view(cloud.points, dims=POINT_DIMS, fix={},
                               group_by=["context"], track=track)
         answer = {str(seq): [] for seq in GALLERY_SEQ_LENS}
@@ -1161,10 +1164,16 @@ def _draw(core: dict, view: FrontierView, state: str,
         out["measured_track"]["timings"] = rates.get("timings") or {}
         out["measured_track"]["timings"].update(
             core.get("_measure_timings") or {})
+        # Coverage is a rung's: it counts the rows a priced point is made
+        # of. A line of a whole context is the best any one deployment
+        # reaches (`frontier.line_front`), so it also bends where two of
+        # them hand over — those vertices are no point of the cloud and
+        # have no rows to measure.
         out["measured_track"]["coverage"] = {
             sk: frontier_coverage([_point_coverage(cov, cloud.tokens[id(p)],
                                                    core)
-                                   for p in pts], cov["keys"])
+                                   for p in pts if not p.get("interpolated")],
+                                  cov["keys"])
             for sk, pts in out["frontier"].items()}
     return out
 

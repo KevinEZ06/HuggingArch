@@ -1076,6 +1076,7 @@ export function Gallery() {
       // All three lines are clickable, so all three are checked.
       for (const p of [...c.series.points, ...(c.series.measured || []),
                        ...(c.series.partial || [])]) {
+        if (p.layout == null) continue;  // a band vertex, not a rung
         const par = rows.get(p.layout)?.parallel as Record<string, unknown> | undefined;
         if (!par || !p.batch || !linkableDeployment(par)) out.add(p.layout);
       }

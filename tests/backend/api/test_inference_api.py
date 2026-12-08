@@ -223,15 +223,24 @@ class TestDefaultsEndpoint:
         views = out["fronts"]["sol"]
         assert len(views["by_batch"]) == 4 and len(views["by_row"]) == 4
         assert len(views["envelope"]) == 2
-        for lines in views.values():
+        for name, lines in views.items():
             for line in lines:
                 at = [p for p in out["points"]
                       if all(p[d] == v for d, v in line["group"].items())]
                 beaten = lambda p, at=at: any(
                     q["tok_s_per_user"] >= p["tok_s_per_user"]
                     and q["tok_s_per_gpu"] >= p["tok_s_per_gpu"] and q != p for q in at)
-                assert sorted(map(key, line["frontier"])) == sorted(
-                    key(p) for p in at if not beaten(p))
+                # A line of several deployments is the best any ONE of them
+                # reaches (`frontier.line_front`), so beside its points it
+                # bends where they hand over. The points it keeps are still
+                # only undominated ones — and where each deployment on the
+                # line has a single batch, nothing can be read between
+                # rungs, so they are exactly the undominated points.
+                rungs = [p for p in line["frontier"] if not p.get("interpolated")]
+                undominated = sorted(key(p) for p in at if not beaten(p))
+                assert set(map(key, rungs)) <= set(undominated)
+                if name == "by_batch":
+                    assert sorted(map(key, rungs)) == undominated
         bad = client.post("/inference/estimate-sweep/frontier", json={"sweeps": []})
         assert bad.status_code == 422
 
@@ -304,13 +313,30 @@ class TestDefaultsEndpoint:
                           json={"sweep": sweep, "group_by": ["parallel"]})
         assert bad.status_code == 422
         # One line per deployment, and the card's envelope over them: the
-        # front the card alone draws.
+        # best any one of its deployments reaches at each interactivity
+        # (`frontier.envelope_front`), which rides those lines rather than
+        # cutting across them. It spans what the card alone fronts and
+        # bends where one deployment hands over to another — those
+        # vertices are no rung of anything, so they carry no batch.
         per = client.post("/inference/parallel-sweep/frontier", json={
             "sweep": sweep, "group_by": ["gpu_sku", "layout"],
             "envelope_by": ["gpu_sku"]}).json()
         alone = client.post("/inference/parallel-sweep/frontier", json={
             "sweep": sweep, "group_by": ["gpu_sku"]}).json()
+        # The card's band and the card drawn as ONE line are the same
+        # answer: a band is a line of a coarser grouping, so there is one
+        # construction, not two.
         assert per["envelopes"] == alone["series"]
+        (band,) = per["envelopes"]
+        # Every vertex that is not between batches is a rung of a line the
+        # view drew. (The reverse is NOT an invariant: a rung the card
+        # alone fronts can sit under another deployment's curve between
+        # its own rungs, and then the band passes above it.)
+        rungs = [p for p in band["frontier"] if not p.get("interpolated")]
+        on_lines = [p for s in per["series"] for p in s["frontier"]]
+        assert rungs and all(p in on_lines for p in rungs)
+        between = [p for p in band["frontier"] if p.get("interpolated")]
+        assert between and all(p["layout"] for p in between)
         assert len(per["series"]) > len(alone["series"])
         assert client.post("/inference/parallel-sweep/frontier", json={
             "sweep": sweep, "form": "line", "x": "batch",

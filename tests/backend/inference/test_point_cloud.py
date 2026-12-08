@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 import ast
+from itertools import pairwise
 import pathlib
 
 from backend.inference.capacity import CapacityKnobs, CapacitySweepPlan
@@ -476,7 +477,8 @@ def test_a_line_runs_along_the_context_for_either_phase():
 def test_a_deployments_line_is_its_own_batch_curve_and_drawn_once():
     """Grouped by `layout`, each line is one deployment through its batches
     — the one-GPU deployment once, not once per mode's ladder — and the
-    card's envelope (`envelope_by`) is the old one-front-per-card answer."""
+    card's envelope (`envelope_by`) is the card drawn as one line: a band
+    is a line of a coarser grouping, not a second construction."""
     cloud = [
         _cloud_point("B300", "tp1", 1, 1024, "b1", 1, 10.0),
         _cloud_point("B300", "tp1", 1, 1024, "b8", 8, 40.0),
@@ -499,6 +501,226 @@ def test_a_deployments_line_is_its_own_batch_curve_and_drawn_once():
     with pytest.raises(ValueError, match="whole lines"):
         frontier_view(cloud, dims=POINT_DIMS, fix={}, group_by=["layout"],
                       envelope_by=["gpu_sku"])
+
+
+def test_a_line_of_several_deployments_is_a_band_over_them():
+    """Which lines this applies to is the LINE's own question, answered
+    once (`frontier.line_front`), not something each page remembers to ask
+    for.
+
+    A line grouped by deployment is one batch ladder, and its curve is its
+    front — no vertex of it is between batches. A line grouped by anything
+    coarser — a whole card here, a context on the Gallery, a model row on
+    Compare — is several ladders, and the chord between two of them is the
+    optimistic reading this exists to remove, so such a line is the band
+    over its deployments instead. The two are then the same construction
+    asked at two grains: the card's line IS the envelope over its layouts'
+    lines.
+    """
+    cloud = [
+        _cloud_point("B300", "tp_tp", 8, 1024, "b1", 1, 8.0),
+        _cloud_point("B300", "tp_tp", 8, 1024, "b8", 8, 60.0),
+        _cloud_point("B300", "tp_tp", 8, 1024, "b64", 64, 100.0),
+        _cloud_point("B300", "dp_ep", 16, 1024, "b8", 8, 40.0),
+        _cloud_point("B300", "dp_ep", 16, 1024, "b64", 64, 220.0),
+    ]
+    by_layout = frontier_view(cloud, dims=POINT_DIMS, fix={},
+                              group_by=["gpu_sku", "layout"])["series"]
+    assert all(not p.get("interpolated")
+               for s in by_layout for p in s["frontier"])
+    (card,) = frontier_view(cloud, dims=POINT_DIMS, fix={},
+                            group_by=["gpu_sku"])["series"]
+    assert any(p.get("interpolated") for p in card["frontier"])
+    # Every rung the card's line keeps is a point of one of those lines,
+    # and the vertices between them name the deployment that owns the
+    # stretch — a reader can tell which deployment to run anywhere on it.
+    drawn = [p for s in by_layout for p in s["frontier"]]
+    for p in card["frontier"]:
+        assert p in drawn or (p["layout"] in {"tp_tp8", "dp_ep16"}
+                              and p.get("interpolated"))
+    # And asked as a band over those same lines, it is the same answer.
+    both = frontier_view(cloud, dims=POINT_DIMS, fix={},
+                         group_by=["gpu_sku", "layout"],
+                         envelope_by=["gpu_sku"])
+    assert both["envelopes"] == [card]
+
+
+def test_an_envelope_rides_its_lines_and_never_cuts_across_them():
+    """The band over several deployments is the best any ONE of them
+    reaches at each interactivity, so it follows their curves, waits flat
+    left of a curve's most-throughput end, and steps down where a
+    deployment runs out of batches.
+
+    The front over the POINTS reads otherwise, and optimistically: A ends
+    at 110 tok/s per user and the next deployment that serves a faster
+    reader, C, tops out at 400 per GPU, so that front slopes from A's last
+    rung down to C's first and claims 678 per GPU at 150 per user, where
+    nothing reaches more than 400. No deployment is on that slope:
+    splitting a fleet between A and C averages their throughput, but a
+    user is served by one of them, so interactivity does not average with
+    it.
+    """
+    from backend.inference.frontier import envelope_front, pareto_front
+
+    def pt(user, gpu, layout, batch):
+        return {"tok_s_per_user": float(user), "tok_s_per_gpu": float(gpu),
+                "layout": layout, "batch": batch, "batch_key": f"b{batch}"}
+
+    a = [pt(100, 1000, "A", 16), pt(110, 900, "A", 8)]
+    b = [pt(110, 150, "B", 32), pt(600, 70, "B", 4)]
+    c = [pt(200, 400, "C", 64), pt(800, 40, "C", 2)]
+    # A line as a view publishes it: what it is, and the front it drew.
+    front = envelope_front([{"group": {"layout": name}, "frontier": line}
+                            for name, line in (("A", a), ("B", b), ("C", c))])
+    drawn = [(p["tok_s_per_user"], p["tok_s_per_gpu"]) for p in front]
+    # Most interactive first, like every front of this module — the two
+    # vertices at one interactivity are the step down, in drawing order.
+    assert drawn == [(800.0, 40.0), (200.0, 400.0), (110.0, 400.0),
+                     (110.0, 900.0), (100.0, 1000.0)]
+    # The two vertices at 110 are A dropping out: it has no batch that
+    # serves one user faster, so the band steps down to what C reaches.
+    # Flat from there to C's own first rung, because a deployment that
+    # gives every user 200 tok/s also answers a reader who asked for 110.
+    flat = [p for p in front if p.get("interpolated")]
+    assert [(p["tok_s_per_user"], p["layout"]) for p in flat] == [(110.0, "C")]
+    # On the flat part the line IS its most-throughput rung, held: same
+    # deployment, same batch, serving a reader who asked for less. So that
+    # batch is named, by the coordinate rather than by a phase's count of
+    # it. A vertex genuinely between two batches names none, which is how
+    # the two kinds are told apart.
+    assert flat[0]["batch_key"] == "b64"
+
+    # Second route: the band's value read off the drawn segments against
+    # the definition the axes state — at x, the most any ONE deployment
+    # outputs while serving every user at least x tokens/s — worked out
+    # from the lines themselves, at a hundred interactivities the vertex
+    # construction never saw.
+    def band(x):
+        segments = list(pairwise(reversed(drawn)))
+        return max(y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+                   for (x0, y0), (x1, y1) in segments if x0 <= x <= x1)
+
+    def on(line, x):
+        """What one deployment reaches for a reader asking for x: its own
+        curve where it covers x, its most-throughput rung left of that, and
+        nothing once x is past its last rung."""
+        if x > line[-1]["tok_s_per_user"]:
+            return 0.0
+        if x <= line[0]["tok_s_per_user"]:
+            return line[0]["tok_s_per_gpu"]
+        lo = max((p for p in line if p["tok_s_per_user"] <= x),
+                 key=lambda p: p["tok_s_per_user"])
+        hi = min((p for p in line if p["tok_s_per_user"] >= x),
+                 key=lambda p: p["tok_s_per_user"])
+        if hi["tok_s_per_user"] == lo["tok_s_per_user"]:
+            return lo["tok_s_per_gpu"]
+        share = ((x - lo["tok_s_per_user"])
+                 / (hi["tok_s_per_user"] - lo["tok_s_per_user"]))
+        return (lo["tok_s_per_gpu"]
+                + (hi["tok_s_per_gpu"] - lo["tok_s_per_gpu"]) * share)
+
+    def reachable(x):
+        return max(on(line, x) for line in (a, b, c))
+
+    chord = pareto_front([p for line in (a, b, c) for p in line])
+    for i in range(1, 100):
+        x = 100.0 + i * (800.0 - 100.0) / 100.0
+        assert band(x) == pytest.approx(reachable(x), rel=1e-12)
+    # Where A drops out, the front over the POINTS slopes from A's last
+    # rung down to C's first instead of stepping, and claims 678 tok/s per
+    # GPU at 150 per user — two thirds more than anything reaches there.
+    assert band(150.0) == 400.0 and reachable(150.0) == 400.0
+    points = sorted((p["tok_s_per_user"], p["tok_s_per_gpu"]) for p in chord)
+    (x0, y0), (x1, y1) = next(pq for pq in pairwise(points)
+                              if pq[0][0] <= 150.0 <= pq[1][0])
+    assert y0 + (y1 - y0) * (150.0 - x0) / (x1 - x0) == pytest.approx(677.8, abs=0.1)
+
+
+def test_a_band_is_the_best_of_its_lines_at_every_interactivity():
+    """The property, on two thousand random shapes: read the published
+    band anywhere and it equals the best any ONE line reaches there, and
+    it never climbs as the reader asks for more.
+
+    The construction walks breakpoints, solves crossings and drops
+    vertices that bend nothing; this asks the definition instead, off the
+    drawn segments, at forty interactivities per shape. A tie at a rung —
+    which is common, the one-GPU deployment being on every mode's ladder —
+    once handed a whole interval to a line that was already overtaken
+    there, and the band dipped a third below every line before climbing
+    back; no shape below bends that way.
+    """
+    import random
+    from backend.inference.frontier import envelope_front
+
+    def reaches(line, x):
+        rungs = sorted((p["tok_s_per_user"], p["tok_s_per_gpu"]) for p in line)
+        if x > rungs[-1][0]:
+            return None
+        if x <= rungs[0][0]:
+            return rungs[0][1]
+        (x0, y0), (x1, y1) = next(pair for pair in pairwise(rungs)
+                                  if pair[0][0] <= x <= pair[1][0])
+        return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+    def band(front, x):
+        drawn = [(p["tok_s_per_user"], p["tok_s_per_gpu"]) for p in front][::-1]
+        if len(drawn) == 1:
+            return drawn[0][1] if drawn[0][0] == x else None
+        return max((y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+                    for (x0, y0), (x1, y1) in pairwise(drawn) if x0 <= x <= x1),
+                   default=None)
+
+    rng = random.Random(7)
+    for _ in range(2000):
+        lines = []
+        for n in range(rng.randint(2, 5)):
+            xs = sorted(rng.sample(range(1, 9), rng.randint(1, 4)))
+            ys = sorted(rng.sample(range(1, 9), len(xs)), reverse=True)
+            lines.append({"group": {"layout": f"L{n}"},
+                          "frontier": [{"tok_s_per_user": float(x),
+                                        "tok_s_per_gpu": float(y),
+                                        "layout": f"L{n}", "batch": 1}
+                                       for x, y in zip(xs, ys, strict=True)]})
+        front = envelope_front(lines)
+        drawn = [(p["tok_s_per_user"], p["tok_s_per_gpu"]) for p in front][::-1]
+        assert all(y1 <= y0 + 1e-12 for (_, y0), (_, y1) in pairwise(drawn)), \
+            f"the band climbs: {drawn} over {lines}"
+        lo, hi = drawn[0][0], drawn[-1][0]
+        for n in range(41):
+            x = lo + (hi - lo) * n / 40
+            want = max(v for line in lines
+                       if (v := reaches(line["frontier"], x)) is not None)
+            assert band(front, x) == pytest.approx(want, rel=1e-9), \
+                f"at {x}: {band(front, x)} for {drawn} over {lines}"
+
+
+def test_a_band_vertex_says_only_what_its_line_declared():
+    """A vertex that is no rung carries the line's OWN declaration — its
+    group — and nothing read back off its points.
+
+    A line with a single rung has every coordinate constant across it, so
+    reading the constants off the points would stamp that rung's batch on
+    a vertex that is between batches: a point that says "no batch here"
+    and names one. The deployment that owns the stretch is still named,
+    because that is what the group says.
+    """
+    from backend.inference.frontier import envelope_front
+    one = {"group": {"layout": "MAX-ONLY", "mode": "dp_ep", "num_gpus": 8},
+           "frontier": [{"tok_s_per_user": 300.0, "tok_s_per_gpu": 300.0,
+                         "layout": "MAX-ONLY", "batch_key": "max",
+                         "batch": 64}]}
+    ladder = {"group": {"layout": "B", "mode": "tp_tp", "num_gpus": 8},
+              "frontier": [{"tok_s_per_user": 400.0, "tok_s_per_gpu": 40.0,
+                            "layout": "B", "batch_key": "b1", "batch": 1},
+                           {"tok_s_per_user": 100.0, "tok_s_per_gpu": 200.0,
+                            "layout": "B", "batch_key": "b8", "batch": 8}]}
+    (flat,) = [p for p in envelope_front([one, ladder])
+               if p.get("interpolated") and p["layout"] == "MAX-ONLY"]
+    # Its group, the two axes, and the batch it is held at — not the
+    # rung's own count of that batch, nor anything else the rung carries.
+    assert flat == {**one["group"], "tok_s_per_user": 100.0,
+                    "tok_s_per_gpu": 300.0, "interpolated": True,
+                    "batch_key": "max"}
 
 
 def test_a_layout_name_is_one_deployment():

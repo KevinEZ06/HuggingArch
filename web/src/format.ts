@@ -201,3 +201,10 @@ export function compressRanges(indices: number[]): string {
   ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
   return ranges.join(", ");
 }
+
+/** A batch rung's name, as the cloud keys it (`frontier.LADDER_DIM`:
+ *  `b8`, `max`). One renderer: a hold control's label and a band
+ *  vertex's hover say the same words for the same rung. */
+export function batchKeyLabel(key: string): string {
+  return key === "max" ? "max batch" : `batch ${key.replace(/^b/, "")}`;
+}

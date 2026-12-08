@@ -755,8 +755,9 @@ class ParallelFrontierRequest(BaseModel):
     form — each line its Pareto frontier (`frontier`), or its points along
     `x` (`line`: GPU count, per-GPU decode batch or context). A frontier
     may also ask for the envelope over coarser groups of its lines
-    (`envelope_by`: each card's front over all its deployments, drawn over
-    the deployments' own lines).
+    (`envelope_by`: per card, the best any one of its deployments
+    reaches at each interactivity — a band that rides those lines, which
+    is simply a line of that coarser grouping, `frontier.line_front`).
 
     Which (phase, form) pairs the cloud can actually answer is the cloud's
     own answer, published with every view (`frontier.view_forms`); this

@@ -3,7 +3,7 @@ import type { EChartsOption } from "echarts";
 import { AXIS, HaChart, interactiveBits } from "../charts/HaChart";
 import { fetchJson, isAbort } from "../api";
 import { SWEEP_COLORS, SWEEP_SEQ_LENS, type SweepHit } from "../compare";
-import { fmtCompact, formatNumber, fmtSeqLabel } from "../format";
+import { batchKeyLabel, fmtCompact, formatNumber, fmtSeqLabel } from "../format";
 
 const BATCH_OPTS = [
   { value: "all", label: "all (curves)" },
@@ -28,6 +28,13 @@ type CloudPt = {
   tok_s_per_gpu_measured?: number;
   refused?: string;
   reason?: string;
+  /** A vertex of a front that is no point of any row: where two
+   *  deployments hand the curve over, or where one's flat part begins
+   *  (`frontier.line_front`). It carries the rates its front is built on
+   *  and the row it belongs to, not a step this page can open. */
+  interpolated?: boolean;
+  tok_s_per_user?: number;
+  tok_s_per_user_measured?: number;
 };
 type Front = { group: { context: number; batch_key?: string; row?: number }; frontier: CloudPt[] };
 /** `/inference/estimate-sweep/frontier`: every row's points and, per track,
@@ -105,14 +112,28 @@ export function CompareTradeoff({
     ?.frontier.map((p) => p.row) || []);
   // A point on this track, as drawn: TPOT in ms against tokens/s per GPU.
   const xy = (p: CloudPt): [number, number] | null => {
-    const tpot = measured ? p.tpot_measured_s : p.tpot_s;
+    // A step's time per output token and the rate one request sees are
+    // the same fact in two units (`frontier.AXES`: the cloud publishes
+    // both for every point it prices). A vertex between two points is
+    // built on the rate — that is the axis a front is picked on — so it
+    // states the rate and this page reads the time off it.
+    const rate = measured ? p.tok_s_per_user_measured : p.tok_s_per_user;
+    const tpot = (measured ? p.tpot_measured_s : p.tpot_s)
+      ?? (rate ? 1 / rate : null);
     const thru = measured ? p.tok_s_per_gpu_measured : p.tok_s_per_gpu;
     return tpot == null || thru == null ? null : [tpot * 1000, thru];
   };
   const rowLabel = (row: number) => labels[answered[row]] || `#${answered[row] + 1}`;
   const rowColor = (row: number) => SWEEP_COLORS[answered[row] % SWEEP_COLORS.length];
+  // What a point is: a rung names its batch, a vertex of a band either
+  // names the batch it is held at or says it is between two of them
+  // (`frontier.envelope_front`).
+  const atBatch = (p: CloudPt) => (
+    !p.interpolated ? `batch ${p.batch ?? "—"}`
+      : p.batch_key != null ? `${batchKeyLabel(p.batch_key)}, faster than asked here`
+        : "between its batches");
   const pointTip = (p: CloudPt, v: [number, number]) =>
-    `${rowLabel(p.row)} · batch ${p.batch ?? "—"}: ${v[0].toFixed(2)} ms, ${formatNumber(Math.round(v[1]))} tok/s per GPU`;
+    `${rowLabel(p.row)} · ${atBatch(p)}: ${v[0].toFixed(2)} ms, ${formatNumber(Math.round(v[1]))} tok/s per GPU`;
   const raw: Omit<Pt, "ratio" | "isBase">[] = [];
   for (const p of (data?.points || []).filter(at)) {
     const v = xy(p);
@@ -169,7 +190,11 @@ export function CompareTradeoff({
       ...(envelope.length ? [{
         type: "line" as const,
         name: "envelope",
-        data: envelope.map(({ p, v }) => ({ value: v, tip: `envelope · ${pointTip(p, v)}` })),
+        // A vertex between two deployments' rungs is a bend of the band,
+        // not a point anyone runs, so it carries no marker.
+        data: envelope.map(({ p, v }) => ({
+          value: v, tip: `envelope · ${pointTip(p, v)}`,
+          ...(p.interpolated ? { symbol: "none" } : {}) })),
         symbol: "diamond",
         symbolSize: 11,
         lineStyle: { color: "rgba(16,185,129,0.55)", width: 2, type: "dashed" as const },

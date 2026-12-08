@@ -12,7 +12,7 @@ derived from the cloud itself (`view_forms`), not declared per phase.
 """
 from __future__ import annotations
 
-from itertools import product
+from itertools import pairwise, product
 from typing import (Any, Dict, List, Literal, Mapping, Optional, Sequence,
                     Tuple, get_args)
 
@@ -327,6 +327,251 @@ def pareto_front(points: List[dict], *, phase: str = "decode",
     return front
 
 
+#: The one coordinate a line may move ALONG: a deployment's batch ladder.
+#: Between two of its rungs the same deployment is running at a batch
+#: between them, which is why a curve may be read between its points at
+#: all (`line_front`). Every other coordinate names a different curve.
+LADDER_DIM = "batch_key"
+
+
+def envelope_front(lines: Sequence[Mapping[str, Any]], *,
+                   phase: str = "decode", track: str = "sol") -> List[dict]:
+    """The best any ONE of these curves reaches at each interactivity: a
+    band that rides whichever curve is uppermost and switches where they
+    cross, hugging them rather than cutting across.
+
+    Each curve is given the way a view publishes a line — its `group` and
+    its `frontier` — and is one deployment through its batches, which is
+    what `line_front` (the caller) sorts out and why a stretch between two
+    rungs may be read at all. The band is then the pointwise MAX OF THE
+    CURVES. It is not the Pareto front over their POINTS: that front's
+    chords join rungs of two DIFFERENT deployments, and under the reading
+    the axes state — every user served at least x tokens/s — nothing is on
+    such a chord. Splitting a fleet between two deployments averages their
+    throughput but not their interactivity, since a user is served by one
+    of them; so at x the reachable throughput is what a single deployment
+    reaches at x, and a chord over the dip between two of them reads
+    optimistic by exactly the dip.
+
+    Two shapes follow from that reading and are the band's own, not any
+    curve's. Left of a curve's most-throughput rung the curve still
+    counts, flat: a deployment giving every user 120 tok/s also answers a
+    reader who asked for 60, at the same throughput and the same batch —
+    so the band is non-increasing, like the curves under it. Right of a
+    curve's last rung the curve is gone — it has no batch that serves one
+    user faster — so the band steps down vertically there, which is that
+    deployment dropping out rather than a curve nobody can reach.
+
+    A vertex that is a rung IS that rung, with its hover and its name. A
+    vertex where two curves cross, or where a curve's flat part begins,
+    carries the owning curve's group, the two axes and `interpolated`;
+    the flat kind also carries the batch it is held at (`LADDER_DIM`),
+    which is the one it is running. Every caller is a view of a cloud, so a vertex
+    cannot be mistaken for a point of one: it is in no cloud.
+    """
+    user, gpu = AXES[phase][track]
+    curves: List[List[dict]] = []
+    groups: List[Mapping[str, Any]] = []
+    for line in lines:
+        pts = sorted((p for p in line["frontier"] if p.get(user) is not None
+                      and p.get(gpu) is not None),
+                     key=lambda p: float(p[user]))
+        if not pts:
+            continue
+        # Each line is a front of its own (`pareto_front`): one throughput
+        # per interactivity, falling as the reader asks for more. The band
+        # reads the stretches between rungs, so a line that doubles back
+        # or answers one interactivity twice has no stretch to read and is
+        # refused here rather than quietly halved.
+        for a, b in pairwise(pts):
+            if float(a[user]) >= float(b[user]) or float(a[gpu]) <= float(b[gpu]):
+                raise ValueError(
+                    f"an envelope is over fronts; this line holds "
+                    f"({a[user]}, {a[gpu]}) and ({b[user]}, {b[gpu]})")
+        curves.append(pts)
+        groups.append(line.get("group") or {})
+    if not curves:
+        return []
+    breaks = sorted({float(p[user]) for c in curves for p in c})
+
+    def value(c: List[dict], x: float) -> Optional[float]:
+        """What line `c` reaches for a reader who asks for `x` tok/s per
+        user: its own curve where it covers x, its most-throughput end
+        left of that, and nothing at all right of its last rung. Each line
+        is a front (one throughput per interactivity), which is what the
+        caller checked."""
+        if x <= float(c[0][user]):
+            return float(c[0][gpu])
+        if x > float(c[-1][user]):
+            return None
+        # A rung answers for itself. Reading it off the segment instead
+        # would land an ulp away from the rung's own number, and a vertex
+        # an ulp off a rung is published as a point between batches —
+        # drawn without a marker, and with no batch to hover.
+        for p in c:
+            if float(p[user]) == x:
+                return float(p[gpu])
+        for a, b in pairwise(c):
+            xb = float(b[user])
+            if x <= xb:
+                xa, ya, yb = float(a[user]), float(a[gpu]), float(b[gpu])
+                return ya + (yb - ya) * (x - xa) / (xb - xa)
+        raise AssertionError(f"{x} is inside the line but on no segment")
+
+    verts: List[Tuple[float, float, int]] = []
+
+    def push(x: float, y: float, i: int) -> None:
+        if verts and verts[-1][0] == x and verts[-1][1] == y:
+            return
+        verts.append((x, y, i))
+
+    def rung_at(c: List[dict], x: float, y: float) -> Optional[dict]:
+        return next((p for p in c if float(p[user]) == x
+                     and float(p[gpu]) == y), None)
+
+    def owner(ranked: Dict[int, Tuple[float, ...]], x: float,
+              y: Optional[float] = None) -> int:
+        """Which line holds the band at `x` — the highest there, and where
+        two are equally high, which of them is NAMED (a hover and a label
+        read the owner off the band).
+
+        Lines are ranked by the tuple given: the throughput at `x` first,
+        then whatever tells two lines apart just past it, because a line
+        that is level here and higher a moment later is the one that holds
+        the stretch, and handing it the band here is what keeps the
+        crossing scan below from having to notice a hand-over at zero
+        distance. Only lines the ranking cannot tell apart reach the tie
+        rule: the line that already held the band keeps it, then one with a
+        rung at this exact point, then the first drawn. Ties are not rare —
+        the one-GPU deployment is on every mode's ladder, and two layouts
+        can reach the same rate."""
+        top = max(ranked.values())
+        tied = [i for i, v in ranked.items() if v == top]
+        if verts and verts[-1][2] in tied:
+            return verts[-1][2]
+        at = top[0] if y is None else y
+        return next((i for i in tied
+                     if rung_at(curves[i], x, at) is not None), tied[0])
+
+    def best_at(x: float) -> Tuple[float, int]:
+        at = {i: (v,) for i, c in enumerate(curves)
+              if (v := value(c, x)) is not None}
+        return max(at.values())[0], owner(at, x)
+
+    for lo, hi in pairwise(breaks):
+        push(lo, *best_at(lo))
+        # Only the lines that cover the whole interval are linear across
+        # it; one that ends at `lo` owned the vertex above and then drops
+        # out, which is the vertical step this leaves behind.
+        span = {i: (value(c, lo), value(c, hi)) for i, c in enumerate(curves)}
+        span = {i: (a, b) for i, (a, b) in span.items()
+                if a is not None and b is not None}
+        if not span:
+            continue
+        # Ranked by where the line is at `lo` AND at `hi`: a line level
+        # here and higher at the far end already holds this stretch, and
+        # the scan below only looks for overtakes strictly inside the
+        # interval — hand it the band at `lo` instead and nothing is
+        # missed at zero distance.
+        cur = owner(span, lo)
+        push(lo, span[cur][0], cur)
+        t = 0.0
+        while True:
+            a, b = span[cur]
+            over: Dict[int, float] = {}
+            for j, (c0, c1) in span.items():
+                # Where j overtakes cur inside the interval: j is at or
+                # below cur at `lo` and rising against it (`gap` widens).
+                here, far = c0 - a, c1 - b
+                if j == cur or far <= here:
+                    continue
+                crossed = -here / (far - here)
+                if t < crossed < 1.0:
+                    over[j] = crossed
+            if not over:
+                break
+            t = min(over.values())
+            rivals = {j: (span[j][1],) for j, at in over.items() if at == t}
+            x, y = lo + (hi - lo) * t, a + (b - a) * t
+            cur = owner(rivals, x, y)
+            push(x, y, cur)
+    push(breaks[-1], *best_at(breaks[-1]))
+
+    kept: List[Tuple[int, dict]] = []
+    for x, y, i in verts:
+        rung = rung_at(curves[i], x, y)
+        # A vertex that is no rung still belongs to a line, and the band
+        # names which one owns each stretch. What that line holds constant
+        # is the line's OWN declaration (its `group`), not something read
+        # back off its points: a line with a single rung has every
+        # coordinate constant across it, and copying those would stamp a
+        # batch on a vertex that is between batches.
+        point = rung
+        if point is None:
+            point = {**groups[i], user: x, gpu: y, "interpolated": True}
+            head = curves[i][0]
+            if x < float(head[user]):
+                # The flat part: left of its most-throughput rung the
+                # curve is THAT rung, held — the same deployment at the
+                # same batch, serving a reader who asked for less than it
+                # gives. So the vertex names the batch it is held at, by
+                # the coordinate (`LADDER_DIM`) rather than by any one
+                # phase's count of it. It is known here and only here: a
+                # vertex without it is the other kind, genuinely between
+                # two of the curve's batches.
+                point[LADDER_DIM] = head.get(LADDER_DIM)
+        # Every rung of every line is a candidate vertex here, so a stretch
+        # one line owns alone arrives cut into as many pieces as the other
+        # lines have rungs. A vertex bends the band only where the line
+        # that owns it bends — at a rung of that line — or where the band
+        # changes hands, so the rest are dropped. The first vertex is the
+        # band's end and stays whatever it is.
+        while (len(kept) >= 2 and "interpolated" in kept[-1][1]
+               and kept[-1][0] == i == kept[-2][0]):
+            kept.pop()
+        kept.append((i, point))
+    # Most interactive first, as every front of this module is
+    # (`pareto_front`): a band is read in the same direction as the
+    # lines it is over.
+    return [point for _, point in reversed(kept)]
+
+
+def line_front(points: Sequence[dict], *, group: Mapping[str, Any],
+               dims: Sequence[str], phase: str = "decode",
+               track: str = "sol") -> List[dict]:
+    """The curve ONE line of a view draws through its points.
+
+    A line is read between its points — that is what drawing it as a line
+    means — and only one coordinate may be read across: the batch
+    (`LADDER_DIM`). Between two rungs of one deployment the same
+    deployment is running at a batch in between, so the segment is real.
+    Nothing else is: two rungs of different deployments, different cards,
+    different contexts or (on Compare) different models have no in-between
+    anyone can run.
+
+    So a line is grouped into the curves its points actually lie on — one
+    per deployment, everything but the batch held — each its own Pareto
+    front, and the line is the best any one of them reaches at each
+    interactivity (`envelope_front`). When the line already names one
+    deployment, that is one curve and this is exactly its front; when it
+    does not — a mode across GPU counts, a context across every layout, a
+    card with nothing else held — the old answer joined two deployments'
+    rungs with a chord nobody runs on, reading optimistic over the dip
+    between them.
+    """
+    held = [d for d in dims if d != LADDER_DIM]
+    curves: Dict[Tuple[Any, ...], List[dict]] = {}
+    for p in points:
+        curves.setdefault(tuple(p[d] for d in held), []).append(p)
+    lines = []
+    for key, pts in sorted(curves.items(), key=lambda kv: str(kv[0])):
+        front = pareto_front(pts, phase=phase, track=track)
+        if front:
+            lines.append({"group": {**group, **dict(zip(held, key, strict=True))},
+                          "frontier": front})
+    return envelope_front(lines, phase=phase, track=track)
+
+
 def _view_groups(cloud: Sequence[dict], *, dims: Sequence[str],
                  fix: Mapping[str, Sequence[Any]], group_by: Sequence[str]
                  ) -> Tuple[Dict[Tuple[Any, ...], List[dict]],
@@ -502,18 +747,28 @@ def frontier_view(cloud: Sequence[dict], *, dims: Sequence[str],
                   phase: str = "decode", track: str = "sol",
                   envelope_by: Optional[Sequence[str]] = None) -> dict:
     """The points of `cloud` held and grouped as `_view_groups` says, one
-    line per group, each line its `pareto_front` on the phase's axes on
-    `track`, with the controls' `values`.
+    line per group, each line the curve its points lie on (`line_front`)
+    on the phase's axes on `track`, with the controls' `values`.
 
-    With `envelope_by`, the view also publishes `envelopes`: the same held
-    points grouped by those coarser dimensions, each group's front — one
-    per card over every deployment drawn, with `["gpu_sku"]`. An envelope is
-    over whole lines, so its dimensions are among `group_by`."""
+    With `envelope_by`, the view also publishes `envelopes`: the same
+    points grouped by those coarser dimensions — one band per card over
+    every deployment drawn, with `["gpu_sku"]`. A band is a line of that
+    coarser grouping, which is already the best any one of its
+    deployments reaches at each interactivity (`line_front`). An envelope
+    is over whole lines, so its dimensions are among `group_by`."""
     def fronts(by: Sequence[str]) -> Tuple[List[dict], Dict[str, List[Any]]]:
         groups, values = _view_groups(cloud, dims=dims, fix=fix, group_by=by)
-        return [{"group": {**_fixed_by(by, pts), **dict(zip(by, k, strict=True))},
-                 "frontier": pareto_front(pts, phase=phase, track=track)}
-                for k, pts in groups.items()], values
+        out = []
+        for k, pts in groups.items():
+            group = {**_fixed_by(by, pts), **dict(zip(by, k, strict=True))}
+            line = {"group": group,
+                    "frontier": line_front(pts, group=group, dims=dims,
+                                           phase=phase, track=track)}
+            # A line that draws nothing says why (`absences`): its points
+            # were refused, and the reader is owed the refusal rather than
+            # a missing line.
+            out.append(line)
+        return out, values
 
     series, values = fronts(group_by)
     out: Dict[str, Any] = {"series": series}
@@ -522,6 +777,12 @@ def frontier_view(cloud: Sequence[dict], *, dims: Sequence[str],
         if loose:
             raise ValueError(f"an envelope is over whole lines; {loose} are "
                              f"not among the lines' dimensions {list(group_by)}")
+        # A band is a line of a coarser grouping and nothing else: a line
+        # already rides the curves its points lie on (`line_front`), so
+        # asking for the card with the deployments let go gives the band
+        # over them. One production site, and the two answers a page can
+        # ask for — this band, and the card drawn as a single line — are
+        # the same answer by construction.
         out["envelopes"], _values = fronts(envelope_by)
     return {**out, **_view_payload(cloud, dims=dims, values=values,
                                    phase=phase, track=track)}
