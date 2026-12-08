@@ -1,0 +1,344 @@
+# A module of your own, written by the agent
+
+## What this is for
+
+Today, in the Playground's module comparison, "my modules" can only be a
+library component with numbers you chose: a saved row is a component name
+plus a set of dims (`backend/service/module_variants.py`,
+`backend/service/routes/modules.py`). There is no way to get a module whose
+*graph* is yours — a different attention, a gate the library does not have.
+The describe agent can already write such a graph, but only buried inside a
+whole model, where nothing can compare it or swap it.
+
+The goal: you describe a module in words, the agent writes it, and from then
+on it behaves like any other module — a comparison column, and (last step) a
+component you can swap into a slot of another model.
+
+## The shape
+
+One sentence: **a module of your own IS one of your records, and the record
+says so.**
+
+- The graph is a component yaml in that record's `new_component_yamls`
+  (`backend/spec_worker/records.py`). That field already exists, is already
+  versioned with the record, already locked per (owner, model), and already
+  materialized into an overlay's `components/drafts/`
+  (`backend/spec_worker/overlay.py:635`). No new store.
+- What the agent writes is still **a model**: a spec that names a `base:`
+  model and points one slot at the new component. That model is the
+  component's **host** — the word `module_bench` already uses for the model a
+  component is evaluated inside (`module_bench._call_site`,
+  `component_calls`). The host is what gives the component bound dims, a
+  role, a call site, and a verdict from the same validate a described model
+  gets (`checkpoint: absent`). "Host" here is always **a model** — the
+  service layer uses the word for two other things
+  (`spec_generation_locks.host_id` is a machine, `records._hosted()` is the
+  Supabase backend) and this is neither. Record keying and the run lock do not change:
+  still `(owner, custom:<name>)`.
+- **The record declares what it offers.** One nullable field,
+  `offers_component`: the name of the component this record declares as a
+  module of its own; null means a whole model, exactly as today. It is
+  declared once, by the turn that writes it, and every consumer reads it —
+  nobody infers it from a name, a slot, or another table.
+
+### Why there is no new row and no pointer
+
+The first version of this plan gave `user_module_variants` a
+`source_model_id` pointing at the record. That was wrong twice over: the
+component name then lived both in the row and in the record, and the pointer
+needed a revision plus rules for edit / restore / delete of its target. A
+record is already named, already versioned, already owned. So:
+
+- `user_module_variants` is **unchanged**. It keeps meaning exactly what it
+  means today: dims over a *library* component.
+- "My modules" becomes: my variants (dims over a library component) **and**
+  my records that offer a component. Two kinds of row in one list, each read
+  from its own owner, neither derived from the other.
+- **Out of scope:** saving dims over your *own* module. Your module's dims
+  are its host's; to change them you ask the agent or edit the files. A
+  variant row over an own component would reintroduce the pointer.
+
+### Who owns `offers_component`
+
+- It is **declared by the writer, as a parameter**, not carried in the
+  snapshot's bag: `record_generation` gains `p_offers_component text DEFAULT
+  NULL`, and `records.record(..., offers_component=None)` locally. A record's
+  other record-level facts (`status`, `revision`) are not smuggled through
+  `snapshot_json` either; only `change`, which is per-write, is.
+- **It is sticky, and that is a NEW rule, not 0028's.** 0028's trigger is an
+  unconditional projection — a write naming no `change` has none, by design
+  (`supabase/migrations/0028_spec_generation_versions.sql:27`). This field is
+  the opposite: a write that names none LEAVES it standing, so a status
+  change, a promotion, a hand save or a restore cannot quietly turn a module
+  back into a plain model. Reusing 0028's shape here would do exactly that.
+- **The rule hangs on the bundle, not on whether a writer remembered.** The
+  field says what a record's bundle (`spec_yaml` + `new_component_yamls` —
+  the same content a version keeps) offers, so:
+  - **every write that writes the bundle declares or carries it**:
+    `record_generation`'s INSERT and UPDATE (the parameter),
+    `record_pending_generation`'s INSERT and its `ON CONFLICT DO UPDATE`
+    (`supabase/init.sql:1017` — a module is the likeliest spec to hit an
+    engine gap, and a `blocked_by_engine` record is where `/recheck` and
+    `needs_repair` start), and `promote_pending`, which **moves** a bundle
+    onto another row (`init.sql:1347`) and must move this with it, or the
+    content and the fact it describes part company.
+  - **every write that does not touch the bundle leaves it standing**:
+    `set_status`, a revision, a `pr_url`.
+  - `records._write_leaf` keeps the standing value when a write names none.
+  - `update_spec` (Agent Fix's bundle PATCH,
+    `backend/service/spec_generations.py:442`) is the one bundle writer that
+    does **not** name it, and the only thing that makes that sound is that
+    fix and refine are refused for a module record. **That 409 is load-bearing
+    for this rule, not a product preference** — if it is ever lifted,
+    `update_spec` has to carry the field first.
+  - The rule is written once as a table of (sequence of writes → expected
+    value) in a shared test helper, and **both** backends are driven through
+    it — the one obligation a rule implemented twice owes (§1.2). The table
+    includes `record_pending` → `/recheck` → promote, in **both** of
+    promote's branches (a standing mutable row and none). Those rows state
+    the local backend's own answer rather than being skipped there: it has
+    no pending slot and returns `none` (`records.py:351`, `:361`), and a row
+    that is quietly skipped is the local half of the rule going unguarded. A stateless
+    projection like `change` did not need this; a sticky rule does, because
+    that is the kind that drifts.
+
+### What its consumers owe
+
+Every consumer of a record, and what it does once the field is declared:
+
+| Consumer | A record that offers a component |
+|---|---|
+| `GET /api/spec/describe/mine` (`routes/describe.py:451`) | not listed — it is not one of your models |
+| `GET /api/account/modules` | listed. The route answers `{"variants": [...]}` filtered by `?component=` today (`routes/modules.py:55`); `variants` keeps meaning exactly that — dims over a library component — and own-graph modules come back under a second key, each row carrying an explicit `kind` (`library_dims` / `own_graph`) so no consumer guesses by which fields are present. `?component=` names a library component, so it never selects an own-graph row |
+| `GET /api/account/generations` (`routes/account.py:770`) | listed, as every record of yours is, carrying the field |
+| contribute → PR + corpus admission | **refused at `launch_spec_pr` and `launch_admission`** (`routes/spec.py:695`, `:711`) — the one door every path passes. The host is a probe, not a library model, and an admission would run a synthetic host against main's tree (`spec_pr.py:133`) and leave a maintainer-facing report on a review row. Refusing at the create-PR route alone is not enough: a PASS starts the admission itself (`spec.py:594` `on_record_pass` → `launch_admission`), from a user review (`account.py:831`) **and** an admin review (`admin.py:417`), and `/admission` re-runs without a `pr_url` (`account.py:1408`). §1.5: the rule gets one door, it is not carried by each launcher. The precedent is written in that same function's docstring — when a PASS's meaning was carried by hand, the second carrier forgot it |
+| `/recheck`, review | run as they do for any record: they judge the bundle the record holds, which includes the component. Only what a PASS *starts* is refused |
+| a describe follow-up turn (`routes/describe.py:139`) | reads the field from the record (not the snapshot) and rebuilds the module target from it, so the next turn writes a module again |
+| Agent Fix, refine | **refused for now** (409, saying a module of your own is changed by asking the agent). Their prompts are built elsewhere (`prepare_refine_prompt`, the fixer's seed) and do not carry the target, so letting them run would rewrite the host as a plain model and silently drop the component. Carrying the target into them is a follow-up, listed below |
+| analyze, the Inference pricing (99e162bd1) | unchanged. The host is a real model: analysing and pricing it is meaningful and stays available |
+
+## Batches
+
+Each batch is one commit, implementation + design review, squash-merged into
+local `main` only when both reviewers sign. **Nothing is pushed to origin in
+this campaign**: a push deploys production, and migrations 0028 and 0029 are
+not applied there yet.
+
+### B1 — the record says what it offers
+- `supabase/migrations/0029_record_offers_component.sql`: `spec_generations`
+  gets `offers_component text`; `record_generation` gains
+  `p_offers_component text DEFAULT NULL` with the sticky rule above (its
+  signature moves, so `test_writes_are_service_role_only`'s signature string
+  moves with it). `spec_generation_versions` does **not** get the column:
+  restore hands back content only (`describe.py:444`) and the field stays
+  standing by the rule above, so nothing would read it (§1.4, first
+  question). A reader is what would earn it.
+  Adding a parameter does not replace the function: `CREATE OR REPLACE` with
+  a longer argument list makes a second overload, and PostgREST chooses an
+  RPC by the named arguments in the body — with both present it refuses
+  ("could not choose the best candidate function"). So 0029 **drops** the
+  eight-argument `record_generation` (`supabase/init.sql:956`) and creates
+  the nine-argument one, re-granting it to `service_role`
+  (`init.sql:2807`). `init.sql` itself is not touched: it is the dump as of
+  before 0028 and the migrations layer onto it, which is how the supabase
+  suite builds a database (`tests/supabase/test_generation_rpcs.py:119`).
+- `backend/spec_worker/records.py`: `record()` takes `offers_component`;
+  `_write_leaf` implements the same sticky rule; `versions()` carries it.
+- `backend/service/spec_generations.py`: `_RECORD_COLUMNS` reads it, `record`
+  passes it, and `list_for_user`'s own inline select
+  (`spec_generations.py:285`) stops being a second hand-written column list.
+  Not by reading `_RECORD_COLUMNS`: that select omits `spec_yaml`,
+  `snapshot_json` and `new_component_yamls` deliberately
+  (`spec_generations.py:276`). The summary column set is **declared**, and
+  the full read is that set plus those three bundle columns — so a column
+  added for either is added once. It is what `/describe/mine`
+  (`describe.py:455`) and the modules list are served from, so a column
+  missing there is not an error — it is falsy, and every module quietly
+  lists as a plain model.
+- The sticky rule's shared expectations table + both backends driven through
+  it (the obligation above).
+- `backend/service/routes/describe.py`: `/describe/mine` lists only records
+  offering no component; the follow-up turn reads the field from the record.
+- `backend/service/routes/modules.py`: the "mine" list gains own-graph
+  modules read from records, each row carrying `kind`.
+- `backend/service/routes/spec.py`: `launch_spec_pr` and `launch_admission`
+  refuse a record that offers a component (the one door, as the table
+  above says — not the create-PR route).
+  `backend/service/routes/account.py` only refuses refine/fix, with the 409
+  above.
+
+### B2 — the agent writes one
+- `backend/spec_worker/_prompts/tasks.py`: a describe turn carries a **target
+  descriptor** — what to write, where, and under what name — instead of one
+  task body with an `if` in it. Two targets: a model (today's), and a module
+  (a draft component plus a host spec that calls it at the named slot). The
+  descriptor is the same fact as the record's `offers_component`; it is
+  declared in one place and both the prompt and the record read it. It
+  reaches `records.record` as its **own** `prep_result` key (`target`), not
+  through `prep_result["snapshot_fields"]` (`describe.py:255`) — that is the
+  snapshot bag this plan keeps it out of.
+- `backend/service/routes/describe.py`: the turn takes the module's name and
+  the slot it fills. Everything else — claim, overlay, failover, versions,
+  attachments, stop — is the path that already exists.
+
+### B3 — keep it only if it benches
+- **Whose gate this is.** No route writes an agent turn's record: the
+  worker's post-success hook does (`worker.py:1006`), on validate's verdict.
+  So "may this bundle become a record" is judged in exactly two places
+  today — that hook, and `_store_validated`'s validate for a hand save or a
+  restore (`describe.py:312`) — and the bench gate goes in **both**. It must
+  sit *before* the write, not after it: the records API has no delete
+  (`records.py` offers record / update_spec / promote), so a gate that reads
+  the record back afterwards has nothing to undo it with.
+- **The plumbing lands here, not in B4, because this gate is its first
+  consumer.** `module_bench` asks the library loader for its host today
+  (`module_bench.py:3506` `get_default_loader()` then `_match_model`, and
+  five more sites: `:473`, `:566`, `:2770`, `:2819`, `:2931`), and a
+  `custom:<name>` host exists only inside a user's overlay, where the
+  default loader cannot see it. So B3 takes `overlay_dir` and routes through
+  `arch.loader.serving_loader`. Keeping that in B4 would leave B3's
+  implementer with a gate that cannot see its host, and the cheapest way out
+  is a second path that loads a draft component by hand — the shape this
+  whole plan exists to avoid.
+- The gate runs `module_bench` on the record's component at its host and
+  keeps the bundle only when that evaluates, under the same run lock, at a
+  named revision. Each door hands it the overlay it already has: the worker
+  hook its run's `target_root` (`worker.py:1112`, the blocked path's at `:608`), `_store_validated` the
+  scratch it validates in (`_overlay.scratch_user_spec`,
+  `describe.py:347`) — the implementer does not choose.
+- This gate is also what closes the hand-edit hole: `_store_validated`
+  carries `new_component_yamls` through unchanged and only `spec_yaml` is
+  editable (`describe.py:309`), so a hand save could otherwise point the
+  host's slot back at a library component and leave `offers_component`
+  naming a draft **with no call site**. A bench needs a call site, so it
+  refuses exactly that — which is what makes B4's "the component is in its
+  host's `all_block_names()`" constructive rather than hopeful.
+
+### B4 — it shows up as a comparison column
+- With B3's plumbing in place this batch is the column itself: the account
+  route passes the caller's overlay, and the answer is keyed as below.
+- The host of an own module's column is **its own record's model, always** —
+  there is no row pointing somewhere else, so the component is in the host's
+  `all_block_names()` when the spec is lowered and the existing path serves
+  it (`module_bench.py:636`). Comparing an own component *inside another
+  model* waits for B5.
+- The answer is keyed by the record's **`revision`**, not by the overlay
+  path: `offload.call_key` pickles the arguments, and an edit rewrites the
+  overlay in place without changing its path, so the path alone would serve
+  one user their own stale answer.
+
+### B5 — swap it into another model's slot (LAST, left unpushed)
+- Reuses the overlay directory that exists (`overlay.overlay_drafts_dir`) and the
+  composed spec's own `drafts:` list — no third kind of overlay directory.
+  "Components this spec opted into" is answered by what already answers it
+  (`loader.draft_components()`, `document.drafts`), not by widening
+  `component_names()`, whose exclusion of drafts is deliberate
+  (`loader.py:1784`).
+- Mounting two records in one analysis (the base model's and the component's)
+  needs one rule: a draft name present in both is **refused, loudly** — never
+  silently resolved in favour of either.
+- **This edits `backend/arch/*.py`, which voids every warm cache**
+  (`backend/fingerprint.py`). Committed last, left on local `main` unpushed
+  until the user batches it with a release.
+- Owner yaml is never written into `backend/arch/components/`: that directory
+  is hashed, and it would leak between users.
+
+## Follow-ups this plan creates (not in it)
+
+- Agent Fix and refine on a module of your own: their prompt builders would
+  have to carry the same target descriptor. Until then they are refused.
+- Comparing an own component inside another model is B5; before B5 it is
+  refused rather than silently bound to the wrong host.
+
+## Not in scope
+
+A `user_modules` table or a module `records` kind; a `module:` id namespace;
+a pointer row from `user_module_variants` to a record; dims-variants over
+your own module; a module-only agent task or pipeline; module version history
+separate from the record's; promoting an owner component into `library/`; a
+new component validator or CLI. The word "carrier" (no provenance in this
+repo) — the model a component is evaluated inside is its **host**.
+
+## Disposition log
+
+Appended as each batch lands: who signed, what the must-fixes were, and where
+the batch differed from this plan.
+
+### Plan — SIGNED (round 5)
+Design review signed the plan after five rounds. What the rounds bought, in
+one line each: the fact got an owner (the record declares `offers_component`;
+nothing infers it from a name, a slot or a second table); the rule got hung
+on the bundle instead of on whether a writer remembered to name it; the
+refusal got one door instead of three entrances; the keep-gate got an owner,
+before the write, because there is nothing to undo a write with; and the
+batch order stopped putting a gate before the plumbing it needs.
+
+### Plan, round 4 → 5
+Design review confirmed all four of round 3's items fixed and returned one
+remaining blocking item, on batch order: B3's gate needs `module_bench` to
+see a `custom:<name>` host, which lives only in a user's overlay, and the
+`overlay_dir` / `serving_loader` rework that makes that possible was parked
+in B4. Left there, B3's implementer meets a gate that cannot see its host
+and the cheapest way out is a second hand-rolled path to a draft component.
+The rework moved into B3, which is its first consumer; B4 is now the column
+and the revision key. Also taken, as that review asked, without another
+round: B1's batch list no longer contradicts the consumer table about where
+contribute is refused (`routes/spec.py`, not the create-PR route); the two
+record reads each declare their own column set, because the summary select
+deliberately omits the bundle; and the expectations table states what the
+local backend answers for the pending rows (`none`) instead of skipping
+them.
+
+### Plan, round 3 → 4
+Design review returned NO_PASS on round 3 with four blocking items, all
+four confirmed in the code and all four accepted. (1) The sticky rule was
+still phrased per-writer and so missed a third bundle writer —
+`record_pending_generation` — by which a module blocked by an engine gap on
+its first turn would be born NULL and the next turn would write it as a
+plain model: round 2's failure mode through a door that was not listed. It
+also had promote wrong: promote *moves* a bundle to another row. The rule
+now hangs on the bundle itself, and the one bundle writer that does not
+carry the field (`update_spec`) is sound only because fix/refine are
+refused — that 409 is named load-bearing. (2) Corpus admission has three
+entrances, not one: a PASS starts it, from a user review and an admin
+review, and `/admission` re-runs with no PR. The refusal moved to
+`launch_spec_pr` / `launch_admission`, the door all of them pass — the
+precedent being the docstring of the very function that starts it. (3) Both
+lists are served by `list_for_user`'s own inline select, which the plan had
+not widened; it now reads one declared column set instead of being a second
+hand-written list. (4) B3's gate had no owner: an agent turn's record is
+written by the worker's post-success hook, not by a route, and there is no
+delete to undo a bad write with — so the bench goes at both places that
+judge a bundle, before the write. It is also what refuses a hand save that
+leaves the component without a call site. Non-blocking taken: the real name
+is `overlay_drafts_dir`; the version table does **not** get the column
+(nothing would read it); B2's target travels as its own `prep_result` key;
+`/api/account/modules` keeps `variants` meaning library dims and answers
+own-graph rows under a second key; and "host" is pinned to mean a model.
+
+### Plan, round 2 → 3
+Design review returned NO_PASS on round 2 with two blocking items, both
+accepted. (1) `offers_component` is not 0028's mechanism — 0028 projects a
+per-write fact unconditionally, and copying that shape would NULL this
+column on every write that does not re-state it. It is now an explicit
+parameter on `record_generation` (not passed = keep), the sticky rule is
+named as its own rule, and the two implementations owe a shared
+expectations table driven through both. (2) The consumer list was missing
+contribute → PR and corpus admission, where nothing would have stopped a
+probe host from being PR'd into `backend/arch/models/`; there is now a full
+consumer table, contribute refuses a module record, and Agent Fix / refine
+are refused until their prompts carry the target. Observations taken: the
+slot lives in the host spec (the prompt side stores no copy), the version
+trigger's INSERT list carries the column, and the two kinds of "my module"
+row are distinguished by an explicit `kind`.
+
+### Plan, round 1 → 2
+Design review returned NO_PASS on round 1 with five blocking items; all five
+are answered above: (1) "this record offers a module" is now declared on the
+record, by the turn that writes it, and read by every consumer; (2) the
+pointer with its missing revision and lifecycle rules is gone — the record is
+the module; (3) B4's answer is keyed by the record's revision, because the
+overlay path is stable across edits; (4) the host of an own module is its own
+record's model by construction, and "components a spec opted into" stays with
+`draft_components()` / `document.drafts`; (5) B5 adds no third overlay
+directory kind and owes a loud refusal on a draft-name collision.
