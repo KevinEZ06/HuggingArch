@@ -811,6 +811,28 @@ def _write_forward_source(dest: Path, files: list) -> list[str]:
     return out
 
 
+def stage_attachments(overlay: str | Path, attachments) -> list[tuple[str, str]]:
+    """Write one turn's attachments (`backend.service.attachments.Attachment`:
+    `name`, `data`, `origin`) read-only under `<overlay>/source/attachments/
+    <turn>/`, where every agent reads its staged source
+    (`stage_forward_source`). Earlier turns' stay: the session may refer
+    back to them. Returns `(absolute path, origin)` per attachment."""
+    root = Path(overlay) / "source" / "attachments"
+    root.mkdir(parents=True, exist_ok=True)
+    turn = root / str(sum(1 for p in root.iterdir() if p.is_dir()) + 1)
+    turn.mkdir()
+    out = []
+    for a in attachments:
+        target = turn / a.name
+        if target.exists():
+            target = turn / f"{len(out) + 1}-{a.name}"
+        target.write_bytes(a.data)
+        target.chmod(0o444)
+        out.append((str(target), a.origin))
+    _chown_to_agent(Path(overlay) / "source", root, turn)
+    return out
+
+
 def stage_vllm_source(overlay: str | Path, files) -> list[str]:
     """Write vLLM's model files (`hf.vllm_source.VllmModelSource.files`)
     under `<overlay>/source/` at their path in the vLLM repo

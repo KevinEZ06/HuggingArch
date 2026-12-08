@@ -68,6 +68,18 @@ def described(monkeypatch, tmp_path):
     recorded = []
     monkeypatch.setattr("backend.spec_worker.records.record",
                         lambda **kw: recorded.append(kw) or {"outcome": "updated"})
+    # two versions: the current one, and an earlier one with 8 layers
+    kept = {1: {"id": 1, "created_at": "2026-12-01T00:00:00Z",
+                "spec_yaml": _spec(), "new_component_yamls": [],
+                "snapshot_json": {"config": {**_config(), "num_hidden_layers": 8}}},
+            2: {"id": 2, "created_at": "2026-12-02T00:00:00Z", **{
+                k: _row()[k] for k in ("spec_yaml", "new_component_yamls",
+                                        "snapshot_json")}}}
+    monkeypatch.setattr("backend.spec_worker.records.versions", lambda uid, mid: [
+        {"id": v["id"], "created_at": v["created_at"], "change": None}
+        for v in sorted(kept.values(), key=lambda v: -v["id"])])
+    monkeypatch.setattr("backend.spec_worker.records.version",
+                        lambda uid, mid, vid: kept.get(vid))
     return rows, recorded
 
 
@@ -184,3 +196,48 @@ def test_a_follow_up_starts_from_the_model_as_stored(
     # the description is the stored model's, not the browser's
     assert "Llama-3.2-1B, kept" in prep["prompt"]
     assert prep["snapshot_fields"]["description"] == "Llama-3.2-1B, kept"
+
+
+def test_a_version_shows_what_it_changed_and_restoring_it_is_validated(
+        client, user_token, described):
+    _rows, recorded = described
+    r = client.get("/api/spec/describe/versions", headers=_auth(user_token),
+                   params={"name": "tiny", "id": 2})
+    diff = r.json()["diff"]
+    assert '-  "num_hidden_layers": 8,' in diff
+    assert '+  "num_hidden_layers": 16,' in diff
+    r = client.post("/api/spec/describe/restore", headers=_auth(user_token),
+                    json={"name": "tiny", "version_id": 1})
+    assert r.json()["success"] is True, r.json()
+    (kept,) = recorded
+    assert kept["snapshot_json"]["config"]["num_hidden_layers"] == 8
+    assert kept["snapshot_json"]["change"] == {"kind": "restore", "version": 1}
+
+
+def test_an_attachment_is_staged_for_the_agent_and_named_in_its_turn(
+        client, user_token, described, monkeypatch):
+    import base64
+    started = _started(monkeypatch)
+    pdf = b"%PDF-1.7\n" + b"x" * 64
+    r = client.post("/api/spec/describe", headers=_auth(user_token), json={
+        "name": "tiny", "message": "follow the paper",
+        "files": [{"name": "Paper v2.pdf", "data": base64.b64encode(pdf).decode()}]})
+    assert r.json()["status"] == "started", r.json()
+    staged = Path(started["target_root"]) / "source/attachments/1/Paper-v2.pdf"
+    assert staged.read_bytes() == pdf
+    prep = started["prep_fn"]()
+    assert f"`{staged}` — Paper v2.pdf" in prep["prompt"]
+    assert prep["snapshot_fields"]["change"]["attached"] == ["Paper v2.pdf"]
+
+
+@pytest.mark.parametrize("attachment", [
+    {"urls": ["http://127.0.0.1/admin"]},
+    {"files": [{"name": "a.exe", "data": "TVqQAAMAAAAEAAAA//8AALgAAAAA"}]},
+])
+def test_an_attachment_that_is_not_public_or_readable_starts_nothing(
+        client, user_token, described, monkeypatch, attachment):
+    started = _started(monkeypatch)
+    r = client.post("/api/spec/describe", headers=_auth(user_token), json={
+        "name": "tiny", "message": "x", **attachment})
+    assert r.status_code == 400
+    assert started == {}

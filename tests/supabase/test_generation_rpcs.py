@@ -513,3 +513,21 @@ def test_old_get_latest_neq_rejected_would_serve_blocked(c):
         u=U, m=M)[0]
     assert list(latest) == ["blocked_by_engine", "blk"]
 
+
+
+# --- versions (migration 0028) ------------------------------------------
+def test_every_content_a_servable_record_holds_is_kept_as_a_version(c):
+    def kept():
+        return [r[0] for r in c.run(
+            "SELECT spec_yaml FROM public.spec_generation_versions ORDER BY id")]
+    a = rec_pending(c, t(1), yaml="blk")
+    assert kept() == []                                   # pending: not the model yet
+    transition(c, a["id"], rows(c)[0]["revision"], "promote")
+    rec_gen(c, t(2), yaml="v2")
+    c.run("UPDATE public.spec_generations SET pr_url = 'p'")   # content unchanged
+    assert kept() == ["blk", "v2"]
+    # what wrote it leaves the snapshot for the version's own column
+    c.run("UPDATE public.spec_generations SET spec_yaml = 'v3', "
+          "snapshot_json = '{\"change\": {\"kind\": \"edit\"}}'::jsonb")
+    assert c.run("SELECT change, snapshot_json FROM public.spec_generation_versions "
+                 "ORDER BY id DESC LIMIT 1")[0] == [{"kind": "edit"}, {}]

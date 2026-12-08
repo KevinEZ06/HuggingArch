@@ -116,6 +116,33 @@ def test_a_fix_writes_its_bundle_back_to_the_local_record(offline):
                               new_component_yamls=[]) is False
 
 
+def test_every_content_write_keeps_a_version(offline):
+    """A run, a fix and a second run each keep what they wrote, whichever
+    writer it was; a write of the same content keeps none."""
+    rid = _record()["id"]
+    records.update_spec(rid, spec_yaml=SPEC2, new_component_yamls=[])
+    _record()                       # back to the first content
+    _record()                       # the same content again: no new version
+    listed = records.versions("", MODEL)
+    assert [v["id"] for v in listed] == [3, 2, 1]
+    assert records.version("", MODEL, 2)["spec_yaml"] == SPEC2
+    assert records.version("", MODEL, 1)["new_component_yamls"] == [
+        {"path": "a.yaml", "body": "x"}]
+    assert records.version("", MODEL, 9) is None
+
+
+def test_what_wrote_a_version_is_that_writes_own_and_leaves_the_snapshot(offline):
+    """A turn names its change; the fix after it names none and must not
+    show the turn's words; the snapshot (what a PR publishes) never holds it."""
+    rid = records.record(model_id=MODEL, user_id="", spec_yaml=SPEC,
+                         snapshot_json={"config": {}, "change": {"kind": "ask", "text": "8 layers"}}
+                         )["id"]
+    records.update_spec(rid, spec_yaml=SPEC2, new_component_yamls=[])
+    assert [v["change"] for v in records.versions("", MODEL)] == [
+        None, {"kind": "ask", "text": "8 layers"}]
+    assert "change" not in records.get(rid)["snapshot_json"]
+
+
 def test_the_local_store_keeps_no_pending_record(offline):
     """Nothing local is ever pending, so there is nothing to promote — and a
     blocked run's spec stays in its workspace, as it does for any run that
@@ -165,6 +192,24 @@ def test_the_post_success_hook_of_an_offline_generate_leaves_a_record(
     row = records.serving_generation("", MODEL)
     assert row is not None and row["status"] == GenerationStatus.GENERATED.value
     assert "n_layers: 61" in row["spec_yaml"]
+
+
+def test_a_run_stopped_while_it_was_judged_writes_no_record(
+        offline, tmp_path, monkeypatch):
+    monkeypatch.setenv("HA_SHARED_SPEC_CACHE_ROOT", str(tmp_path / "shared"))
+    monkeypatch.setattr("backend.analyzer.fetch_config", lambda *_: object())
+    overlay_root = tmp_path / "run"
+    spec_path = overlay_root / "models" / f"{overlay._safe(MODEL)}.yaml"
+    spec_path.parent.mkdir(parents=True)
+    spec_path.write_text(f"match: {{model_id: [{MODEL}]}}\nn_layers: 61\n",
+                         encoding="utf-8")
+    downgrade = worker._publish_to_cache(
+        MODEL, io.StringIO(), started_at=0.0, user_id=None, agent_cli="claude",
+        target_root=str(overlay_root), val_result={"valid": True, "errors": []},
+        seeded=False, code_revision="pinned",
+        run_started_at="2026-10-17T00:00:00+00:00", still_owned=lambda: False)
+    assert downgrade is not None and downgrade.kind == "stopped"
+    assert records.serving_generation("", MODEL) is None
 
 
 # -- the Supabase backend is untouched ----------------------------------------

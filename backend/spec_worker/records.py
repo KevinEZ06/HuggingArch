@@ -119,11 +119,50 @@ def _read_leaf(leaf: Path) -> Optional[dict]:
     return row
 
 
+#: The content a version keeps: what a record's writers change.
+_CONTENT = ("spec_yaml", "snapshot_json", "new_component_yamls")
+
+#: Versions kept per (owner, model), as the hosted trigger keeps.
+_KEPT_VERSIONS = 30
+
+#: Where a leaf keeps its versions, beside `record.json`.
+_VERSIONS_DIR = "versions"
+
+
 def _write_leaf(leaf: Path, row: dict) -> None:
+    """Write the record, and keep its content as a version when the content
+    changed — the one place the local store writes a record, so every writer
+    keeps a version, as the hosted triggers (migration 0028) make every
+    write there keep one. What wrote the content travels in as the
+    snapshot's `change` and is taken out of it here: it is a fact about this
+    write, so a write that names none has none rather than inheriting the
+    last one's, and it never reaches what the snapshot is published as."""
     leaf.mkdir(parents=True, exist_ok=True, mode=0o700)
     leaf.chmod(0o700)
+    snapshot = dict(row.get("snapshot_json") or {})
+    row = {**row, "change": snapshot.pop("change", None), "snapshot_json": snapshot}
+    standing = _read_leaf(leaf)
     _atomic_write_text(leaf / _RECORD_FILE,
                        json.dumps(row, indent=2, ensure_ascii=False) + "\n")
+    if standing is None or any(standing.get(k) != row.get(k) for k in _CONTENT):
+        _keep_version(leaf, row)
+
+
+def _version_files(leaf: Path) -> list[Path]:
+    """The leaf's version files, oldest first."""
+    return sorted((leaf / _VERSIONS_DIR).glob("*.json"), key=lambda p: int(p.stem))
+
+
+def _keep_version(leaf: Path, row: dict) -> None:
+    files = _version_files(leaf)
+    seq = int(files[-1].stem) + 1 if files else 1
+    (leaf / _VERSIONS_DIR).mkdir(exist_ok=True, mode=0o700)
+    _atomic_write_text(leaf / _VERSIONS_DIR / f"{seq}.json", json.dumps(
+        {"id": seq, "created_at": _now(), "change": row["change"],
+         **{k: row.get(k) for k in _CONTENT}},
+        ensure_ascii=False) + "\n")
+    for stale in files[:max(0, len(files) + 1 - _KEPT_VERSIONS)]:
+        stale.unlink()
 
 
 def _next_revision(standing: Optional[dict]) -> int:
@@ -311,6 +350,31 @@ def promote_pending(record_id: str, **fields) -> dict:
     return {"outcome": RecordOutcome.NONE.value}
 
 
+def versions(user_id: str, model_id: str) -> list[dict]:
+    """The (owner, model)'s versions, newest first, without their content:
+    `id`, `created_at` and the `change` that wrote each (None when its
+    writer named none: a run, a fix, a promotion)."""
+    hosted = _hosted()
+    if hosted is not None:
+        return hosted.versions(user_id, model_id)
+    leaf = _leaf(run_overlay_owner(user_id), model_id)
+    out = []
+    for path in reversed(_version_files(leaf)):
+        row = json.loads(path.read_text(encoding="utf-8"))
+        out.append({k: row[k] for k in ("id", "created_at", "change")})
+    return out
+
+
+def version(user_id: str, model_id: str, version_id: int) -> Optional[dict]:
+    """One of the (owner, model)'s versions with its content, or None."""
+    hosted = _hosted()
+    if hosted is not None:
+        return hosted.version(user_id, model_id, version_id)
+    path = (_leaf(run_overlay_owner(user_id), model_id) / _VERSIONS_DIR
+            / f"{int(version_id)}.json")
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
 __all__ = [
     "get",
     "local_record_id",
@@ -320,4 +384,6 @@ __all__ = [
     "serving_generation",
     "spec_records_root",
     "update_spec",
+    "version",
+    "versions",
 ]

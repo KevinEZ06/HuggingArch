@@ -26,7 +26,7 @@ from backend.agents import get_backend
 from backend.agents.base import AgentEnd
 
 from . import worker as _worker
-from ._prompts.tasks import _PY
+from ._prompts.tasks import _PY, attachments_section
 from .overlay import RunEnd, _safe, authored_files, overlay_models_dir
 
 
@@ -70,7 +70,8 @@ def _verdict(model_id: str, target_root: str) -> str:
 
 def continuation_prompt(model_id: str, target_root: str,
                         end: Optional[RunEnd],
-                        request: Optional[str] = None) -> str:
+                        request: Optional[str] = None,
+                        attachments: list[tuple[str, str]] = ()) -> str:
     """The turn that picks the draft up: how the last run ended, the files
     it left, and the validator's verdict on them now. `request` is a change
     the user asks for on a model written from a description (a follow-up
@@ -78,12 +79,15 @@ def continuation_prompt(model_id: str, target_root: str,
     last run's ending."""
     files = "\n".join(f"- `{name}`" for name in authored_files(target_root))
     if request is not None:
+        quoted = "\n".join(f"> {line}" for line in request.strip().split("\n"))
+        attached = f"{attachments_section(attachments)}\n\n" if attachments else ""
         return (
             f"# Change request for {model_id}\n\n"
             f"The model as it stands — your last turn, with any edits the "
             f"user made by hand since — is in this workspace:\n{files}\n\n"
             f"{_verdict(model_id, target_root)}\n\n"
-            f"The user asks:\n\n> {request.strip()}\n\n"
+            f"The user asks:\n\n{quoted}\n\n"
+            f"{attached}"
             "Edit the files in place to make that change. After each edit "
             f"re-run `{_PY} -m backend.inference.validate {model_id}` and "
             "iterate until it reports PASS. Finish with a short message in "
@@ -110,7 +114,8 @@ def continuation_prompt(model_id: str, target_root: str,
 def prepare_resume(model_id: str, *, target_root: str, agent_cli: str,
                    base_prep: Callable[[], dict],
                    end: Optional[RunEnd] = None,
-                   request: Optional[str] = None) -> dict:
+                   request: Optional[str] = None,
+                   attachments: list[tuple[str, str]] = ()) -> dict:
     """Prep for a continued generation. `agent_cli` is the CLI this run
     spawns. `base_prep` is the original task's prep (prompt, snapshot, staged
     source); it runs only for a cold start, which needs the task prompt — a
@@ -123,13 +128,13 @@ def prepare_resume(model_id: str, *, target_root: str, agent_cli: str,
     session = resumable_session(end, agent_cli, target_root)
     if session:
         prep = {"prompt": continuation_prompt(model_id, target_root, end,
-                                              request),
+                                              request, attachments),
                 "target_root": target_root, "prefetch_logs": []}
         note = "Continuing the earlier draft in its agent session"
     else:
         prep = base_prep()
         continuation = continuation_prompt(model_id, target_root, end,
-                                           request)
+                                           request, attachments)
         prep["prompt"] = (f"{(prep.get('prompt') or '').rstrip()}"
                           f"\n\n---\n\n{continuation}")
         note = "Continuing the earlier draft in a new agent session"

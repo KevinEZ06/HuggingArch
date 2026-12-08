@@ -29,7 +29,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, Generator, Optional, Literal, Tuple
+from typing import IO, Callable, Generator, Optional, Literal, Tuple
 
 from backend._agent_runner import scrub_paths, stream_agent_core
 from backend._agent_runner.runner import sse as _sse
@@ -223,7 +223,7 @@ class Downgrade:
     (`engine_gap_entries`)."""
     kind: Literal[
         "no_output", "validation", "crash", "missing_primitive",
-        "cache_warning", "blocked_by_engine",
+        "cache_warning", "blocked_by_engine", "stopped",
     ]
     reason: str
     errors: Tuple[str, ...] = ()
@@ -794,6 +794,7 @@ def _publish_to_cache(
     run_started_at: Optional[str] = None,
     record_result: Optional[dict] = None,
     snapshot_fields: Optional[dict] = None,
+    still_owned: Callable[[], bool] = lambda: True,
 ) -> Optional[Downgrade]:
     """Write-through to Supabase `cached_specs` so other VMs can skip
     the agent for this model_id.
@@ -995,6 +996,13 @@ def _publish_to_cache(
         # offline run leaves the record review and fix are pointed at.
         # A records outage does not fail the run: it is reported as the
         # `failed` record outcome.
+        # A run stopped while it was being judged writes nothing: the stop
+        # released its key, and the user was told the model stands.
+        if not still_owned():
+            log_file.write(f"[spec-record] SKIP — {model_id}: the run was stopped\n")
+            log_file.flush()
+            return Downgrade(kind="stopped",
+                             reason="Stopped before the model was written.")
         recorded = records.record(
             model_id=model_id,
             user_id=user_id or "",
@@ -1080,7 +1088,8 @@ def _maybe_snapshot(model_id: str, log_file, captured: Optional[dict] = None,
             pass
 
 
-def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dict) -> Optional[str]:
+def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dict,
+                still_owned: Callable[[], bool] = lambda: True) -> Optional[str]:
     """Spec-worker `on_success` hook fed to `stream_agent_core`.
 
     Order matters: snapshot first (local truth), then verdict validation, then
@@ -1143,6 +1152,7 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
         run_started_at=prep_result.get("run_started_at"),
         record_result=record,
         snapshot_fields=prep_result.get("snapshot_fields"),
+        still_owned=still_owned,
     )
     if record:
         prep_result.setdefault("terminal", {})["record"] = record
@@ -1431,7 +1441,7 @@ def _chain_op_then_continue(
         release_fn=lambda _k: None,
         owns=owns,
         on_success=lambda _k, log_file, started_at, pr: _on_success(
-            model_id, log_file, started_at, pr),
+            model_id, log_file, started_at, pr, lambda: owns(run_key)),
         env=cont_env,
         hard_cap_sec=OP_CONTINUE_SEC,
         deadline_at=prep_result.get("_run_deadline_at"),
@@ -1669,7 +1679,7 @@ def stream_agent(model_id: str, prep_result: dict, *,
                 # stream_agent_core calls on_success(key, ...); re-bind the real
                 # model_id so snapshot/publish/record naming ignores the composite key.
                 on_success=lambda _k, log_file, started_at, pr: _on_success(
-                    model_id, log_file, started_at, pr),
+                    model_id, log_file, started_at, pr, lambda: owns(run_key)),
                 env=agent_env,
                 hard_cap_sec=_AGENT_HARD_CAP_SEC,
                 # Every attempt after the first spends what is left of the

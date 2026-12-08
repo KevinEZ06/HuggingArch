@@ -4,15 +4,118 @@
 // The conversation is kept per model in this browser; the model itself is
 // the caller's stored record.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { ApiError } from "../../api";
 import { Spinner, fmtElapsed } from "../../AgentJob";
+import { alertError, confirmDialog } from "../../Dialog";
 import { Markdown } from "../../Markdown";
-import { fetchSpecJson, pollSpecJob, type VerdictChecks } from "../../specGen";
+import { fetchSpecJson, pollSpecJob, stopSpecJob, type VerdictChecks } from "../../specGen";
+
+/** What a turn carries beside its words: a file read into base64, or a
+ *  link the server fetches (the agent has no network). The server judges
+ *  both by their bytes: PDFs, images and text. */
+export type Attachment =
+  | { kind: "file"; name: string; size: number; data: string }
+  | { kind: "url"; url: string };
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS = 6;
+
+const attachmentLabel = (a: Attachment) => a.kind === "file" ? a.name : a.url;
+
+/** The request fields a turn's attachments travel in. */
+const attachmentFields = (items: Attachment[]) => ({
+  files: items.flatMap((a) => a.kind === "file" ? [{ name: a.name, data: a.data }] : []),
+  urls: items.flatMap((a) => a.kind === "url" ? [a.url] : []),
+});
+
+const readBase64 = (f: File) => new Promise<string>((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(f);
+});
+
+/** The attachments a turn's box holds: add files (picker or paste) and
+ *  links, drop any. */
+function AttachmentBar({ items, onChange, disabled }: {
+  items: Attachment[]; onChange: (items: Attachment[]) => void; disabled?: boolean;
+}) {
+  const picker = useRef<HTMLInputElement>(null);
+  const [link, setLink] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+  const full = items.length >= MAX_ATTACHMENTS;
+  const addLink = () => {
+    const url = (link || "").trim();
+    if (!/^https?:\/\/\S+$/.test(url)) { setErr("A link starts with http:// or https://."); return; }
+    onChange([...items, { kind: "url", url }]); setLink(null); setErr("");
+  };
+  return (
+    <div className="space-y-1">
+      {items.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {items.map((a, i) => (
+            <span key={i} className="inline-flex items-center gap-1 max-w-full px-2 py-0.5 rounded-full bg-gray-100 text-xs text-gray-700">
+              <span>{a.kind === "file" ? "📎" : "🔗"}</span>
+              <span className="truncate max-w-[14rem]" title={attachmentLabel(a)}>{attachmentLabel(a)}</span>
+              <button type="button" disabled={disabled} onClick={() => onChange(items.filter((_, j) => j !== i))}
+                className="text-gray-400 hover:text-gray-700" title="Remove">×</button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-3 text-xs">
+        <input ref={picker} type="file" multiple accept=".pdf,image/png,image/jpeg,image/webp,image/gif,.txt,.md"
+          className="hidden" onChange={async (e) => {
+            const picked = Array.from(e.target.files || []);
+            e.target.value = "";
+            const added = await filesToAttachments(picked, items.length, setErr);
+            if (added.length) onChange([...items, ...added]);
+          }} />
+        <button type="button" disabled={disabled || full} onClick={() => picker.current?.click()}
+          className="text-gray-500 hover:text-gray-800 disabled:opacity-40">📎 PDF / image</button>
+        {link === null
+          ? <button type="button" disabled={disabled || full} onClick={() => setLink("")}
+              className="text-gray-500 hover:text-gray-800 disabled:opacity-40">🔗 Link</button>
+          : <span className="flex items-center gap-1 flex-1">
+              <input autoFocus value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://…"
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addLink(); } if (e.key === "Escape") setLink(null); }}
+                className="flex-1 min-w-0 border border-gray-300 rounded px-2 py-0.5" />
+              <button type="button" onClick={addLink} className="text-gray-700">Add</button>
+              <button type="button" onClick={() => setLink(null)} className="text-gray-400">Cancel</button>
+            </span>}
+        {err && <span className="text-red-600">{err}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** Files as attachments, within the per-file size and per-turn count. */
+async function filesToAttachments(files: File[], held: number, onErr: (e: string) => void): Promise<Attachment[]> {
+  const out: Attachment[] = [];
+  onErr("");
+  for (const f of files) {
+    if (held + out.length >= MAX_ATTACHMENTS) { onErr(`At most ${MAX_ATTACHMENTS} attachments.`); break; }
+    if (f.size > MAX_ATTACHMENT_BYTES) { onErr(`${f.name} is larger than 10 MB.`); continue; }
+    out.push({ kind: "file", name: f.name || "pasted-image.png", size: f.size, data: await readBase64(f) });
+  }
+  return out;
+}
+
+/** A paste carrying files (a screenshot) adds them as attachments. */
+const pasteFiles = (e: ClipboardEvent, items: Attachment[], onChange: (items: Attachment[]) => void,
+  onErr: (e: string) => void) => {
+  const files = Array.from(e.clipboardData.files);
+  if (!files.length) return;
+  e.preventDefault();
+  void filesToAttachments(files, items.length, onErr).then((added) => { if (added.length) onChange([...items, ...added]); });
+};
 
 type Turn = {
   /** What the user asked: the description on the first turn. */
   ask: string;
+  /** What the turn carried beside its words (names and links only). */
+  attached?: string[];
   /** The agent's own prose, in order. */
   said: string[];
   /** Tool calls and harness lines. */
@@ -42,7 +145,10 @@ function TurnView({ t, now }: { t: Turn; now: number }) {
   const elapsed = (t.endedAt ?? now) - t.startedAt;
   return (
     <div className="space-y-2">
-      <div className="ml-6 bg-gray-100 rounded-lg px-3 py-2 text-sm text-gray-800 whitespace-pre-wrap">{t.ask}</div>
+      <div className="ml-6 bg-gray-100 rounded-lg px-3 py-2 text-sm text-gray-800 whitespace-pre-wrap">
+        {t.ask || (t.attached?.length ? "(attached files)" : "")}
+        {t.attached?.length ? <div className="mt-1 text-xs text-gray-500">{t.attached.map((a) => <div key={a} className="truncate">📎 {a}</div>)}</div> : null}
+      </div>
       <button type="button" onClick={() => setOpen(!open)}
         className="text-xs text-gray-400 hover:text-gray-600 flex items-center gap-1.5">
         {t.state === "running" && <Spinner />}
@@ -155,23 +261,120 @@ function FilesTab({ modelId, reload, onSaved }: { modelId: string; reload: numbe
   );
 }
 
+type Change = { kind: "describe" | "ask" | "edit" | "restore"; text?: string; attached?: string[]; version?: number };
+type VersionRow = { id: number; created_at: string; change?: Change | null };
+type VersionDetail = VersionRow & { diff: string };
+
+/** What wrote a version, in a line. */
+function changeLine(c?: Change | null): string {
+  if (!c) return "Agent run or fix (no request recorded)";
+  const attached = c.attached?.length ? ` · 📎 ${c.attached.length}` : "";
+  if (c.kind === "describe") return `Described: ${c.text ?? ""}${attached}`;
+  if (c.kind === "ask") return `Asked: ${c.text ?? ""}${attached}`;
+  if (c.kind === "edit") return "Edited by hand";
+  return `Restored version ${c.version}`;
+}
+
+function DiffView({ diff }: { diff: string }) {
+  if (!diff) return <p className="text-xs text-gray-400">No change to the spec or the config.</p>;
+  return (
+    <pre className="text-[11px] leading-4 font-mono bg-gray-50 border border-gray-100 rounded p-2 max-h-80 overflow-auto">
+      {diff.split("\n").map((line, i) => (
+        <div key={i} className={line.startsWith("+") && !line.startsWith("+++") ? "bg-green-50 text-green-800"
+          : line.startsWith("-") && !line.startsWith("---") ? "bg-red-50 text-red-800"
+          : line.startsWith("@@") ? "text-blue-600" : "text-gray-600"}>{line || " "}</div>
+      ))}
+    </pre>
+  );
+}
+
+/** The model's versions, newest first: each one's diff against the one
+ *  before it, and restoring it (validated, and kept as a new version). */
+function HistoryTab({ modelId, reload, onRestored }: { modelId: string; reload: number; onRestored: () => void }) {
+  const name = modelId.replace(/^custom:/, "");
+  const [rows, setRows] = useState<VersionRow[] | null>(null);
+  const [open, setOpen] = useState<VersionDetail | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+
+  useEffect(() => {
+    let dead = false;
+    fetchSpecJson<{ versions: VersionRow[] }>(`/api/spec/describe/versions?name=${encodeURIComponent(name)}`)
+      .then((d) => { if (!dead) setRows(d.versions); })
+      .catch((e) => { if (!dead) setNote(e instanceof Error ? e.message : String(e)); });
+    return () => { dead = true; };
+  }, [name, reload]);
+
+  const show = async (id: number) => {
+    if (open?.id === id) { setOpen(null); return; }
+    const d = await fetchSpecJson<VersionDetail>(`/api/spec/describe/versions?name=${encodeURIComponent(name)}&id=${id}`);
+    setOpen(d);
+  };
+  const restore = async (id: number) => {
+    if (!await confirmDialog({ title: `Restore version ${id}?`, confirmLabel: "Restore",
+      message: "It is validated first, then becomes the model. The model as it is now stays in the history." })) return;
+    setBusy(true); setNote("Validating…");
+    try {
+      const r = await fetchSpecJson<{ success: boolean; errors?: string[]; message?: string }>("/api/spec/describe/restore", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, version_id: id }) });
+      if (r.success) { setNote(`Restored version ${id} — re-analysing.`); onRestored(); }
+      else setNote(`Not restored: ${r.errors?.join("\n") || r.message || "validation failed"}`);
+    } catch (e) {
+      await alertError(e); setNote("");
+    } finally { setBusy(false); }
+  };
+
+  if (!rows) return <p className="text-sm text-gray-400">{note || "Loading…"}</p>;
+  if (!rows.length) return <p className="text-sm text-gray-400">No versions kept yet — the next change keeps one.</p>;
+  return (
+    <div className="space-y-2 text-sm">
+      {note && <div className="text-xs text-gray-600 whitespace-pre-wrap">{note}</div>}
+      {rows.map((v, i) => (
+        <div key={v.id} className="border border-gray-200 rounded-lg px-3 py-2">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-mono font-semibold text-gray-900">v{v.id}</span>
+            {i === 0 && <span className="px-1.5 rounded bg-gray-800 text-white">current</span>}
+            <span className="text-gray-400">{new Date(v.created_at).toLocaleString()}</span>
+            <span className="ml-auto flex gap-3">
+              <button type="button" onClick={() => void show(v.id).catch(alertError)} className="text-gray-600 hover:text-gray-900">
+                {open?.id === v.id ? "Hide diff" : "Diff"}</button>
+              {i > 0 && <button type="button" disabled={busy} onClick={() => void restore(v.id)}
+                className="text-gray-600 hover:text-gray-900 disabled:opacity-40">Restore</button>}
+            </span>
+          </div>
+          <div className="mt-1 text-xs text-gray-700 line-clamp-2" title={changeLine(v.change)}>{changeLine(v.change)}</div>
+          {open?.id === v.id && <div className="mt-2"><DiffView diff={open.diff} /></div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** A first turn the source card asks for. */
+export type FirstTurn = { name: string; description: string; base?: string; attachments: Attachment[]; seq: number };
+
 /** The agent drawer. `modelId`: the described model on screen, null before
  *  the first turn. `pendingEdits`: the editor's unsaved swaps and dim
  *  changes, as words the next turn carries. */
 export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onClose }: {
   modelId: string | null;
   /** A first turn the source card started: name, description, base. */
-  firstTurn: { name: string; description: string; base?: string; seq: number } | null;
+  firstTurn: FirstTurn | null;
   pendingEdits: string;
   onModel: (modelId: string) => void;
   onClose: () => void;
 }) {
   const [conv, setConv] = useState<Conversation | null>(null);
-  const [tab, setTab] = useState<"chat" | "files">("chat");
+  const [tab, setTab] = useState<"chat" | "files" | "history">("chat");
   const [message, setMessage] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachErr, setAttachErr] = useState("");
   const [now, setNow] = useState(Date.now());
   const [filesReload, setFilesReload] = useState(0);
   const stopped = useRef(false);
+  // the model the running turn writes — not necessarily the one on screen
+  const runningId = useRef<string | null>(null);
   // the model the drawer shows: a turn on another model keeps writing its
   // own conversation, and stops drawing into this one
   const shown = useRef<string | null>(modelId);
@@ -187,8 +390,9 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
     return () => clearInterval(t);
   }, [running]);
 
-  const runTurn = useCallback(async (id: string, base: Conversation, ask: string, body: Record<string, unknown>) => {
-    const turn: Turn = { ask, said: [], steps: [], state: "running", startedAt: Date.now() };
+  const runTurn = useCallback(async (id: string, base: Conversation, ask: string, attached: Attachment[],
+    body: Record<string, unknown>) => {
+    const turn: Turn = { ask, attached: attached.map(attachmentLabel), said: [], steps: [], state: "running", startedAt: Date.now() };
     let c: Conversation = { ...base, turns: [...base.turns, turn] };
     const put = (t: Turn) => {
       c = { ...c, turns: [...c.turns.slice(0, -1), t] };
@@ -199,12 +403,14 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
     let t = turn;
     try {
       const start = await fetchSpecJson<{ status?: string; message?: string }>("/api/spec/describe", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, ...attachmentFields(attached) }) });
       if (start.status !== "started") {
         put({ ...t, state: "err", message: start.message || `Not started (${start.status}).`, endedAt: Date.now() });
         return;
       }
       stopped.current = false;
+      runningId.current = id;
       const result = await pollSpecJob(id, {
         authed: true, kind: "generate", stopped: () => stopped.current,
         onLog: (line, author) => {
@@ -212,7 +418,8 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
           put(t);
         },
       });
-      put({ ...t, state: result.success ? "ok" : "err", message: result.message,
+      put({ ...t, state: result.success ? "ok" : "err",
+        message: stopped.current ? "Stopped — the model was not changed." : result.message,
         checks: result.checks, endedAt: Date.now() });
       if (result.success) { setFilesReload((n) => n + 1); onModel(id); }
     } catch (e) {
@@ -229,37 +436,49 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
     const id = `custom:${firstTurn.name}`;
     const c: Conversation = { description: firstTurn.description, base: firstTurn.base, turns: [] };
     shown.current = id; setConv(c); setTab("chat");
-    void runTurn(id, c, firstTurn.description, {
+    void runTurn(id, c, firstTurn.description, firstTurn.attachments, {
       name: firstTurn.name, description: firstTurn.description,
       base_model_id: firstTurn.base || null });
   }, [firstTurn, runTurn]);
 
   const send = () => {
-    if (!modelId || !message.trim()) return;
-    const ask = pendingEdits ? `${message.trim()}\n\nAlso apply my edits in the editor: ${pendingEdits}` : message.trim();
+    if (!modelId || !(message.trim() || attachments.length)) return;
+    const words = message.trim();
+    const ask = pendingEdits ? `${words}\n\nAlso apply my edits in the editor: ${pendingEdits}`.trim() : words;
     // the description and base are the stored model's (the server reads
     // them from its record); this browser keeps only the conversation
     const base = loadConversation(modelId) ?? { description: "", turns: [] };
-    setMessage("");
-    void runTurn(modelId, base, ask, { name: modelId.replace(/^custom:/, ""), message: ask });
+    const attached = attachments;
+    setMessage(""); setAttachments([]);
+    void runTurn(modelId, base, ask, attached, { name: modelId.replace(/^custom:/, ""), message: ask });
+  };
+  // Stop the run itself, not only the watching: a stopped turn writes nothing.
+  const stop = () => {
+    const id = runningId.current;
+    if (!id) return;
+    stopped.current = true;
+    void stopSpecJob(id, true, "generate").catch(alertError);
   };
 
   return (
     <aside id="pg-describe-drawer" className="card flex flex-col min-h-[32rem] max-h-[calc(100vh-6rem)] sticky top-4">
       <div className="px-4 py-3 border-b border-gray-100 flex items-center gap-3 text-sm">
         <span className="font-semibold text-gray-900">Agent</span>
-        {(["chat", "files"] as const).map((k) => (
-          <button key={k} type="button" disabled={k === "files" && !modelId} onClick={() => setTab(k)}
+        {(["chat", "files", "history"] as const).map((k) => (
+          <button key={k} type="button" disabled={k !== "chat" && !modelId} onClick={() => setTab(k)}
             className={`text-xs ${tab === k ? "text-gray-900 font-medium" : "text-gray-400 hover:text-gray-700"} disabled:opacity-40`}>
-            {k === "chat" ? "Conversation" : "Files"}
+            {k === "chat" ? "Conversation" : k === "files" ? "Files" : "History"}
           </button>
         ))}
-        {running && <button type="button" onClick={() => { stopped.current = true; }} className="ml-auto text-xs text-red-600">Stop watching</button>}
+        {running && <button type="button" onClick={stop}
+          className="ml-auto text-xs px-2 py-0.5 rounded border border-red-200 text-red-600 hover:bg-red-50">■ Stop</button>}
         <button type="button" onClick={onClose} title="Close" className={`${running ? "" : "ml-auto"} text-gray-400 hover:text-gray-700`}>×</button>
       </div>
       <div className="flex-1 overflow-auto p-4 space-y-4">
         {tab === "files" && modelId
           ? <FilesTab modelId={modelId} reload={filesReload} onSaved={() => { setFilesReload((n) => n + 1); onModel(modelId); }} />
+          : tab === "history" && modelId
+          ? <HistoryTab modelId={modelId} reload={filesReload} onRestored={() => { setFilesReload((n) => n + 1); onModel(modelId); }} />
           : conv?.turns.length
             ? conv.turns.map((t, i) => <TurnView key={i} t={t} now={now} />)
             : <p className="text-sm text-gray-400">Describe a model in the box on the left to start.</p>}
@@ -271,13 +490,17 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
               Your unsaved editor changes ({pendingEdits}) will be sent with the message.
             </div>
           )}
-          <div className="flex gap-2">
-            <input value={message} onChange={(e) => setMessage(e.target.value)} disabled={running}
+          <div className="flex gap-2 items-end">
+            <textarea value={message} onChange={(e) => setMessage(e.target.value)} disabled={running} rows={3}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
-              placeholder="Ask for a change…" className="flex-1 text-sm border border-gray-300 rounded-lg px-3 py-2" />
-            <button type="button" onClick={send} disabled={running || !message.trim()}
+              onPaste={(e) => pasteFiles(e, attachments, setAttachments, setAttachErr)}
+              placeholder="Ask for a change… (Shift+Enter for a new line; paste a screenshot to attach it)"
+              className="flex-1 text-sm border border-gray-300 rounded-lg px-3 py-2 resize-y" />
+            <button type="button" onClick={send} disabled={running || !(message.trim() || attachments.length)}
               className="px-3 py-2 bg-gray-800 text-white rounded-lg text-sm disabled:opacity-40">Send</button>
           </div>
+          <AttachmentBar items={attachments} onChange={setAttachments} disabled={running} />
+          {attachErr && <div className="text-xs text-red-600">{attachErr}</div>}
         </div>
       )}
     </aside>
@@ -289,9 +512,11 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
   models: string[];
   signedIn: boolean;
   busy: boolean;
-  onStart: (name: string, description: string, base?: string) => void;
+  onStart: (name: string, description: string, base: string | undefined, attachments: Attachment[]) => void;
 }) {
   const [description, setDescription] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachErr, setAttachErr] = useState("");
   const [name, setName] = useState("");
   const [base, setBase] = useState("");
   const examples = [
@@ -308,8 +533,11 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
       <div>
         <label className="block text-sm font-medium text-gray-700 mb-1">Describe the model</label>
         <textarea id="pg-describe-text" value={description} onChange={(e) => setDescription(e.target.value)}
+          onPaste={(e) => pasteFiles(e, attachments, setAttachments, setAttachErr)}
           className="w-full h-24 text-sm border border-gray-300 rounded-lg px-3 py-2 bg-white"
-          placeholder="e.g. a 48-layer MoE, hidden 4096, MLA attention with kv_lora 512, 128 experts top-8, every 4th layer full attention and the rest sliding window 4096, FP8 weights" />
+          placeholder="e.g. a 48-layer MoE, hidden 4096, MLA attention with kv_lora 512, 128 experts top-8, every 4th layer full attention and the rest sliding window 4096, FP8 weights — or attach the paper / a diagram below" />
+        <AttachmentBar items={attachments} onChange={setAttachments} />
+        {attachErr && <div className="text-xs text-red-600">{attachErr}</div>}
         <div className="flex flex-wrap gap-2 mt-2 text-xs">
           <span className="text-gray-400">Try:</span>
           {examples.map((x) => (
@@ -333,8 +561,8 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
             className="w-full text-sm border border-gray-300 rounded-lg px-3 py-2 bg-white" />
           <datalist id="pg-describe-models">{models.map((m) => <option key={m} value={m} />)}</datalist>
         </div>
-        <button id="pg-describe-start" type="button" disabled={busy || !nameOk || !description.trim()}
-          onClick={() => onStart(name.trim(), description.trim(), base.trim() || undefined)}
+        <button id="pg-describe-start" type="button" disabled={busy || !nameOk || !(description.trim() || attachments.length)}
+          onClick={() => { onStart(name.trim(), description.trim(), base.trim() || undefined, attachments); setAttachments([]); }}
           className="px-4 py-2 bg-gray-700 hover:bg-gray-800 text-white rounded-lg text-sm font-medium disabled:opacity-40">
           {busy ? "Generating…" : "Generate"}
         </button>

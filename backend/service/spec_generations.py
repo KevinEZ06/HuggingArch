@@ -531,6 +531,36 @@ def delete_for_user(record_id: str, user_id: str) -> bool:
         return False
 
 
+def _versions_read(params: dict) -> list[dict]:
+    """A read of `spec_generation_versions` (migration 0028). A failed read
+    raises SpecGenerationsUnavailable: an outage is not "no history"."""
+    url, key = supabase_env.service_role()
+    with httpx.Client(timeout=10.0) as client:
+        r = client.get(f"{url}/rest/v1/spec_generation_versions", params=params,
+                       headers=supabase_rest.service_headers(key))
+    if r.status_code >= 400:
+        logger.warning(f"spec_generation_versions read failed: {r.status_code} {r.text[:200]}")
+        raise SpecGenerationsUnavailable(f"spec_generation_versions {r.status_code}")
+    return r.json() or []
+
+
+def versions(user_id: str, model_id: str) -> list[dict]:
+    """The user's versions of a model, newest first, without their content."""
+    return _versions_read({
+        "user_id": f"eq.{user_id}", "model_id": f"eq.{model_id}",
+        "select": "id,created_at,change",
+        "order": "id.desc"})
+
+
+def version(user_id: str, model_id: str, version_id: int) -> Optional[dict]:
+    """One of the user's versions of a model with its content, or None."""
+    rows = _versions_read({
+        "id": f"eq.{int(version_id)}",
+        "user_id": f"eq.{user_id}", "model_id": f"eq.{model_id}",
+        "select": "id,created_at,change,spec_yaml,snapshot_json,new_component_yamls"})
+    return rows[0] if rows else None
+
+
 def sync_pr_status(record: dict) -> Optional[str]:
     """Reconcile a record's status against its PR, best-effort. Returns the new
     status if it changed (and was persisted), else None.

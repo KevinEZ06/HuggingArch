@@ -21,7 +21,7 @@ import { GraphDiffView, GraphShell, type DiffRow, type GraphDiffData, type L1Dat
 import { JumpBar } from "./pg/JumpBar";
 import { LatencySection } from "./pg/LatencySweep";
 import { PicksBar } from "./pg/PicksBar";
-import { DescribeDrawer, DescribeForm, useMyModels } from "./pg/DescribeModel";
+import { DescribeDrawer, DescribeForm, useMyModels, type FirstTurn } from "./pg/DescribeModel";
 import { Section } from "./pg/Section";
 import { SummaryTable, type MetricCol, type SummaryRow } from "./pg/SummaryTable";
 import type { ModuleFoldRow, OpTableTotal, PerOpRow } from "./ResultSummary";
@@ -3146,7 +3146,7 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
   const [source, setSource] = useState<"library" | "describe" | "mine">("library");
   const [signedIn, setSignedIn] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [firstTurn, setFirstTurn] = useState<{ name: string; description: string; base?: string; seq: number } | null>(null);
+  const [firstTurn, setFirstTurn] = useState<FirstTurn | null>(null);
   const [myReload, setMyReload] = useState(0);
   const myModels = useMyModels(signedIn, myReload);
   // A signed-in caller's requests go to the account routes, which answer
@@ -3422,9 +3422,9 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
         )}
         {source === "describe" && (
           <DescribeForm models={models} signedIn={signedIn} busy={false}
-            onStart={(name, description, base) => {
+            onStart={(name, description, base, attachments) => {
               setDrawerOpen(true);
-              setFirstTurn({ name, description, base, seq: Date.now() });
+              setFirstTurn({ name, description, base, attachments, seq: Date.now() });
             }} />
         )}
         <datalist id="pg-models">{models.map((m) => <option key={m} value={m} />)}</datalist>

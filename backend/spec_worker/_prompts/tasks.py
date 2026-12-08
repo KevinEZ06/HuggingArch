@@ -794,9 +794,25 @@ def _describe_base_section(base_model_id: str) -> str:
     )
 
 
+def attachments_section(attachments: list[tuple[str, str]]) -> str:
+    """What the user attached to a turn (`overlay.stage_attachments`): the
+    files to read before writing, and where each came from. Empty when
+    nothing was attached."""
+    if not attachments:
+        return ""
+    listed = "\n".join(f"- `{path}` — {origin}" for path, origin in attachments)
+    return (
+        "## Attached by the user\n\n"
+        "Read each of these files (with the Read tool: PDFs and images "
+        "included) before you write anything. They are part of the ground "
+        "truth: where they and the user's words differ, the words win.\n\n"
+        f"{listed}")
+
+
 def build_describe_prompt(custom_name: str, description: str, *,
                           target_root: str,
-                          base_model_id: str | None = None) -> str:
+                          base_model_id: str | None = None,
+                          attachments: list[tuple[str, str]] = ()) -> str:
     """Prompt for writing a model from a description in words.
 
     There is no checkpoint and no modeling source: the description is the
@@ -810,10 +826,13 @@ def build_describe_prompt(custom_name: str, description: str, *,
 
     sections = [
         "## Ground Truth: the user's description\n\n"
-        "This is the only source. There is no checkpoint and no modeling "
-        "code: build exactly the model it describes.\n\n"
-        f"> {description.strip()}"
+        f"This is the {'main' if attachments else 'only'} source. There is "
+        "no checkpoint and no modeling code: build exactly the model it "
+        "describes.\n\n"
+        + "\n".join(f"> {line}" for line in description.strip().split("\n"))
     ]
+    if attachments:
+        sections.append(attachments_section(attachments))
     if base_model_id:
         sections.append(_describe_base_section(base_model_id))
     task_body = (
@@ -849,12 +868,13 @@ def build_describe_prompt(custom_name: str, description: str, *,
 
 def prepare_describe_prompt(custom_name: str, description: str, *,
                             target_root: str,
-                            base_model_id: str | None = None) -> dict:
+                            base_model_id: str | None = None,
+                            attachments: list[tuple[str, str]] = ()) -> dict:
     """Prompt + prefetch logs for writing a model from a description."""
     return {
         "prompt": build_describe_prompt(
             custom_name, description, target_root=target_root,
-            base_model_id=base_model_id),
+            base_model_id=base_model_id, attachments=attachments),
         "prefetch_logs": [
             f"Writing custom:{custom_name} from its description"
             + (f", starting from {base_model_id}" if base_model_id else "")],

@@ -11,6 +11,15 @@ custom model, then refined turn by turn or edited by hand.
   • POST /api/spec/describe/save   — a hand edit: validated like a run's
                                      output, stored only when it passes.
   • GET  /api/spec/describe/mine   — the caller's described models.
+  • GET  /api/spec/describe/versions — the model's versions (`records.versions`);
+                                     `?id=` one version, with its diff
+                                     against the version before it.
+  • POST /api/spec/describe/restore — make an earlier version the model,
+                                     validated like a hand edit.
+
+A turn may carry attachments (`files`, `urls`): judged and fetched before
+the run starts (`backend.service.attachments`), staged in the run's
+workspace for the agent to read.
 
 The model is `custom:<name>`, stored without a checkpoint
 (`hf.metadata.stored_without_checkpoint`): validate judges it with every
@@ -23,7 +32,9 @@ run and its workspace are all keyed by the caller.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import functools
+import json
 import re
 import shutil
 from typing import Optional
@@ -40,6 +51,7 @@ from backend.arch.loader import SpecLoadError, get_default_loader
 from backend.custom_id import registered_on_host
 from backend.service import auth as _auth
 from backend.service import agent_credentials as _creds
+from backend.service import attachments as _attachments
 from backend.service import rate_limit as _rate_limit
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import records
@@ -69,6 +81,9 @@ class DescribeModelRequest(BaseModel):
     base_model_id: Optional[str] = None
     # A follow-up turn's change request; absent on the first turn.
     message: Optional[str] = None
+    # What the user attached to this turn: uploaded files and links.
+    files: list[_attachments.UploadedFile] = []
+    urls: list[str] = []
 
 
 class SaveDescribedModelRequest(BaseModel):
@@ -78,6 +93,11 @@ class SaveDescribedModelRequest(BaseModel):
     # The record revision the edit was made on (`/files`); a save over a
     # model that changed since is refused, not merged.
     revision: Optional[int] = None
+
+
+class RestoreVersionRequest(BaseModel):
+    name: str
+    version_id: int
 
 
 class _Refused(Exception):
@@ -165,8 +185,9 @@ def describe_model(req: DescribeModelRequest,
                 "message": f"You already have {model_id}. Pick another name, "
                            f"or ask for a change to it."})
         description = (req.description or "").strip()
-        if not description:
+        if not description and not (req.files or req.urls):
             raise HTTPException(status_code=400, detail="Describe the model.")
+        description = description or "The model in the attached files."
         base_model_id = req.base_model_id or None
         if base_model_id and get_default_loader().spec_for_model_id(
                 base_model_id) is None:
@@ -174,6 +195,12 @@ def describe_model(req: DescribeModelRequest,
                 f"{base_model_id} is not a model this server serves. Describe "
                 f"the model without it, or pick one from the library.")}
 
+    if follow_up and not (req.message.strip() or req.files or req.urls):
+        raise HTTPException(status_code=400, detail="Ask for a change.")
+    message = (req.message or "").strip() or "Apply what the attached files describe."
+    # Judged and fetched before the run is claimed: a refused attachment
+    # costs no quota and starts nothing.
+    attached = _attachments.collect(req.files, req.urls)
     resolved, refused = _preflight(user_id, is_admin, "generate")
     if refused:
         return refused
@@ -188,6 +215,7 @@ def describe_model(req: DescribeModelRequest,
         else:
             target_root = _overlay.allocate_run_overlay(
                 model_id, kind="generate", user_id=user_id, discard_draft=True)
+        staged = _overlay.stage_attachments(target_root, attached) if attached else []
     except BaseException:
         spec_worker.release(run_key)
         if not is_admin:
@@ -197,14 +225,17 @@ def describe_model(req: DescribeModelRequest,
     byok_cli = resolved["agent_cli"] if resolved else None
     byok_env = resolved["env"] if resolved else None
     run_cli = byok_cli or spec_worker.get_agent_cli()
+    first_turn_prep = lambda: spec_worker.prepare_describe_prompt(
+        name, description, target_root=target_root,
+        base_model_id=base_model_id, attachments=staged)
     task_prep = lambda: spec_worker.prepare_describe_prompt(
         name, description, target_root=target_root,
         base_model_id=base_model_id)
-    run_prep = failover_prep = task_prep
+    run_prep = failover_prep = first_turn_prep
     if follow_up:
         run_prep = lambda: spec_worker.prepare_resume(
             model_id, target_root=target_root, agent_cli=run_cli,
-            base_prep=task_prep, request=req.message)
+            base_prep=task_prep, request=message, attachments=staged)
 
         def failover_prep() -> dict:
             # A backend this turn fails over to cold-starts: it needs the
@@ -213,15 +244,18 @@ def describe_model(req: DescribeModelRequest,
             prep = task_prep()
             prep["prompt"] = (
                 f"{prep['prompt'].rstrip()}\n\n---\n\n"
-                f"{continuation_prompt(model_id, target_root, None, req.message)}")
+                f"{continuation_prompt(model_id, target_root, None, message, staged)}")
             return prep
 
     def prep_fn() -> dict:
         prep = run_prep()
         prep["agent_fallbacks"] = _creds.fallback_envs(
             user_id, run_cli, task="generate", host_allowed=is_admin)
-        prep["snapshot_fields"] = {"description": description,
-                                   "base_model_id": base_model_id}
+        prep["snapshot_fields"] = {
+            "description": description, "base_model_id": base_model_id,
+            "change": {"kind": "ask" if follow_up else "describe",
+                       "text": message if follow_up else description,
+                       "attached": [a.origin for a in attached]}}
         return prep
 
     spec_worker.start_job(
@@ -268,10 +302,24 @@ async def save_described_model(req: SaveDescribedModelRequest,
 
 @_answers_refusals
 def _save(req: SaveDescribedModelRequest, user: dict):
-    from backend.spec_worker.worker import _invoke_validate
-
     user_id = _caller(user)
     model_id = _model_id(req.name)
+    return _store_validated(
+        user_id, model_id, req.revision, spec_yaml=req.spec_yaml,
+        config=req.config, change={"kind": "edit"},
+        components=lambda row: row.get("new_component_yamls"))
+
+
+def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
+                     spec_yaml: str, config: dict, change: dict,
+                     components) -> dict:
+    """Store `spec_yaml` + `config` as the caller's model when validate
+    passes it — a hand edit and a restore alike. `components(row)` is the
+    bundle's component yamls, given the record as it stands. Holds the
+    model's run lock, so this and an agent turn never write the record over
+    one another; a `revision` other than the record's is refused."""
+    from backend.spec_worker.worker import _invoke_validate
+
     run_key = preflight.job_run_key(model_id, kind="generate", user_id=user_id)
     claimed = spec_worker.acquire(run_key)
     if claimed != "ok":
@@ -285,20 +333,18 @@ def _save(req: SaveDescribedModelRequest, user: dict):
         row = _record(user_id, model_id)
         if not (row and row.get("spec_yaml")):
             raise HTTPException(status_code=404, detail=f"No model {model_id}.")
-        if req.revision is not None and row.get("revision") != req.revision:
+        if revision is not None and row.get("revision") != revision:
             return JSONResponse(status_code=409, content={
                 "success": False, "status": "stale",
                 "message": "The model changed since you opened it (an agent "
                            "turn or another save). Reload the files and edit again."})
+        new_components = components(row)
         try:
-            bundle = _normalize_record_bundle(
-                model_id, req.spec_yaml, row.get("new_component_yamls"))
+            bundle = _normalize_record_bundle(model_id, spec_yaml, new_components)
         except (SpecBundleError, SpecLoadError) as exc:
             return _bundle_failure(exc, model_id=model_id)
-        kept = row.get("snapshot_json") or {}
-        snapshot = {"model_id": model_id, "config": req.config,
-                    **{k: kept[k] for k in ("description", "base_model_id")
-                       if k in kept}}
+        snapshot = {**(row.get("snapshot_json") or {}), "model_id": model_id,
+                    "config": config, "change": change}
         scratch = _overlay.scratch_user_spec(user_id, model_id, bundle, snapshot)
         try:
             verdict = _invoke_validate(model_id, None, scratch)
@@ -310,15 +356,97 @@ def _save(req: SaveDescribedModelRequest, user: dict):
             return {"success": False, "status": "invalid", "errors": errors,
                     "checks": verdict.get("checks")}
         recorded = records.record(
-            model_id=model_id, user_id=user_id, spec_yaml=req.spec_yaml,
-            snapshot_json=snapshot,
-            new_component_yamls=row.get("new_component_yamls"))
+            model_id=model_id, user_id=user_id, spec_yaml=spec_yaml,
+            snapshot_json=snapshot, new_component_yamls=new_components)
         return {"success": True, "model_id": model_id,
                 "checks": verdict.get("checks"), "record": recorded}
     finally:
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
         spec_worker.release(run_key)
+
+
+def _versions(user_id: str, model_id: str) -> list[dict]:
+    from backend.service import spec_generations
+    try:
+        return records.versions(user_id, model_id)
+    except spec_generations.SpecGenerationsUnavailable:
+        raise _Refused(_records_unavailable()) from None
+
+
+def _version(user_id: str, model_id: str, version_id: int) -> dict:
+    from backend.service import spec_generations
+    try:
+        found = records.version(user_id, model_id, version_id)
+    except spec_generations.SpecGenerationsUnavailable:
+        raise _Refused(_records_unavailable()) from None
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"No version {version_id} of {model_id}.")
+    return found
+
+
+def _config_text(version: dict) -> str:
+    return json.dumps((version.get("snapshot_json") or {}).get("config") or {},
+                      indent=2, sort_keys=True) + "\n"
+
+
+def _diff(before: Optional[dict], after: dict, version_id: int) -> str:
+    """`after` against `before` (the version before it), as a unified diff of
+    the spec and the config."""
+    label = f"version {version_id}"
+    prior = "nothing" if before is None else f"version {before['id']}"
+    out = []
+    for what, text in (("spec.yaml", lambda v: v["spec_yaml"]),
+                       ("config.json", _config_text)):
+        out += difflib.unified_diff(
+            [] if before is None else text(before).splitlines(keepends=True),
+            text(after).splitlines(keepends=True),
+            fromfile=f"{what} ({prior})", tofile=f"{what} ({label})")
+    return "".join(out)
+
+
+@app.get("/api/spec/describe/versions")
+@_answers_refusals
+def described_model_versions(name: str, id: Optional[int] = None,
+                             user: dict = Depends(_auth.require_user)):
+    """The model's versions, newest first; with `id`, that version's spec,
+    config and its diff against the version before it."""
+    user_id = _caller(user)
+    model_id = _model_id(name)
+    listed = _versions(user_id, model_id)
+    if id is None:
+        return {"success": True, "model_id": model_id, "versions": listed}
+    found = _version(user_id, model_id, id)
+    earlier = [v["id"] for v in listed if v["id"] < id]
+    before = _version(user_id, model_id, max(earlier)) if earlier else None
+    return {"success": True, "model_id": model_id, "id": id,
+            "created_at": found.get("created_at"),
+            "change": found.get("change"),
+            "spec_yaml": found["spec_yaml"],
+            "config": (found.get("snapshot_json") or {}).get("config") or {},
+            "diff": _diff(before, found, id)}
+
+
+@app.post("/api/spec/describe/restore")
+async def restore_described_model(req: RestoreVersionRequest,
+                                  user: dict = Depends(_auth.require_user)):
+    """Make an earlier version the model. Validated as a hand edit is — the
+    engine may have moved since that version was written — and kept as a
+    new version, so a restore is itself undone by restoring."""
+    _rate_limit.starts_work()       # each restore runs one validate subprocess
+    return await asyncio.to_thread(_restore, req, user)
+
+
+@_answers_refusals
+def _restore(req: RestoreVersionRequest, user: dict):
+    user_id = _caller(user)
+    model_id = _model_id(req.name)
+    found = _version(user_id, model_id, req.version_id)
+    return _store_validated(
+        user_id, model_id, None, spec_yaml=found["spec_yaml"],
+        config=(found.get("snapshot_json") or {}).get("config") or {},
+        change={"kind": "restore", "version": req.version_id},
+        components=lambda _row: found.get("new_component_yamls"))
 
 
 @app.get("/api/spec/describe/mine")
