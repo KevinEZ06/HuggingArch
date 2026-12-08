@@ -324,6 +324,59 @@ class ModuleBenchRequest(PrecisionRequest):
             raise ValueError("at most 8 entries per bench")  # each is a full eval
         return self
 
+    def named_components(self) -> List[str]:
+        """Every component this request asks about, in order, whichever form
+        it arrived in — the `entries` the page posts, or the legacy flat
+        `components` list (the validator above admits exactly one of the
+        two).
+
+        One answer, because a door that decides anything per component has
+        to see both forms: `routes/describe._own_module_of` asks which of
+        them are the caller's own, and a form it did not look at would be a
+        way around that decision rather than another way to spell it."""
+        return [e.name for e in self.entries] or list(self.components)
+
+    def entry_dicts(self, *, host_of: Optional[Dict[str, str]] = None
+                    ) -> List[dict]:
+        """The entries as the bench and the latency sweep read them.
+
+        `host_of` names the model an entry of that component is benched in
+        instead of the one the request gave — the host of a module of the
+        caller's own is its record's, and nothing a client sends may move
+        it (`routes/modules.OwnModule`)."""
+        return [{"name": e.name,
+                 "model_id": (host_of or {}).get(e.name, e.model_id),
+                 "call": e.call, "dims": dict(e.dims),
+                 "seeded": e.seeded, "label": e.label}
+                for e in self.entries]
+
+    def bench_arguments(self, *, host_of: Optional[Dict[str, str]] = None
+                        ) -> dict:
+        """What one `playground.module_bench` call is made of, this request
+        being the whole of it.
+
+        Here and not at each door because the two doors answer the SAME
+        question — the public one for the shared library, the account one
+        with a module of the caller's own as a column — and a contract
+        restated at each would drift the first time a field is added: the
+        door that forgot it would quietly bench something else. What is not
+        in here is what the request does not say: the compose cache and the
+        overlay a column is served from are the door's own answers."""
+        return {
+            "base_model_id": self.base_model_id,
+            "components": list(self.components),
+            "batch": self.batch_size,
+            "input_tokens": self.seq_len,
+            "d_model": self.d_model,
+            "dim_overrides": dict(self.dim_overrides),
+            "per_component_dims": {k: dict(v) for k, v
+                                   in self.per_component_dims.items()},
+            "entries": self.entry_dicts(host_of=host_of),
+            "precision": self.precision_profile(),
+            "kv_cache_lens": list(self.kv_cache_lens),
+            "gpu_sku": self.gpu_sku,
+        }
+
 
 class ModuleLatencySweepRequest(ModuleBenchRequest):
     """The bench's entries and contract, timed in both phases at each of

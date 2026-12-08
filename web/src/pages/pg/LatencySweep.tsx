@@ -69,8 +69,13 @@ function pointTitle(p: LatencyPoint): string {
  *  backend's (`/api/playground/module-latency-sweep`, the bench's own
  *  timing at each length); `body` is the bench request it extends, null
  *  while the bench is still settling. */
-export function LatencySection({ body, styleOf, phase, onPhase, atLen, serving }: {
+export function LatencySection({ body, unavailable, styleOf, phase, onPhase, atLen, serving }: {
   body: string | null;
+  //: Why this sweep cannot be run for the current compare set, when it
+  //: cannot — said, not left blank. The sweep is a public route and a
+  //: module of the caller's own is served from their own overlay, which it
+  //: cannot see; a blank section would read as "still settling".
+  unavailable?: string;
   styleOf: (entry: string) => LatencyEntryStyle | undefined;
   phase: PhaseKey;
   onPhase: (p: PhaseKey) => void;
@@ -80,7 +85,7 @@ export function LatencySection({ body, styleOf, phase, onPhase, atLen, serving }
   const [data, setData] = useState<LatencyResponse | null>(null);
   const [status, setStatus] = useState<{ text: string; progress?: { done: number; total: number }; failed?: boolean } | null>(null);
   useEffect(() => {
-    if (body == null) return;
+    if (body == null || unavailable) return;
     const ctl = new AbortController();
     setStatus({ text: "Timing each entry at every length…" });
     fetchJson<LatencyResponse>("/api/playground/module-latency-sweep", {
@@ -105,7 +110,7 @@ export function LatencySection({ body, styleOf, phase, onPhase, atLen, serving }
       setStatus({ text: `Failed: ${e instanceof Error ? e.message : String(e)}`, failed: true });
     });
     return () => ctl.abort();
-  }, [body]);
+  }, [body, unavailable]);
 
   const btn = (k: PhaseKey) =>
     "px-2 py-1 text-xs " + (phase === k ? "bg-gray-700 text-white" : "bg-white text-gray-600 hover:bg-gray-50");
@@ -217,6 +222,9 @@ export function LatencySection({ body, styleOf, phase, onPhase, atLen, serving }
           <button id="pg-lat-decode" type="button" className={btn("decode")} aria-selected={phase === "decode"} onClick={() => onPhase("decode")}>Decode</button>
         </div>
       </div>
+      {unavailable && (
+        <div className="text-11 text-amber-700 mt-1">{unavailable}</div>
+      )}
       {data && data.errors.length > 0 && (
         <div className="text-11 text-amber-700 mt-1">
           {data.errors.map((e) => `${styleOf(e.entry ?? "")?.label ?? e.entry ?? e.component}: ${e.error}`).join(" · ")}

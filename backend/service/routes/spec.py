@@ -29,6 +29,7 @@ import os
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -50,6 +51,7 @@ from backend.service.record_recheck import RecordRecheck
 from backend.service.spec_pr import DryRunAdmission, SpecPRJob
 from backend.spec_worker.bundle import SpecBundleError, normalize_error_payload
 from backend.spec_worker import overlay as _overlay
+from backend.spec_worker import records as _records
 from backend.spec_worker import record_jobs
 from backend.spec_worker import run_claim
 # The record jobs' shared orchestration, re-exported under the names the
@@ -1049,16 +1051,74 @@ def _service_analyze_payload(req: AnalyzeRequest, user_id: Optional[str]) -> dic
         return _analysis_refusal(e)
 
 
-def user_model_overlay(user_id: Optional[str], model_id: str
-                       ) -> tuple[Optional[str], dict, Optional[dict]]:
-    """Where a signed-in caller's own stored spec of `model_id` is served
-    from: `(overlay, served, refusal)`. `overlay` is the serving overlay the
-    record is materialized into (its spec, drafts and snapshot), None when
-    the caller has no record of it; `served` says which record answered;
-    `refusal` is the answer when the record cannot be served (records
-    unreadable, needs repair, rejected, or no longer normalizes). Every
-    surface that serves a caller's own model — the Inspector's analyze, the
-    Playground — resolves it here."""
+@dataclass(frozen=True)
+class ServedRecord:
+    """One of a caller's records, JUDGED servable — the only value an
+    overlay can be built from (`overlay_of` below).
+
+    A type and not a convention, because materialising a record is where
+    the judgment has to hold while the judgment itself is made elsewhere. A
+    function that took `(user_id, model_id, row)` can be handed a row
+    nobody judged — one that needs repair, one of another owner, one of
+    another model — and then "may this record be served" is answered by
+    whoever remembered to ask first, which is the shape §1.5 names: a rule
+    with one door, not every carrier remembering to knock.
+
+    `_endorse` is the only place that judges, and the two mints below are
+    the only places that build one; Python cannot seal the constructor, so
+    what the type buys is that going around it is an explicit lie (name
+    this type, invent a `served`) rather than forgetting to ask.
+
+    It lives INSIDE the key boundary: a cached answer is keyed by the
+    record's identity (`routes/modules.OwnModule`), never by the row, so
+    nothing that is pickled into a call key may carry one of these."""
+    user_id: str
+    model_id: str
+    #: The payload the overlay is written from.
+    row: dict
+
+    @property
+    def served(self) -> dict:
+        """Which row answered and the revision it stands at, as published to
+        a caller — derived here rather than carried beside the row, which
+        would be the same fact stored twice and free to disagree."""
+        return _served_record(self.row)
+
+
+def _endorse(user_id: str, row: dict
+             ) -> tuple[Optional[ServedRecord], dict, Optional[dict]]:
+    """`(record, served, refusal)` for one row of the caller's: the rule
+    both mints ask, so a record that needs repair or was rejected is
+    refused in the same words however the caller found it."""
+    from backend.service import spec_generations
+    served = _served_record(row)
+    if row.get("status") not in spec_generations.SERVED:
+        # The record needs repair or was rejected: not analysed, and not a
+        # missing spec.
+        return None, served, {"success": False, **served, "message": (
+            "Your saved spec for this model needs repair before it can be "
+            "analysed." if row.get("status") == GenerationStatus.NEEDS_REPAIR
+            else "Your saved spec for this model was rejected.")}
+    # Built only AFTER the judgment, so an unjudged instance never exists at
+    # all. The model is the ROW's, in every mint: an overlay is written per
+    # (user, model), and a model from a caller could name a path this record
+    # was not written for.
+    return (ServedRecord(user_id=user_id, model_id=row["model_id"], row=row),
+            served, None)
+
+
+def user_model_record(user_id: Optional[str], model_id: str
+                      ) -> tuple[Optional[ServedRecord], dict, Optional[dict]]:
+    """WHICH record of the caller's serves `model_id`: `(record, served,
+    refusal)`. `record` is None when the caller has no record of it or it
+    cannot be served; `served` says which record answered (its id and the
+    revision it stands at); `refusal` is the answer when it cannot be
+    served (records unreadable, needs repair, rejected).
+
+    The read half of `user_model_overlay`, published on its own because a
+    caller may need to KNOW which record answers before deciding to build
+    its overlay — a door that is retried while the job it started is still
+    running must not touch that job's directory (`overlay_of` below)."""
     from backend.service import spec_generations
     if not (user_id and _peruser_active()):
         return None, {}, None
@@ -1069,30 +1129,90 @@ def user_model_overlay(user_id: Optional[str], model_id: str
         return None, {}, _records_unavailable()
     if not (row and row.get("spec_yaml")):
         return None, {}, None
-    served = _served_record(row)
-    if row.get("status") not in spec_generations.SERVED:
-        # The user's only record of the model needs repair or was rejected:
-        # not analysed, and not a missing spec.
-        return None, served, {"success": False, **served, "message": (
-            "Your saved spec for this model needs repair before it can be "
-            "analysed." if row.get("status") == GenerationStatus.NEEDS_REPAIR
-            else "Your saved spec for this model was rejected.")}
+    return _endorse(user_id, row)
+
+
+def served_record_by_id(user_id: str, record_id: str
+                        ) -> tuple[Optional[ServedRecord], Optional[dict]]:
+    """The caller's record `record_id`, judged by the same rule:
+    `(record, refusal)`.
+
+    The mint for a job that was TOLD which record answers — the key it was
+    memoised by was minted from that record's identity
+    (`routes/modules.OwnModule`), so the content cannot travel with the
+    key and has to be read where it is used. The model is the ROW's and is
+    never passed in: an overlay is written per (user, model), and a model
+    taken from the caller could name a path this record was not written
+    for. Owner-scoped (`records.get_for_owner`), because an id alone must
+    not let one caller's job read another's record into their overlay.
+
+    No ranking happens here — the row is fetched by id. A record only moves
+    forward, so the row read here can stand at a newer revision than the
+    key, never an older one: the owner gets their newest module, never a
+    stale one. `status` is NOT monotone, which is exactly why this mint
+    asks `SERVED` again rather than trusting the door's answer."""
+    from backend.service.spec_generations import SpecGenerationsUnavailable
+    try:
+        row = _records.get_for_owner(record_id, user_id)
+    except SpecGenerationsUnavailable:
+        return None, _records_unavailable()
+    if not (row and row.get("spec_yaml")):
+        return None, {"success": False, "status": "no_model", "message": (
+            "The record this was served from is no longer in your records. "
+            "Open it once to rebuild it.")}
+    record, _served, refusal = _endorse(user_id, row)
+    return record, refusal
+
+
+def overlay_of(record: ServedRecord) -> tuple[Optional[str], Optional[dict]]:
+    """The serving overlay one judged record is materialized into (its
+    spec, drafts and snapshot): `(overlay, refusal)`.
+
+    The work half of `user_model_overlay`: `materialize_user_spec` CLEARS
+    and rewrites the directory, so it belongs to the job that will read it
+    and never to a door that can be asked again while that job runs — a
+    retry of such a door would delete the directory its own in-flight job
+    is walking. Callers that do both steps in one place use
+    `user_model_overlay`."""
     try:
         bundle = _normalize_record_bundle(
-            model_id, row["spec_yaml"], row.get("new_component_yamls"))
+            record.model_id, record.row["spec_yaml"],
+            record.row.get("new_component_yamls"))
     except (SpecBundleError, SpecLoadError) as exc:
-        fail = _bundle_failure(exc, model_id=model_id)
-        fail.update(served)
-        return None, served, fail
-    ov = _overlay.materialize_user_spec(
-        user_id, model_id, bundle, row.get("snapshot_json"))
-    return ov, served, None
+        # Which record failed to normalize travels with the refusal here,
+        # so one failure reads the same at every door.
+        return None, {**_bundle_failure(exc, model_id=record.model_id),
+                      **record.served}
+    return _overlay.materialize_user_spec(
+        record.user_id, record.model_id, bundle,
+        record.row.get("snapshot_json")), None
+
+
+def user_model_overlay(user_id: Optional[str], model_id: str
+                       ) -> tuple[Optional[str], dict, Optional[dict]]:
+    """Where a signed-in caller's own stored spec of `model_id` is served
+    from: `(overlay, served, refusal)` — the two halves above in one call,
+    for every surface that reads the record and builds its overlay in the
+    same breath (the Inspector's analyze, the Playground's model editor)."""
+    record, served, refusal = user_model_record(user_id, model_id)
+    if record is None:
+        return None, served, refusal
+    overlay, refusal = overlay_of(record)
+    return overlay, served, refusal
 
 
 def _records_unavailable() -> dict:
-    """The answer when the caller's saved specs could not be read."""
+    """The answer when the caller's saved specs could not be read — one
+    sentence with one author, so the same outage does not read as two
+    different problems at two doors.
+
+    The transport failure is NOT in it: it is already logged where the read
+    happened (`spec_generations`), and a `httpx.RequestError` message can
+    carry the database host, which is not something a user's browser needs
+    to be told."""
     return {"success": False, "status": "records_unavailable",
-            "message": "Could not read your saved specs. Try again in a moment."}
+            "message": "Could not read your saved specs. Try again in a "
+                       "moment."}
 
 
 def _served_record(row: dict) -> dict:
@@ -1100,7 +1220,16 @@ def _served_record(row: dict) -> dict:
     where it came from, the record's status, and — for an engine-blocked
     record — the deployments and stages where validate met each gap."""
     out = {"served_from": "user_generation", "record_status": row.get("status"),
-           "record_id": row.get("id")}
+           # WHICH row answered, and the revision it stands at. Published
+           # HERE because this is where the record is chosen: a reader that
+           # took them from a second ranked read would be describing a row
+           # that may not be the one `served_row` picked (a (user, model)
+           # can hold more than one), and anything keyed by them would then
+           # key the wrong content (`routes/modules.OwnModule`). Subscripts
+           # because every row of both stores has them, and a None here
+           # would silently widen that key to the record's path alone.
+           "record_id": row["id"],
+           "record_revision": row["revision"]}
     if row.get("status") == GenerationStatus.BLOCKED_BY_ENGINE:
         out["engine_gaps"] = row.get("engine_gaps") or []
     return out

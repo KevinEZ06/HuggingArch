@@ -54,6 +54,81 @@ def test_list_returns_own_rows_and_pins_owner(client, user_token, httpx_mock):
     assert f"user_id=eq.{_OWNER}" in str(req.url)
 
 
+def test_one_module_per_host_taken_from_the_row_that_serves(
+        client, user_token, httpx_mock):
+    """A host holds several records at once — here a newest one that needs
+    repair beside the merged one before it. The module is listed ONCE, and
+    from the row `spec_generations.served_row` ranks first (the merged one:
+    a valid record wins over a newer unservable one), because that is the
+    only record whose overlay is ever built. Listing both would offer two
+    chips of one name that nothing tells apart, and taking the newest row
+    would offer a chip that no door can bench while a benchable record of
+    that module exists.
+
+    `servable` is the same question asked once, by the owner of "which
+    statuses are served": the second host here has only a record that needs
+    repair, so its module is offered as unusable instead of failing when it
+    is clicked."""
+    httpx_mock.add_response(url=_MV_RE, method="GET", json=[])
+    httpx_mock.add_response(url=_REC_RE, method="GET", json=[
+        {"id": "rec-3", "model_id": "custom:gate-probe",
+         "status": "needs_repair", "created_at": "2026-12-08T00:00:00Z",
+         "offers_component": "sliding_window_gate"},
+        {"id": "rec-2", "model_id": "custom:gate-probe", "status": "merged",
+         "created_at": "2026-12-01T00:00:00Z",
+         "offers_component": "sliding_window_gate"},
+        {"id": "rec-1", "model_id": "custom:broken", "status": "needs_repair",
+         "created_at": "2026-11-30T00:00:00Z",
+         "offers_component": "other_gate"}])
+    r = client.get("/api/account/modules", headers=_auth(user_token))
+    assert r.status_code == 200
+    assert [(m["component"], m["host_model_id"], m["servable"])
+            for m in r.json()["own"]] == [
+        ("sliding_window_gate", "custom:gate-probe", True),
+        ("other_gate", "custom:broken", False)]
+
+
+def test_a_name_the_library_now_has_is_not_offered_as_mine(
+        client, user_token, httpx_mock):
+    """The describe door refuses a module name the library already resolves,
+    but a record outlives that moment: the happy path of this feature is
+    describe -> contribute -> PR merged -> deployed, and then the component
+    IS in the library. From then on the walk resolves the shared one
+    (library wins), so the record is no longer a module of mine to compare
+    — and listing it would show one name as two chips, with the account
+    door turning the library's column into a column of my own host.
+
+    Asked of the owner of that rule (`component_reuse.reusable_components`,
+    the same set the describe door refuses by), not assumed from when the
+    record was written."""
+    httpx_mock.add_response(url=_MV_RE, method="GET", json=[])
+    httpx_mock.add_response(url=_REC_RE, method="GET", json=[
+        {"id": "rec-9", "model_id": "custom:contributed", "status": "merged",
+         "created_at": "2026-12-08T00:00:00Z",
+         # the name this record was built around is a library component now
+         "offers_component": "mla_dsa_attention"}])
+    r = client.get("/api/account/modules", headers=_auth(user_token))
+    assert r.status_code == 200
+    assert r.json()["own"] == []
+
+
+def test_a_filtered_list_does_not_answer_about_own_graph_modules(
+        client, user_token, httpx_mock):
+    """`?component=` names a LIBRARY component, which is the one thing an
+    own-graph module's name can never be (the describe door refuses a name
+    the library already resolves), so the filter has no question to ask
+    about those rows. The key is then ABSENT rather than empty: an empty
+    `own` has to keep meaning "you have none", because that is what a
+    consumer draws as "no modules of yours to compare". The records are not
+    read at all — one fewer way for a filtered variant lookup to 502."""
+    httpx_mock.add_response(url=_MV_RE, method="GET", json=[_ROW])
+    r = client.get("/api/account/modules?component=mla_dsa_attention",
+                   headers=_auth(user_token))
+    assert r.status_code == 200
+    assert [v["name"] for v in r.json()["variants"]] == ["big-kv"]
+    assert "own" not in r.json()
+
+
 def test_list_failure_is_502_not_a_fake_empty(client, user_token, httpx_mock):
     httpx_mock.add_response(url=_MV_RE, method="GET", status_code=500, json={})
     r = client.get("/api/account/modules", headers=_auth(user_token))

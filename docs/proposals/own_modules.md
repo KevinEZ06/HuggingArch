@@ -265,6 +265,190 @@ not applied there yet.
   path: `offload.call_key` pickles the arguments, and an edit rewrites the
   overlay in place without changing its path, so the path alone would serve
   one user their own stale answer.
+- **Corrections to this plan, made while implementing it** (for the design
+  reviewer to rule on):
+  - `component_dims_from_model` does **not** get the overlay parameter, and
+    there is no authenticated counterpart of `/component-dims`. It has no
+    consumer that needs one: the page asks that route *without* a
+    `model_id` (the bindings table of shipped models, which an own module
+    has none of and which the compare page does not even ask for — it
+    restricts that fetch to library names), and an own entry's dims are
+    seeded **inside** the bench, from the bench's own loader. Adding the
+    parameter and the route would have been two entities with no reader
+    (§1.4). The same shape as B3's correction about the six loaders.
+  - The outage half of "two ways to answer an outage" was already settled
+    in B1: `_own_graph_modules` reads the records `strict=True` and the
+    route answers 502. What was left was the empty-`own` ambiguity, settled
+    by making the key **absent** under `?component=` rather than `[]` — the
+    filter names a library component, which an own module's name never is,
+    so the filter has no question to ask about those rows, and `[]` keeps
+    its one meaning ("you have none"). A filtered variant lookup now also
+    reads no records at all.
+  - **The `revision` the answer is keyed by comes from the step that built
+    the overlay**, not from the list read. The first version of this batch
+    put `revision` into `_SUMMARY_COLUMNS` and took it off the list row —
+    but a (user, model) can hold several rows, and the two reads rank them
+    differently, so a revision taken from the list could describe a row the
+    overlay was *not* built from, which is worse than no key at all. It is
+    now published by `routes/spec._served_record` (`record_revision`), i.e.
+    by the read that chooses and materializes the overlay, and
+    `_SUMMARY_COLUMNS` is back to what it was. Raised by B4's
+    implementation review.
+  - **The answer's identity is WHICH record plus its revision**, not the
+    revision alone. `revision` starts at 0 and the trigger raises it on
+    UPDATE, while `record_generation` *inserts a new row beside* a frozen
+    one — so a host's newest record can stand at revision 0 again, with the
+    same overlay path, and the in-flight/held answer of the row before it
+    would be served for it. `record_id` travels beside the revision (both
+    from `_served_record`, the same publisher) and both are arguments of
+    the offloaded call. Raised by B4's implementation review, second round.
+  - **The resolution runs off the event loop.** `_own_module_of` is two
+    record reads and a rebuild of the overlay directory; every other reader
+    of `user_model_overlay` (`_owned_compose`, `_owned_skeleton`, analyze)
+    is already off the loop, and this door was the one that was not.
+    Raised by B4's implementation review, second round.
+  - **The page's door is a function of "which modules are mine", with an
+    unknown state.** A records read that failed is not "none are mine": it
+    would send a module of mine to the public route, which answers "no such
+    component" — not the real reason, and the opposite of what the service
+    layer answers for the same fact (`records_unavailable`). So the page
+    carries three states (unanswered / answered / failed) and refuses to
+    place a set it cannot place. A **library-only** set is placeable during
+    the same outage without the records at all, because a module of mine is
+    never named after a library component (the describe door refuses a name
+    the library resolves — the same disjointness `?component=` relies on).
+    Raised by both of B4's reviews, second round.
+  - An own row no longer publishes the record's raw `status`: `servable`
+    answers the question, and the status beside it would be a second route
+    to the same answer for the next consumer to recompute differently.
+  - **The door READS which record serves; the job BUILDS its overlay.**
+    `materialize_user_spec` clears and rewrites the directory, and this
+    door can be asked again while the bench it started is still running (a
+    bench past its deadline answers 503 and the client re-posts, which
+    joins the running job on one key) — so a door that built the overlay
+    would delete, on that retry, the directory its own job is walking. The
+    read half and the work half of `user_model_overlay` are now published
+    separately (`user_model_record` / `overlay_of`, with
+    `user_model_overlay` as the two in one call for the surfaces that do
+    both in one breath), the resolved module names the RECORD rather than
+    carrying a directory, and the job reads that record by id — no ranking
+    happens twice, and a record only moves forward, so the row the job
+    reads can be newer than the key's revision but never older. Raised by
+    B4's implementation review, third round.
+  - **A name the shared library now resolves is no longer one of my
+    modules**, asked at read time of the rule's owner
+    (`component_reuse.reusable_components`). The describe door refuses such
+    a name when the module is written, but a record outlives that moment —
+    and the happy path of this very feature is describe → contribute → PR
+    merged → deployed, after which the component IS in the library, where
+    library-wins means the walk resolves the shared one anyway. Without
+    asking, the owner would see one name as two chips and the account door
+    would quietly turn the library's column into a column of their own
+    host. Visible consequence to state plainly: once your module is merged
+    into the library, it leaves "my modules" and appears in the library,
+    for everyone, which is what being merged means. Raised by B4's
+    implementation review, third round.
+  - **One row per host in "my modules", and ambiguity is about hosts.** A
+    host holds several records at once (a newly generated one beside the
+    merged one, a blocked one beside its repair), but only the row
+    `spec_generations.served_row` ranks first is served from, and that is
+    the only record whose overlay is ever built — so `_own_graph_modules`
+    lists one row per host, from that row. Two records of ONE host are
+    therefore not an ambiguity (the earlier draft of this batch refused
+    them); two different hosts offering one module name are, and that is
+    what `resolve_own_module` refuses. `served_row` is the ranking rule
+    lifted out of `serving_generation` so the fold and the serving read
+    cannot land on different rows. Raised by B4's implementation review.
+  - **The flat `components:` form cannot name a module of mine.** It
+    carries no host per name, and a module of mine is a component plus the
+    host its record declares. The door asks the request which components it
+    names in *either* form (`ModuleBenchRequest.named_components`) and
+    refuses the flat one with `entries_required` — a door that looked only
+    at `entries` would have left the older form as a way around the
+    resolution.
+  - **"What one bench call is made of" has one home**:
+    `ModuleBenchRequest.bench_arguments` (and `entry_dicts` under it). The
+    two doors ask the same question — the public one over the library, the
+    account one with a column of my own — and the translation was restated
+    at each, so a field added to the request would have been benched by one
+    door and dropped by the other. The doors now add only what the request
+    does not say: the compose cache, and the overlay a column is served
+    from. Raised by B4's implementation review.
+  - **The compose cache was keyed by the model's NAME** and is now keyed by
+    the base resolution's engine identity (`result_version`, the same
+    identity `Composition.cost_identity` uses). `custom:<name>` is one
+    caller's own, two callers can keep one of that name, and an edit
+    rewrites it in place — so the name as a key would have answered one
+    owner with another's walk. Found by B4's implementation review; it is
+    the same rule as the `revision` one above (an overlay-derived answer
+    may not enter a cache that is not keyed by its owner), one layer down.
+    The name stays in the key *beside* the identity: the walk below is
+    given it (`Composition(base, model_id=…)` hands it to the loader and
+    the roofline), so dropping it would join two identical specs under two
+    names — a second claim this fix does not need to make.
+  - `/api/spec/describe/restore` was **missing from the rate-limit table**
+    on this batch's parent (it hands work to a thread, so the gate
+    `test_every_threaded_route_is_limited` was red before this batch). Not
+    this batch's doing; fixed here because this batch adds a route to the
+    same table and leaving the gate red would hide the next one.
+  - **One own module per comparison**, refused loudly otherwise. An overlay
+    holds one of a caller's models (`overlay.materialize_user_spec` writes
+    per (user, model)), so two own modules would be two overlays in one
+    walk — which needs the rule B5 owns (a draft name in both is refused).
+    An entry naming a host that is not its record's is refused for the same
+    reason: that is B5's question, not a silent override.
+  - The **latency sweep** is a public route and cannot see a caller's
+    overlay, so with an own module in the compare set the section says so
+    instead of drawing a blank (which would read as "still settling"). An
+    authenticated sweep is a follow-up, not part of the column.
+  - **The door READS the record; the job BUILDS the overlay.** This plan had
+    the door resolve the overlay. Building it CLEARS the directory
+    (`materialize_user_spec` rewrites the same path), and the door can be
+    asked again while the bench it started still runs (a bench past its
+    deadline answers 503, the client re-posts, and the two join on one
+    key) — so a door that built the overlay would delete, on that retry,
+    the directory its own in-flight job is walking. `user_model_overlay` is
+    therefore published as its two halves (`user_model_record` /
+    `overlay_of`), with the combined name kept for the surfaces that
+    honestly do both in one breath. Raised by B4's implementation review.
+  - **An overlay is built only from a record that was JUDGED**, and the
+    judgment is a type: `routes/spec.ServedRecord`. The first split handed
+    the work half a `(user_id, model_id, row)` triple, which no layer could
+    vouch for — the job read a row by id and materialized it without asking
+    `SERVED` again, so a record rejected between the door's read and the
+    job's would have been benched after analyze started refusing it
+    (`status` is not monotone, unlike `revision`). The value can be minted
+    only by the two reads that ask that rule, the model comes from the ROW
+    (never from a caller), and the by-id read is owner-scoped
+    (`records.get_for_owner`, the missing declaration this found: the
+    chooser had `get` by id alone). Raised by B4's design review.
+  - **A name the shared library NOW resolves is not one of mine**, asked at
+    read time rather than assumed. The describe door refuses such a name
+    when the module is written, but a record outlives that moment: this
+    feature's own happy path is describe → contribute → merged → deployed,
+    after which the component IS in the library (where library-wins means a
+    walk resolves the shared one anyway). `_own_graph_modules` therefore
+    asks `component_reuse.reusable_components`, which turns the
+    disjointness two consumers rely on (`?component=`, and the page's
+    library-only door during a records outage) into a property the producer
+    enforces. The user-visible consequence is on the ask-the-user list: a
+    module of yours that gets merged LEAVES "my modules". Raised by B4's
+    design review.
+  - **The door a compare went through is an argument, not state.**
+    `postedKey(body, door)` is a pure function of the two things posted and
+    `run` is handed the door; the first version derived the door inside the
+    key from the page's current state, which is a second answer to "which
+    door did this go through" — and the two drift as soon as `run` outlives
+    a change of door, leaving the page unable to recognise its own posted
+    request (blank sweep, save button never arms, the same set benched
+    twice). Caught by both B4 reviewers; now pinned by
+    `test_the_page_knows_its_own_posted_request_by_the_door_it_went_through`,
+    which fails on the reverted shape.
+  - **"Was the library list answered" is published, not inferred from its
+    size.** `libraryError` comes from the fetch that asked — the one place
+    that can tell a failed read from an empty one — because the door is
+    chosen from that difference and "empty" would otherwise stand in for
+    "unknown". Raised by B4's design review.
 
 ### B5 — swap it into another model's slot (LAST, left unpushed)
 - Reuses the overlay directory that exists (`overlay.overlay_drafts_dir`) and the
@@ -316,6 +500,146 @@ not applied there yet.
   the design reviewer before anyone builds it.
 - Comparing an own component inside another model is B5; before B5 it is
   refused rather than silently bound to the wrong host.
+- **The door could be chosen by the session alone — decide before B5.**
+  The account door already answers a library-only comparison correctly
+  (`test_a_library_only_compare_asks_for_no_overlay`). If the public door
+  offloaded the same function with `own=None`, a library-only set would
+  have the SAME call key through either door (nothing would be computed
+  twice), and the page could pick its door by session instead of by what
+  is in the set — which would remove the page's three-state door, its use
+  of the library/own disjointness, and the door prefix in the posted
+  identity. "Which name is mine" would then have exactly one derivation,
+  on the server. The cost is the one the design review named: during a
+  records outage a signed-in caller's library-only comparison would be
+  refused too, where today it still runs. It is a product call, not a
+  cleanup, so it is the user's to make — and it should be made before B5
+  widens the overlay, because B5 inherits whichever shape wins. Raised by
+  B4's implementation review, third round.
+- **A serving overlay is rebuilt in place, not swapped.**
+  `overlay.materialize_user_spec` removes the directory and writes it again
+  at the same path, while a bench or an analyze may be reading it — a
+  concurrent pair can read it torn. Older than this plan (two analyses
+  already raced), but B4 adds a reader that holds it for seconds. The fix
+  is an atomic swap (write beside, rename), not a lock. Raised by B4's
+  implementation review. When it lands, it should also absorb what B4 had
+  to carry by hand: "which content is in this directory now" is the step
+  that writes it, so `(record_id, revision)` on the resolved module would
+  become that step's own identity — and the type would declare its
+  identity rather than a dataclass happening to be pickled whole
+  (`offload._call_part`'s `InferenceEstimateRequest` branch is the shape).
+  Raised by B4's design review. **Order:** B4's own review asks for this
+  one FIRST of the follow-ups, because B4 widened the window from
+  milliseconds (two analyses) to seconds (a bench walking the overlay while
+  an Inspector tab rebuilds it).
+- **`served_row` and `SERVED` live in the hosted transport module.** They
+  are a rule over the status vocabulary, whose home is
+  `spec_worker/outcome.py` (where `SERVABLE` / `PENDING` / `MUTABLE` are),
+  and a local-tier row now reaches through `spec_generations` to be ranked.
+  Harmless today because the local store holds one row per (user, model),
+  so the fold is a no-op there — which is exactly the constructive safety
+  §1.5 says to write down rather than rely on. Move it when the local tier
+  grows a second row. Raised by both of B4's reviews.
+- **The picker and the bench read different tiers.** "Which modules are
+  mine" comes from `records.list_for_owner` (local *or* hosted), while
+  which record serves a model comes from
+  `spec_generations.serving_generation` (hosted only, and `None` when
+  Supabase is unconfigured). A deployment with auth but no Supabase
+  therefore lists chips whose bench answers `no_model` — with a message
+  ("Open it once to rebuild it") that names the wrong reason. The same
+  asymmetry already exists on the analyze side, so it is B1's producer
+  choice to revisit, not B4's. B4 narrowed it: the job's half now goes
+  through the chooser (`records.get_for_owner`), so the only remaining
+  reader of the hosted tier on this path is `user_model_record`. And the
+  fix is not a shape to design — the chooser already HAS the by-model half
+  (`records.serving_generation`: hosted ranked read, or the local pair's one
+  row), so it is one call swapped plus the decision that swap carries: a
+  local deployment's analyze would start serving local records. That
+  decision is the thing to ask, not the mechanism. Raised by B4's design
+  review (both rounds).
+- **The door flipping under an unchanged body is still untested.** B4's
+  round-5 test pins the half that broke (the page recognising its own
+  posted request: the staged set is created before the door is known, and
+  the sweep only runs if the two agree), so the identity is no longer
+  unguarded. What remains untested is the other half — the body does not
+  change and the door FLIPS, because a module described elsewhere lands in
+  a re-read and the same set must be posted again, to the other door. No
+  mechanism does that re-read today (that is the `own` comment's
+  constructive premise), so this test arrives with the page-local describe
+  flow that creates one. Raised by B4's implementation review.
+- **Two more doors memoise a caller's answer with no record identity.**
+  `_owned_compose` and `_owned_skeleton` (`routes/describe.py`) are
+  offloaded on `(user_id, request)` alone, while this batch threaded
+  `(record_id, revision)` into the module-bench key for exactly this
+  reason: inside `offload`'s 600s hold a caller who edited their record can
+  be served the previous record's compose or skeleton. Same family as B4's
+  key, named here rather than fixed in it — the fix is the same shape (the
+  door reads which record answers; the identity travels into the key), over
+  two more routes, and it should be weighed against the atomic-swap
+  follow-up below, which touches the same reads. Raised by B4's
+  implementation review.
+- **A module that gets merged disappears from the picker with no
+  explanation.** Once the library resolves the name, the row is dropped
+  from "my modules" (it has become a library component for everyone), so
+  the page has no fact left to explain the disappearance with — and an old
+  shared link `?pick=<name>@custom:<host>` now routes to the PUBLIC door,
+  which cannot resolve `custom:<host>` and answers a per-entry error rather
+  than "this is a library component now". Both reviewers asked for the
+  sentence; publishing the dropped row with its reason would be an entity
+  with one reader, so it is decided together with "the door could be chosen
+  by the session alone" below — the two are the same question about how
+  much the page should know about ownership. Raised by both B4 reviewers.
+- **An outage refusal must be raised, not returned as a keyed result.**
+  `_owned_module_bench` answers a records outage as its RESULT, and
+  `offload` holds a result for 600s under that call's key
+  (`_HOLD_S`/`_settle`) — so a caller whose read failed keeps being handed
+  "could not read your saved specs" for ten minutes after the database
+  came back, and refreshing cannot escape it (same key); only changing the
+  compare set can. The other refusals are fine held: any status change
+  bumps `revision` (`init.sql`'s unconditional BEFORE-UPDATE trigger), so
+  they are the true answer for that `(record_id, revision)`. Two things to
+  carry into the fix: `_settle` already drops a task that RAISED, so
+  raising it out of the job and letting the route translate it is the
+  existing lever — and `offload.report_degraded` is NOT, because it reads a
+  ContextVar set only in the server process while this job runs in the
+  compute pool, which would make it a no-op in production and a pass in
+  tests. Both reviewers checked this independently; the design review also
+  verified the trigger. Lands with the atomic swap below (same reads).
+- **One more door picks its route by hand.** `SlotDiff` (`Playground.tsx`)
+  posts to the PUBLIC `/api/playground/module-bench` with the editor's
+  `base_model_id`, which can be a caller's own `custom:` model (the model
+  editor serves those — `/api/account/playground/model-skeleton`,
+  `_owned_compose`). Older than this plan (before B4 there was no
+  authenticated bench to choose), but B4 is what makes it a second place
+  that decides a door — so it belongs with "the door could be chosen by the
+  session alone", whose answer decides how this one is written. Raised by
+  B4's design review.
+- **The chooser's by-id read without an owner is gone.** `records.get`
+  (by id alone, no owner) had no production reader on this plan's parent
+  and was the weapon of B4's round-5 bug; B4 deleted it along with its
+  read-back use in `tests/backend/spec_worker/test_records.py`, leaving
+  `get_for_owner` as the only by-id read. Noted here because both reviewers
+  found it: a public symbol with no reader survives by being adjacent to
+  the one everybody uses.
+- **An authenticated latency sweep.** `/api/playground/module-latency-sweep`
+  is public and cannot see a caller's overlay, so a compare that draws a
+  module of my own gives no timings for it (the section says why — B4). The
+  sweep would need the same two things the bench got: the caller's own
+  module resolved, and the overlay threaded into the walk. It is the same
+  shape as B4, one route over, which is why it is a follow-up and not a
+  correction: nothing in it is undecided.
+- **B5 must widen the overlay `module_bench` already takes, not add a
+  second way to load a draft.** B4 gave the bench ONE `overlay_dir`, which
+  is exactly a caller's own serving overlay for one of their models. B5
+  mounts two records in one walk (the base model's and the component's), so
+  it must compose or widen that argument — `overlay_component_dirs` plus
+  `Slot.candidates(loader)` reading the same list — and must not grow a
+  parallel "load a draft component by hand" path beside it. Two ways to
+  mount a draft is the second derivation path §1.2 refuses, and the
+  duplicate-name rule B5 owns could then only be enforced on one of them.
+  One more constraint from B4's design review: `serving_loader`'s second
+  return value ("which overlay this model's config and checkpoint record
+  came from") is a SINGLE value, and widening the component search path
+  must not pluralize it — that is where a second path would start.
 - **A write still takes `offers_component` as an optional argument.** B3
   put the keep-gate inside one verdict and gave `invoke_verdict` and
   `_publish_to_cache` a required `offers_component`, so no keeper can be
@@ -343,6 +667,94 @@ repo) — the model a component is evaluated inside is its **host**.
 
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
+
+### B4 — it shows up as a comparison column (landed)
+Both reviewers signed on the sixth read; four of the first five rounds
+returned NO_PASS from at least one of them. The pattern is worth keeping:
+every blocking item was the same bug family one layer in — a fact with two
+answers, or a carrier allowed to skip the question — and none of them
+crashed anything. They were a stale column, a deleted directory, a blank
+panel, and a wrong reason.
+
+Round 1 (both). The compare resolved the caller's module from the request's
+`model_id`, which let a caller point their module at a host their record
+does not name; and the translation from request to bench arguments was
+restated at each of the two doors. Fixed by making the account route read
+the one producer of "which modules are mine, and at which host"
+(`_own_graph_modules`), and by giving the request one home for what a bench
+call is made of (`bench_arguments`).
+
+Round 2 (both). "Which record of this host" was not answered by one rule:
+the fold that lists my modules and the serving read could land on different
+rows. `spec_generations.served_row` was lifted out of `serving_generation`
+so they cannot, and the two are pinned against each other in a test.
+
+Round 3 (implementation). The memo key of the column was the overlay PATH,
+which does not change: `materialize_user_spec` clears and rewrites the same
+directory, so an edited module was served the previous record's numbers
+inside `offload`'s hold window. The reviewer traced `init.sql` to show that
+`revision` alone is not an identity either (`record_generation` inserts a
+row beside a frozen one, and the new row starts at 0 again), so the key
+became WHICH record plus its revision, both published by the step that
+chose the record.
+
+Round 3 (both, independently). The page folded a FAILED records read into
+"none of them are mine", which would send a module of mine to the public
+route — answered there as "no such component", the opposite of what the
+service layer says for the same fact. The door became a tri-state, and an
+unknown door posts nothing.
+
+Round 4 (implementation). The door built the overlay before minting the key,
+and a bench past its deadline answers 503: the client re-posts, joins the
+running job on one key, and the door's second pass `rm -rf`s the directory
+its own in-flight job is walking. `user_model_overlay` was split into the
+read half and the work half; the job builds.
+
+Round 4 (design). That split handed the work half `(user_id, model_id, row)`
+— three values no layer vouches for together — and the job never asked
+`SERVED` again. `status` is not monotone, so a record rejected between the
+two reads would have been benched while analyze already refused it. The
+judgment became a type (`routes/spec.ServedRecord`), mintable only by the
+two reads that ask the rule.
+
+Round 4 (design). "A module of mine is never named after a library
+component" is true when the module is written and false for the life of the
+record — this feature's own happy path puts the name in the library. The
+producer now asks the library at read time, which turns a premise two
+consumers relied on into a property. Its user-visible consequence (a merged
+module leaves "my modules") is on the ask-the-user list.
+
+Round 5 (both, independently). `postedKey` derived the door from page state
+while `run` was handed it — a second answer to "which door did this go
+through", which drifts the moment `run` outlives a change of door (the
+common case: a comparison restored from a link is staged before either read
+lands). Then the page cannot recognise its own posted request: blank sweep,
+dead save button, the same set benched twice. Now a pure function of the two
+things posted, pinned by a test that was checked against the reverted shape.
+
+Round 5 (implementation). `records.get_for_owner` claimed a strictness it
+did not have: the hosted read returns None on 4xx, while the by-id read it
+replaced raised. A rotated key or a 429 on the job's read would have told
+the owner their record is GONE — the one thing not to say when the truth is
+"could not ask". `get_for_user` gained the `strict` its two siblings
+already declared, and the unscoped `records.get` (no production reader, and
+the way around the scoped one) was deleted.
+
+Where this batch differs from the plan: sixteen corrections, listed in B4's
+own section above. The ones that changed the plan's shape rather than its
+details are the door/job split, the judged-record type, asking the library
+at read time, and the identity of a cached answer being WHICH record plus
+its revision.
+
+Observation items settled rather than carried: `served` derived instead of
+stored, the record judged before the type is built, one author for the
+outage sentence (with no transport text in it), the by-id read scoped, and
+`records` imported where it belongs. Six went to Follow-ups, each with the
+reasoning that makes it actionable — most notably that an outage refusal
+must be RAISED rather than returned as a keyed result (`offload` holds a
+result for 600s, and `report_degraded` cannot be the fix because it reads a
+ContextVar that does not cross the process boundary — it would pass in
+tests and no-op in production).
 
 ### B3 — keep it only if it benches (landed)
 Both reviewers signed on the third read; both returned NO_PASS on the first

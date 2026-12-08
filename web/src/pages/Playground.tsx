@@ -294,6 +294,25 @@ type ModuleVariant = {
   dims: Record<string, number>;
   base_model_id?: string | null; is_public?: boolean; updated_at?: string;
 };
+// A module whose GRAPH is mine: one of my spec records declares the
+// component it offers, and its host is that record's own model. Read from
+// `/api/account/modules`, which is the one producer of "which modules are
+// mine, and at which host" — the compare does not work it out a second way.
+type OwnModule = {
+  // The component it offers, which is also its name — the row publishes
+  // both (every "my modules" row does: a saved variant's name is not its
+  // component), and this page reads the one it compares by.
+  component: string;
+  host_model_id: string;
+  // Whether the record behind it is served from at all: a record that needs
+  // repair has no overlay to bench in, so its chip is offered as unusable
+  // rather than failing when it is clicked.
+  servable: boolean;
+};
+// What the page knows about those modules: `null` until the read answers,
+// `{ error }` when it failed. An outage is NOT folded into "you have none" —
+// that would quietly compare a module of mine as a library component.
+type OwnAnswer = { modules: OwnModule[] } | { error: string } | null;
 const variantKey = (name: string, variantName: string) => `${name}~my:${variantName}`;
 // Display label for any identity string (entry keys and response rows).
 const entryLabel = (key: string) => key.includes("~my:") ? key.replace("~my:", " · ") : key;
@@ -644,6 +663,33 @@ const pageDefaults = {
 const unlessDefault = <K extends keyof typeof pageDefaults>(k: K, v: (typeof pageDefaults)[K]) =>
   v === pageDefaults[k] ? undefined : v;
 
+//: The two bench doors, as a value: the account one sees the caller's own
+//: serving overlay, the public one serves the shared library. `run` takes
+//: one of these rather than deciding for itself, so an unplaced set cannot
+//: be delivered at all — the caller of `run` is the one that already proved
+//: the door is known.
+const DOORS = {
+  own: "/api/account/playground/module-bench",
+  library: "/api/playground/module-bench",
+} as const;
+
+//: What a posted request IS: its body and the door it went to. The door is
+//: part of it because the two answer differently — only the account one can
+//: see my own overlay — so a set whose door changed (the modules read
+//: landed, a module of mine was selected) is a request not yet made, not one
+//: already answered.
+//: A pure function of those two, and NOT a hook closing over the page's
+//: door: `run` is handed the door it posts to, and a key derived from state
+//: instead would be a second answer to "which door did this go through" —
+//: the two drift the moment `run` outlives a change of door, and then the
+//: page believes its own answer was never posted (blank sweep, a second
+//: bench of the same set).
+//: An unplaced set (`null`) gets a key of its own rather than falling in
+//: with the library's: nothing is posted while the door is unknown, so this
+//: value only ever says "not the request that was answered".
+const postedKey = (json: string, door: keyof typeof DOORS | null) =>
+  `${door ?? "unplaced"}\u0000${json}`;
+
 export function Playground() {
   // The comparison the page was opened with (`?pick=…&batch=…`, written back
   // on every change so the URL shares it; Compare's representative blocks
@@ -653,6 +699,10 @@ export function Playground() {
   const [opened] = useState(() => readPlaygroundState(window.location.search));
   const [components, setComponents] = useState<ComponentInfo[]>([]);
   const [componentsLoaded, setComponentsLoaded] = useState(false);
+  //: Why the library list has no names, when that is the reason — the fetch
+  //: that asked is the one place that can tell a failed read from an empty
+  //: one, so it says which instead of leaving a size to be read as either.
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [role, setRole] = useState(opened.role ?? pageDefaults.role);
   const roleFromPicks = useRef(!opened.role && opened.picks.length > 0);
@@ -752,7 +802,11 @@ export function Playground() {
   // never get bounced to login and lose the workspace they were about to save.
   // Auth is independent of the selection: mixed architectures still save.
   const [variantsByName, setVariantsByName] = useState<Record<string, ModuleVariant[]>>({});
-  const [signedIn, setSignedIn] = useState(false);
+  // `null` until the session question is answered: before that, "not signed
+  // in" is not yet true, and the modules of my own are unknown rather than
+  // none (see `own` below). One word for one unknown — the children only
+  // ask whether to offer the ☆ button, so they take it narrowed.
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
   const [variantsReload, setVariantsReload] = useState(0);
   useEffect(() => {
     const names = namesKey.length === 0 ? [] : namesKey.split("\0");
@@ -775,6 +829,83 @@ export function Playground() {
     })();
     return () => { dead = true; };
   }, [namesKey, variantsReload]);
+
+  // The modules whose GRAPH is mine, independent of what is selected: each
+  // is a component of my own plus the host its record declares, and it is
+  // compared in that host. The unfiltered read is the only one that answers
+  // them — `?component=` names a library component, which an own module's
+  // name never is, so that response carries no `own` key at all.
+  const [own, setOwn] = useState<OwnAnswer>(null);
+  //: Whose answer `own` currently holds. A change of session makes it
+  //: unknown again — the previous caller's modules are not this one's. A
+  //: re-read for the SAME session keeps the previous answer rather than
+  //: going unknown, and what makes that safe is CONSTRUCTIVE, not a
+  //: mechanism: within one page life a module can only be named by a chip
+  //: (drawn from this very answer) or by `?pick=` (a whole page load, so a
+  //: fresh read), so a name that is neither a library component nor in
+  //: this answer cannot appear. There is no repost on arrival — nothing
+  //: here re-reads when a module is described elsewhere. A page that grows
+  //: its own describe flow breaks that premise and has to make the arrival
+  //: of a new module re-place the set.
+  const ownFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (signedIn === null) return;          // unknown, not "none of them"
+    const session = signedIn ? "signed-in" : "anonymous";
+    if (ownFor.current !== session) setOwn(null);
+    ownFor.current = session;
+    if (!signedIn) { setOwn({ modules: [] }); return; }
+    let dead = false;
+    void (async () => {
+      try {
+        const d = await fetchJson<{ success: boolean; own?: OwnModule[] }>(
+          "/api/account/modules");
+        // An answer that does not carry the key is not "you have none":
+        // the unfiltered read always answers it, so its absence is the
+        // read not having happened as asked.
+        if (dead) return;
+        setOwn(d.own ? { modules: d.own } : { error: "no own-modules answer" });
+      } catch (e) {
+        // Said, not drawn as an empty list: whether a selected name is a
+        // module of mine decides which door benches it, so a failed read
+        // that answered "none" would send mine to the public route and
+        // report a missing component.
+        if (!dead) setOwn({ error: e instanceof Error ? e.message : String(e) });
+      }
+    })();
+    return () => { dead = true; };
+  }, [signedIn, variantsReload]);
+  const ownModules = useMemo(
+    () => (own && "modules" in own ? own.modules : []), [own]);
+  //: The library's names. Whether that list was ANSWERED is `libraryError`,
+  //: published by the fetch below — the one place that knows — because a
+  //: size cannot say it: an empty list and a read that failed both have none,
+  //: and the door below is chosen from the difference.
+  const libraryNames = useMemo(
+    () => new Set(components.map((c) => c.name)), [components]);
+  const libraryKnown = componentsLoaded && libraryError === null;
+  //: Which door this compare goes to — "own": the account one, because the
+  //: set holds a module of mine, whose host and draft live in my own
+  //: serving overlay and which the public route cannot see. `null` when
+  //: that is not known yet, which is NOT the library door: a records read
+  //: that failed would otherwise send my module to the public route, which
+  //: answers "no such component" — a reason that is not the real one.
+  //:
+  //: A set in which every name is a library component holds no module of
+  //: mine, so it is answerable without the records at all: the list of mine
+  //: DROPS any name the library resolves (`routes/modules`), which makes the
+  //: two sets disjoint by what the producer does rather than by what was
+  //: true when a module was written. So an outage does not stop a
+  //: library-only comparison, only one this page cannot place.
+  //: `null` is "not placed", and nothing is posted under it.
+  const door = useMemo<keyof typeof DOORS | null>(() => {
+    if (own && "modules" in own) {
+      const mine = new Set(own.modules.map((m) => m.component));
+      return entries.some((e) => mine.has(e.name)) ? "own" : "library";
+    }
+    if (libraryKnown && entries.every((e) => libraryNames.has(e.name)))
+      return "library";
+    return null;
+  }, [entries, own, libraryNames, libraryKnown]);
 
   // Save an edited column as "my module": the column's component + its
   // RESOLVED full own dims (editable_dims — the same allowlisted set the
@@ -863,9 +994,11 @@ export function Playground() {
         setComponentsLoaded(true);
       })
       .catch((e) => {
+        const why = e instanceof Error ? e.message : String(e);
         setComponents([]);
         setComponentsLoaded(true);
-        setStatus(`Failed to load components: ${e instanceof Error ? e.message : String(e)}`);
+        setLibraryError(why);
+        setStatus(`Failed to load components: ${why}`);
         setStatusKind("err");
       });
     fetchJson<{ items?: { id?: string; model_id?: string }[]; model_ids?: string[] }>("/supported-models")
@@ -1140,7 +1273,8 @@ export function Playground() {
   // The latency sweep extends the bench request the page settled on: the
   // same entries (seeded as the bench echoed them) and contract, timed at
   // every sweep length. Null while the bench is not in sync with the picks.
-  const latencyBody = resp && !busy && bodyJson === lastPosted.current
+  const latencyBody = resp && !busy
+    && postedKey(bodyJson, door) === lastPosted.current
     ? JSON.stringify({
         ...JSON.parse(bodyJson),
         kv_cache_lens: [],
@@ -1154,10 +1288,13 @@ export function Playground() {
       })
     : null;
 
-  const run = useCallback(async (sentJson: string) => {
+  const run = useCallback(async (sentJson: string,
+                                 door: keyof typeof DOORS) => {
     if (entries.length === 0) return;
     const seq = ++runSeq.current;
-    lastPosted.current = sentJson;
+    // The identity of what is being posted, from the two things posted —
+    // never from the page's current door, which may have moved on.
+    lastPosted.current = postedKey(sentJson, door);
     setBusy(true);
     setStatus("Benchmarking…");
     setStatusKind("idle");
@@ -1165,7 +1302,7 @@ export function Playground() {
     // rerun it triggered. It is cleared when the selection's STRUCTURE changes
     // (toggle/remove/rebind/addBinding/role switch) or entries empty.
     try {
-      const data = await fetchJson<BenchResponse>("/api/playground/module-bench", {
+      const data = await fetchJson<BenchResponse>(DOORS[door], {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1217,7 +1354,8 @@ export function Playground() {
       });
       if (adopted) {
         entriesRef.current = nextE;
-        lastPosted.current = canonBody(nextE); // backend already used these — no repost
+        // backend already used these, through the door THIS run went to
+        lastPosted.current = postedKey(canonBody(nextE), door); // no repost
         setEntries(nextE);
       }
       const n = data.results.length;
@@ -1253,13 +1391,35 @@ export function Playground() {
         : `${entries.length} column${entries.length === 1 ? "" : "s"} staged — Benchmark to run.`);
       return;
     }
-    if (bodyJson === lastPosted.current) return; // adopt already synced this state
-    const t = setTimeout(() => { void run(bodyJson); }, 450);
+    if (door === null) {
+      // This set cannot be placed at a door yet, so posting it would send a
+      // module of mine to the public route, which cannot see my overlay and
+      // would answer "no such component" — not the real reason. Whether the
+      // read is still in flight or failed, the page says which.
+      runSeq.current++;
+      // Which read is missing is said, not guessed: blaming the records for
+      // a library list that failed to load is the same wrong-reason answer
+      // this branch exists to avoid.
+      const why = own && "error" in own
+        ? `your modules could not be read (${own.error})`
+        : libraryError !== null
+        ? `the component library could not be read (${libraryError})`
+        : null;
+      setStatusKind(why ? "err" : "idle");
+      setStatus(why
+        ? `This comparison names something that is not a library component, `
+          + `and ${why}, so it cannot be placed. Reload to retry.`
+        : "Checking your modules…");
+      return;
+    }
+    if (postedKey(bodyJson, door) === lastPosted.current) return; // adopt already synced this state
+    const t = setTimeout(() => { void run(bodyJson, door); }, 450);
     return () => {
       clearTimeout(t);
       runSeq.current++; // rescheduled: any in-flight response is now stale
     };
-  }, [bodyJson, run, entries.length, selectionDirty, pendingPicks.size]);
+  }, [bodyJson, run, own, door, libraryError, entries.length, selectionDirty,
+      pendingPicks.size]);
 
   // The URL is the comparison on screen, so it can be shared: every column
   // with the dims it sets itself (a bound column's edits to its binding, the
@@ -1497,6 +1657,52 @@ export function Playground() {
               <div className="text-xs text-gray-400">No components match “{pickerFilter}”.</div>
             )}
           </div>
+          {(ownModules.length > 0 || (own && "error" in own)) && (
+            <div id="pg-own-modules" className="mt-3 pt-3 border-t border-gray-100">
+              <div className="flex flex-wrap items-center gap-2 mb-2">
+                <span className="uppercase tracking-wide text-11 font-semibold text-gray-500">
+                  Modules of my own
+                </span>
+                <span className="text-xs text-gray-400">
+                  compared in the host each one&rsquo;s record declares
+                </span>
+              </div>
+              {own && "error" in own ? (
+                <div className="text-xs text-amber-700">
+                  Your modules could not be read ({own.error}), so none can be
+                  compared right now.
+                </div>
+              ) : (
+              <div className="flex flex-wrap gap-2">
+                {ownModules.map((m) => {
+                  const picked = entries.some((e) => e.name === m.component);
+                  // One chip per module, and a module is one component in one
+                  // host — the list answers one row per host for exactly that
+                  // (`routes/modules._own_graph_modules`).
+                  return (
+                    <button key={`${m.component}@${m.host_model_id}`} type="button"
+                      disabled={!m.servable}
+                      title={m.servable
+                        ? `${m.component} in ${m.host_model_id}`
+                        : `${m.host_model_id} needs repair before its module `
+                          + "can be compared"}
+                      onClick={() => picked
+                        ? removeEntry(entryKey(m.component, m.host_model_id))
+                        : addBinding(m.component, m.host_model_id, null, {})}
+                      className={`text-xs px-2.5 py-1 rounded-full border transition ${!m.servable
+                        ? "border-gray-200 bg-gray-50 text-gray-400 cursor-not-allowed"
+                        : picked
+                        ? "border-amber-500 bg-amber-50 text-amber-800"
+                        : "border-gray-300 bg-white text-gray-600 hover:border-gray-400"}`}>
+                      {m.component}
+                      <span className="text-gray-400"> · {m.host_model_id}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="mt-4">{runRow}</div>
@@ -1611,6 +1817,9 @@ export function Playground() {
                     onBatch={setBatch} onSeqLen={setSeqLen} />
                 } />
               <LatencySection body={latencyBody} atLen={seqLen}
+                unavailable={door === "own"
+                  ? "Not timed for a module of your own yet: the sweep runs on the public route, which cannot see your own overlay."
+                  : undefined}
                 styleOf={(key) => {
                   const r = resp.results.find((x) => entryOf(x) === key);
                   return r && { label: rowLabel(r), color: PALETTE[respColorIdx(resp).get(key) ?? 0] };
@@ -1625,8 +1834,9 @@ export function Playground() {
                 seedDims={Object.fromEntries(entries.map((e) => [e.key, e.seedDims]))}
                 editedKeys={new Set(entries.filter(isCustomized).map((e) => e.key))}
                 canUseBase={canUseBase} decodeOf={decodeOf} descOf={descOf}
-                onSaveVariant={saveVariant} signedIn={signedIn}
-                savingReady={!busy && bodyJson === lastPosted.current}
+                onSaveVariant={saveVariant} signedIn={signedIn === true}
+                savingReady={!busy
+                  && postedKey(bodyJson, door) === lastPosted.current}
                 onRebind={rebindEntry} onEditDim={editEntryDim}
                 colorOf={(r) => PALETTE[respColorIdx(resp).get(entryOf(r)) ?? 0]}
                 phase={chartPhase} onPhase={setChartPhase}
@@ -1639,7 +1849,7 @@ export function Playground() {
         <NewModuleModal component={newModuleFor} components={uniqueNames}
           entries={entries}
           bindingsByName={Object.fromEntries(uniqueNames.map((n) => [n, bindingsByName[n]?.bindings ?? []]))}
-          signedIn={signedIn}
+          signedIn={signedIn === true}
           onClose={() => setNewModuleFor(null)}
           onCreate={(c, n, d, s) => void createModule(c, n, d, s)} />
       )}

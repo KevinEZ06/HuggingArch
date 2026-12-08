@@ -50,6 +50,7 @@ def _row() -> dict:
     # have to guess about (`records._read_leaf`, `_SUMMARY_COLUMNS`).
     return {"id": "rec-1", "model_id": MODEL, "status": "generated",
             "revision": 3, "offers_component": None,
+            "created_at": "2026-12-01T00:00:00Z",
             "spec_yaml": _spec(), "new_component_yamls": [],
             "snapshot_json": {"model_id": MODEL, "config": _config(),
                               "description": "Llama-3.2-1B, kept"}}

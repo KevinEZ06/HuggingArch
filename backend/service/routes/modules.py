@@ -22,16 +22,20 @@ routes).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Dict, Optional
 
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from backend.api._app import app
+from backend.arch.component_reuse import reusable_components
+from backend.arch.loader import get_default_loader
 from backend.playground.module_bench import _is_contract_dim, list_library_components
 from backend.service import auth as _auth
 from backend.service import module_variants as _mv
 from backend.service import spec_generations as _gens
+from backend.service.routes.spec import user_model_record
 from backend.spec_worker import records as _records
 
 
@@ -81,28 +85,201 @@ def list_module_variants(component: Optional[str] = None,
     rows = _mv.list_for_user(user_id, component=component)
     if rows is None:
         raise HTTPException(status_code=502, detail="could not load the variants")
-    return {"success": True,
-            "variants": [{**r, "kind": KIND_LIBRARY_DIMS} for r in rows],
-            "own": [] if component else _own_graph_modules(user_id)}
+    answer = {"success": True,
+              "variants": [{**r, "kind": KIND_LIBRARY_DIMS} for r in rows]}
+    if component is None:
+        # `?component=` names a LIBRARY component, which is the one thing a
+        # row of this list can never offer — the producer below DROPS a name
+        # the library resolves, so the property is enforced where it is
+        # relied on rather than inherited from the moment a module was
+        # written. The key is then ABSENT rather than empty:
+        # an empty `own` has to keep meaning "you have none", because that
+        # is what a consumer draws as "no modules of yours to compare".
+        try:
+            answer["own"] = _own_graph_modules(user_id)
+        except _gens.SpecGenerationsUnavailable as exc:
+            # What an outage looks like is said at each door, in that door's
+            # own language: here the same 502 the variants half answers.
+            raise HTTPException(
+                status_code=502,
+                detail=f"could not load your modules ({exc})") from exc
+    return answer
 
 
 def _own_graph_modules(user_id: str) -> list[dict]:
-    """The caller's records that offer a component of their own, newest
-    first — read from the records, which is where that is declared.
+    """The modules of the caller's own, newest host first — one per host,
+    read from the records, which is where "this record offers a component"
+    is declared.
+
+    One per host and not one per row: a host can hold several records at
+    once (a merged one and a newly generated one, a blocked one and its
+    repair), but only ONE of them is served from — the row
+    `spec_generations.served_row` ranks first — and that is the only record
+    whose overlay is ever built. Listing the others would offer the owner a
+    chip that no door can bench, and two chips of one name that nothing
+    tells apart.
+
+    A name the shared library now resolves is NOT one of them, asked here
+    rather than assumed: the describe door refuses such a name when the
+    module is written (`component_reuse.reusable_components`), but a record
+    outlives that moment — the happy path of this very feature is describe
+    -> contribute -> PR merged -> deployed, and then the component IS in
+    the library, where library-wins means the walk would resolve the shared
+    one anyway. Without asking, the owner would see one name as two chips
+    (a library one and "mine"), and the account door would quietly turn the
+    library column into a column of their own host.
 
     A read that failed is said, not drawn as "you have none": this list is
     half of an answer whose other half already refuses to fake an empty
     (the 502 above), and the two halves cannot disagree about what a
-    database outage looks like."""
-    try:
-        rows = _records.list_for_owner(user_id, strict=True)
-    except _gens.SpecGenerationsUnavailable as exc:
-        raise HTTPException(status_code=502,
-                            detail=f"could not load your modules ({exc})") from exc
+    database outage looks like. It raises the records' own
+    `SpecGenerationsUnavailable` rather than an HTTP status, because it has
+    two readers now and each says what an outage looks like at its own door
+    — this list a 502, the comparison a refusal in its payload."""
+    library = reusable_components(get_default_loader())
+    by_host: dict[str, list[dict]] = {}
+    for row in _records.list_for_owner(user_id, strict=True):
+        by_host.setdefault(row["model_id"], []).append(row)
+    served = [_gens.served_row(rows) for rows in by_host.values()]
     return [{"kind": KIND_OWN_GRAPH, "component": row["offers_component"],
-             "name": row["offers_component"], "host_model_id": row.get("model_id"),
-             "status": row.get("status"), "updated_at": row.get("created_at")}
-            for row in rows if row.get("offers_component")]
+             "name": row["offers_component"], "host_model_id": row["model_id"],
+             # Whether this module can be compared at all, from the owner of
+             # "which statuses are served" (`spec_generations.SERVED`): a
+             # record that needs repair has no overlay to bench in, and a
+             # chip that only says so once it is clicked is a chip that
+             # should not have been offered. Not a second decider —
+             # `routes/spec.user_model_overlay` still refuses such a record
+             # by the same set; this only says it before it is clicked.
+             # The raw `status` is NOT published beside it: it would be a
+             # second route to the same answer, and a consumer that
+             # recomputed "can this be compared" from it would be the one
+             # that disagrees the day `SERVED` changes.
+             "servable": row["status"] in _gens.SERVED,
+             "updated_at": row["created_at"]}
+            # Subscripts, not `.get`: a row answers every column its store
+            # declares (`records._read_leaf`, `_SUMMARY_COLUMNS`), and a
+            # consumer that reaches for `.get` is the one that silently
+            # skips the gate a column exists for. `row and` is for the
+            # type — a non-empty group always ranks one row.
+            for row in served
+            if row and row["offers_component"]
+            and row["offers_component"] not in library]
+
+
+def own_modules_by_name(user_id: str) -> dict[str, list[dict]]:
+    """The caller's own modules indexed by the name they offer — the public
+    face of `_own_graph_modules` for a reader that asks "is this name one of
+    mine".
+
+    Several rows under one name are several HOSTS offering it (the list
+    answers one row per host), which is the case `resolve_own_module`
+    refuses; indexed here rather than in each consumer so that nothing can
+    index it to a single row and decide by iteration order.
+
+    Raises the records' own `SpecGenerationsUnavailable`: not knowing which
+    modules are mine is not "none of them are"."""
+    mine: dict[str, list[dict]] = {}
+    for row in _own_graph_modules(user_id):
+        mine.setdefault(row["component"], []).append(row)
+    return mine
+
+
+@dataclass(frozen=True)
+class OwnModule:
+    """One of the caller's own-graph modules, resolved for a bench: the
+    component, the host its own record declares, and WHICH record of that
+    host answers — the whole of what identifies the answer.
+
+    Resolved here because `_own_graph_modules` is the one producer of "which
+    modules are mine, and at which host" — a bench that read the request's
+    `model_id` instead would let a caller point their module at a host their
+    record does not name, and would answer the same question a second way.
+
+    It names the record rather than carrying the overlay directory: the
+    overlay is CLEARED and rewritten whenever it is built
+    (`overlay.materialize_user_spec`), so building it belongs to the job
+    that reads it — a door that built it would delete the directory its own
+    retry has joined (`routes.spec.overlay_of`).
+
+    It carries IDENTITY and never content, and that is load-bearing: this
+    value is pickled into the memo key of the call it resolves
+    (`api.offload.call_key`), so hanging the judged record itself
+    (`routes.spec.ServedRecord`, which holds `spec_yaml`) on it would turn
+    the key from an identity into a copy of the bundle."""
+    component: str
+    host_model_id: str
+    #: The caller, because the overlay is theirs: the answer below is
+    #: derived from it, and an answer derived from one caller's overlay may
+    #: not be served to another from a shared memo.
+    user_id: str
+    #: WHICH record answers, and at which revision — both published by the
+    #: read that CHOSE it (`routes.spec.user_model_record` →
+    #: `_served_record`) and not off a second ranked query, which could
+    #: rank a different row of the same (user, model). Together they are
+    #: what a cached answer of that record is keyed by: the revision alone
+    #: is a number two rows of one host can both stand at (it restarts at
+    #: 0 on a row inserted beside a frozen one), and their overlay is the
+    #: same path.
+    record_id: str
+    revision: Optional[int]
+
+
+def resolve_own_module(user_id: str, rows: list[dict]
+                       ) -> tuple[Optional[OwnModule], Optional[dict]]:
+    """`(own, refusal)` for the rows of `_own_graph_modules`' answer that
+    offer ONE module name: the resolved module, or the answer when it
+    cannot be served.
+
+    Takes rows rather than a name because the caller has already asked that
+    producer which modules are mine — asking it again in here would be the
+    same question answered twice, and the branch for "not one of mine"
+    would be unreachable from the only caller that has it.
+
+    Takes a LIST of them, and refuses more than one HOST, because nothing
+    decides which record is "my `x`" when two models of mine offer that
+    name: the describe door refuses a name the shared library already
+    resolves (`component_reuse.reusable_components`), not a name another
+    record of the same caller offers. Picking a host by iteration order
+    would be exactly the silent resolution this plan refuses to make.
+    Several rows under ONE host are not ambiguous — only one of them is
+    served from, and `spec_generations.served_row` is the rule that says
+    which, the same rule the overlay below is built by.
+
+    The host is the record's and never the request's, and the record is the
+    one the Inspector's analyze serves that host from
+    (`routes.spec.user_model_record`), so one module is one answer wherever
+    it is opened."""
+    component = rows[0]["component"]
+    hosts = sorted({row["host_model_id"] for row in rows})
+    if len(hosts) > 1:
+        return None, {"success": False, "status": "ambiguous_module",
+                      "message": (
+            f"More than one of your models offers {component} ("
+            + ", ".join(hosts)
+            + "), and nothing decides which one it is. Rename the module in "
+              "one of them, or ask the agent for it again in the host you "
+              "mean to compare.")}
+    host = hosts[0]
+    # The READ, not the build: this door can be asked again while the bench
+    # it started is still running (a bench past its deadline answers 503 and
+    # the client re-posts), and the two requests join on one key — so a
+    # build here would clear the directory that very job is walking.
+    record, served, refusal = user_model_record(user_id, host)
+    if refusal is not None:
+        return None, refusal
+    if record is None:
+        # The record answered `_own_graph_modules`, so this is the gap
+        # between the two reads rather than a record that never existed.
+        return None, {"success": False, "status": "no_model", "message": (
+            f"The host {host} of your module {component} is no longer "
+            "served from your records. Open it once to rebuild it.")}
+    # Subscripts: `_served_record` publishes both of these for this reader,
+    # and they are what the cached answer is keyed by — a `.get` here would
+    # fall back to keying by the record's path alone, which is the stale
+    # column this whole chain exists to avoid, silently.
+    return OwnModule(component=component, host_model_id=host,
+                     user_id=user_id, record_id=served["record_id"],
+                     revision=served["record_revision"]), None
 
 
 @app.post("/api/account/modules")

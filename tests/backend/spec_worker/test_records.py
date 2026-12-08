@@ -73,7 +73,7 @@ def test_a_second_run_of_the_same_model_overwrites_the_record(offline):
     assert second["id"] == first["id"]
     leaves = list(offline.glob("*/*/record.json"))
     assert len(leaves) == 1
-    row = records.get(first["id"])
+    row = records.get_for_owner(first["id"], "")
     assert row["spec_yaml"] == SPEC2 and row["revision"] == 1
 
 
@@ -90,14 +90,14 @@ def test_a_frozen_record_is_not_overwritten(offline):
     out = _record(SPEC2)
     assert out["outcome"] == RecordOutcome.FAILED.value
     assert "contributed" in out["reason"]
-    assert records.get(rid)["spec_yaml"] == SPEC
+    assert records.get_for_owner(rid, "")["spec_yaml"] == SPEC
 
 
 def test_get_and_serving_generation_find_the_same_record(offline):
     rid = _record()["id"]
-    assert records.get(rid)["id"] == rid
+    assert records.get_for_owner(rid, "")["id"] == rid
     assert records.serving_generation("", MODEL)["id"] == rid
-    assert records.get("no-such-record") is None
+    assert records.get_for_owner("no-such-record", "") is None
     assert records.serving_generation("", "other/Model") is None
 
 
@@ -106,7 +106,7 @@ def test_a_fix_writes_its_bundle_back_to_the_local_record(offline):
     assert records.update_spec(
         rid, spec_yaml=SPEC2, new_component_yamls=[],
         snapshot_json={"config": {"model_type": "step5.1"}}) is True
-    row = records.get(rid)
+    row = records.get_for_owner(rid, "")
     assert row["spec_yaml"] == SPEC2 and row["new_component_yamls"] == []
     assert row["snapshot_json"]["config"]["model_type"] == "step5.1"
     assert row["revision"] == 1
@@ -141,7 +141,7 @@ def test_what_wrote_a_version_is_that_writes_own_and_leaves_the_snapshot(offline
     records.update_spec(rid, spec_yaml=SPEC2, new_component_yamls=[])
     assert [v["change"] for v in records.versions("", MODEL)] == [
         None, {"kind": "ask", "text": "8 layers"}]
-    assert "change" not in records.get(rid)["snapshot_json"]
+    assert "change" not in records.get_for_owner(rid, "")["snapshot_json"]
 
 
 def test_the_local_store_keeps_no_pending_record(offline):

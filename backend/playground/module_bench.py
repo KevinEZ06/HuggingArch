@@ -2817,7 +2817,12 @@ def component_dims_from_model(component: str, model_id: str,
     """The internal dims `component` uses AS shipped model `model_id`
     parameterizes it at its call `call` (`CallSite.of`: the only call when
     None) — for seeding the comparison's editable per-component dims from a
-    real model instead of the arbitrary base."""
+    real model instead of the arbitrary base.
+
+    Shipped models only, so no overlay: an entry of the caller's OWN module
+    is seeded inside the bench, from the bench's own loader
+    (`module_bench(overlay_dir=…)` → `_dims_at`), and nothing asks this
+    about a model only one caller can see."""
     loader = get_default_loader()
     resolved = _match_model(model_id, loader)
     return _dims_at(resolved, component, loader,

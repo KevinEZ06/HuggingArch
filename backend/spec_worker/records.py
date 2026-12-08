@@ -276,15 +276,30 @@ def record(
     return {"outcome": RecordOutcome.RECORDED.value, "id": record_id}
 
 
-def get(record_id: str, *, strict: bool = False) -> Optional[dict]:
-    """One record by id (full payload), or None on a miss. `strict` is the
-    hosted tier's "tell an outage from a miss" (`SpecGenerationsUnavailable`);
-    the local store reads a file, where a miss is a miss."""
+def get_for_owner(record_id: str, user_id: str) -> Optional[dict]:
+    """One of the OWNER's records by id (full payload), or None when there is
+    no such record OR it belongs to somebody else — the two answered alike,
+    so an id never tells a non-owner that a record exists.
+
+    The ONLY by-id read, and scoped on purpose: it is asked by a caller that
+    was told which record answers and has to read its content, and a job
+    that goes on to write into one user's overlay must not be able to read
+    another's row into it. (An unscoped `get` by id used to stand beside it,
+    with no reader left; it was the way around this one.)
+
+    On the hosted tier a failed read RAISES rather than reporting a miss
+    (`get_for_user(strict=True)`), because this caller's answer for "no row"
+    is to tell the owner their record is gone: "could not ask" said that way
+    would send them to generate it again. The local store reads a file,
+    where a miss is a miss — and a file it cannot parse reads as one too
+    (`_read_leaf`), the same way the local `serving_generation` already
+    behaves."""
     hosted = _hosted()
     if hosted is not None:
-        return hosted.get(record_id, strict=strict)
-    return next((row for row in _iter_local() if row.get("id") == record_id),
-                None)
+        return hosted.get_for_user(record_id, user_id, strict=True)
+    owner = run_overlay_owner(user_id)
+    row = next((r for r in _iter_local() if r.get("id") == record_id), None)
+    return row if row and row.get("user_id") in (user_id, owner) else None
 
 
 def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
@@ -413,7 +428,7 @@ def version(user_id: str, model_id: str, version_id: int) -> Optional[dict]:
 
 
 __all__ = [
-    "get",
+    "get_for_owner",
     "local_record_id",
     "promote_pending",
     "record",

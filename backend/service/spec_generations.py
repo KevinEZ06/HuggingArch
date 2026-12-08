@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Sequence
 
 import httpx
 
@@ -350,14 +350,20 @@ def get(record_id: str, *, strict: bool = False) -> Optional[dict]:
         return None
 
 
-def get_for_user(record_id: str, user_id: str) -> Optional[dict]:
+def get_for_user(record_id: str, user_id: str, *,
+                 strict: bool = False) -> Optional[dict]:
     """Fetch one of the caller's OWN generation records (full payload incl.
     spec_yaml / components / snapshot), scoped by user_id. Returns None on miss,
     wrong owner, or unconfigured — so the account detail route answers a
     single 404 for both "no such record" and "not yours" (never leaks a record's
     existence to a non-owner). A Supabase timeout or 5xx raises
     SpecGenerationsUnavailable instead of pretending the row is gone.
-    Mirrors get()'s columns with an owner filter."""
+
+    `strict` is the same "tell an outage from a miss" its two siblings
+    (`get`, `list_for_user`) declare: with it, a 4xx (a rotated key's 401/403,
+    a gateway's 429) raises too, because a caller whose next move is to tell
+    the owner their record is GONE must not be told "none" when the answer is
+    "could not ask". Mirrors get()'s columns with an owner filter."""
     if not supabase_env.configured():
         return None
     base, headers = _svc()
@@ -367,7 +373,7 @@ def get_for_user(record_id: str, user_id: str) -> Optional[dict]:
                 "id": f"eq.{record_id}",
                 "user_id": f"eq.{user_id}",
             }, headers, _RECORD_COLUMNS)
-        if r.status_code >= 500:
+        if r.status_code >= 500 or (strict and r.status_code >= 400):
             logger.warning(f"spec_generations get_for_user failed: {r.status_code} {r.text[:200]}")
             raise SpecGenerationsUnavailable(
                 f"spec_generations get_for_user {r.status_code}")
@@ -385,9 +391,9 @@ def get_for_user(record_id: str, user_id: str) -> Optional[dict]:
 SERVED = SERVABLE | {GenerationStatus.BLOCKED_BY_ENGINE}
 
 
-def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
-    """The user's record the Inspector answers `model_id` with (full
-    payload), or None when the user has no record of the model at all.
+def served_row(rows: Sequence[dict]) -> Optional[dict]:
+    """Which of one (user, model)'s records is the one that serves, given
+    them newest first; None when the pair has no record at all.
 
     A valid record always wins: the newest `SERVABLE` one — `closed`
     included, since a PR closed unmerged says nothing about the spec. With
@@ -397,6 +403,24 @@ def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
     analyse or seed from it (`SERVED`), but the user does have a spec of the
     model, so it is not a missing spec either: nothing generates one by
     itself.
+
+    The ranking alone, with no read of its own, because more than one
+    reader has to agree on it: a list read returns EVERY row of a pair, and
+    a consumer that folds those rows to "my record of this model"
+    (`routes/modules._own_graph_modules`) must land on the row the serving
+    read would, since that is the only one whose overlay is ever built.
+    `serving_generation` is this rule plus the read."""
+    for rank in (SERVABLE, {GenerationStatus.BLOCKED_BY_ENGINE}):
+        row = next((row for row in rows if row.get("status") in rank), None)
+        if row is not None:
+            return row
+    return rows[0] if rows else None
+
+
+def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
+    """The user's record the Inspector answers `model_id` with (full
+    payload), or None when the user has no record of the model at all. Which
+    row that is, is `served_row`'s rule.
 
     A read that fails (transport, any HTTP error) raises
     SpecGenerationsUnavailable: an outage is not "no record", which would
@@ -417,12 +441,7 @@ def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
     if r.status_code >= 400:
         logger.warning(f"spec_generations serving failed: {r.status_code} {r.text[:200]}")
         raise SpecGenerationsUnavailable(f"spec_generations serving {r.status_code}")
-    rows = [_project_pending(row) for row in (r.json() or [])]
-    for rank in (SERVABLE, {GenerationStatus.BLOCKED_BY_ENGINE}):
-        row = next((row for row in rows if row.get("status") in rank), None)
-        if row is not None:
-            return row
-    return rows[0] if rows else None
+    return served_row([_project_pending(row) for row in (r.json() or [])])
 
 
 def set_status(

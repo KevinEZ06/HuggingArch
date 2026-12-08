@@ -73,6 +73,7 @@ from typing import (Any, AsyncIterator, Awaitable, Callable, Dict, List,
                     Optional, Sequence, Tuple, TypeVar)
 
 from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel
 from fastapi.responses import JSONResponse, Response
 
 from backend.api._models import InferenceEstimateRequest
@@ -777,11 +778,19 @@ async def within_deadline(key: str, start: Callable[[], Awaitable[_T]], *,
 def _call_part(arg: Any) -> Any:
     """What a call argument contributes to its call key: an estimate request
     stands for its result's identity (`measure.scope.of_request` — the one
-    answer to what identifies an estimate's result), anything else for
-    itself."""
+    answer to what identifies an estimate's result), any other request for
+    its FIELD VALUES, anything else for itself.
+
+    A request stands for its values and not for the object because the
+    object's pickle carries pydantic's own state as well: a field given
+    `null` explicitly and one left out differ in `__pydantic_fields_set__`
+    and would be two keys for one question. Two readers asking the same
+    thing must join, and that is what a key is for."""
     if isinstance(arg, InferenceEstimateRequest):
         return ("estimate-request", type(arg).__name__,
                 of_request("call", arg, None).key)
+    if isinstance(arg, BaseModel):
+        return ("request", type(arg).__name__, arg.model_dump(mode="json"))
     return arg
 
 

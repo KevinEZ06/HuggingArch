@@ -72,21 +72,7 @@ async def playground_module_bench(req: ModuleBenchRequest):
     try:
         result = await offload(
             module_bench,
-            base_model_id=req.base_model_id,
-            components=list(req.components),
-            batch=req.batch_size,
-            input_tokens=req.seq_len,
-            d_model=req.d_model,
-            dim_overrides=dict(req.dim_overrides),
-            per_component_dims={k: dict(v) for k, v in req.per_component_dims.items()},
-            entries=[{"name": e.name, "model_id": e.model_id,
-                      "call": e.call,
-                      "dims": dict(e.dims), "seeded": e.seeded,
-                      "label": e.label}
-                     for e in req.entries],
-            precision=req.precision_profile(),
-            kv_cache_lens=list(req.kv_cache_lens),
-            gpu_sku=req.gpu_sku,
+            **req.bench_arguments(),
             model_cache=model_cache_at,
         )
     except (ValueError, KeyError) as exc:
@@ -103,9 +89,9 @@ async def playground_module_latency_sweep(req: ModuleLatencySweepRequest):
         overrides.setdefault("d_model", req.d_model)
     sweep = latency_sweep.LatencySweep(
         entries=tuple(
-            [{"name": e.name, "model_id": e.model_id, "call": e.call,
-              "dims": dict(e.dims), "seeded": e.seeded, "label": e.label}
-             for e in req.entries]
+            req.entry_dicts()
+            # The legacy flat form, which the bench expands for itself; the
+            # sweep takes no `components`, so it expands it here.
             or [{"name": n, "model_id": None,
                  "dims": dict(req.per_component_dims.get(n) or {})}
                 for n in req.components]),

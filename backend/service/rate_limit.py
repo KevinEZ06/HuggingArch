@@ -126,11 +126,20 @@ _LIMITS: Dict[str, int] = {
     "/api/playground/module-bench":      _int_env("ANALYZE_RPM",   60),
     "/api/playground/model-skeleton":    _int_env("INFERENCE_RPM", 120),
     "/api/playground/components":        _int_env("INFERENCE_RPM", 120),
-    # The same two on a model the caller keeps (a described custom model).
+    # The same three on a model the caller keeps (a described custom model),
+    # module-bench included: a compare that draws a module of their own is
+    # the same analysis per column, and one compare's ANALYZE_RPM budget
+    # must not depend on which of the two doors it went through.
     "/api/account/playground/compose-model":  _int_env("ANALYZE_RPM",   60),
+    "/api/account/playground/module-bench":   _int_env("ANALYZE_RPM",   60),
     "/api/account/playground/model-skeleton": _int_env("INFERENCE_RPM", 120),
-    # A hand edit of a described model runs one validate subprocess.
+    # A hand edit of a described model runs one validate subprocess — and a
+    # restore is a hand edit of the same kind (`_restore` → the same
+    # `_store_validated`), so it is metered the same. It is in this table
+    # late: the route shipped threaded and unlimited, which is the hole
+    # `test_every_threaded_route_is_limited` exists to close.
     "/api/spec/describe/save":                _int_env("ANALYZE_RPM",   60),
+    "/api/spec/describe/restore":             _int_env("ANALYZE_RPM",   60),
     # The fired-fusion report loads the spec library and walks the model
     # in a compute worker.
     "/fusion/fired":                     _int_env("INFERENCE_RPM", 120),

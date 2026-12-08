@@ -123,6 +123,12 @@ def test_serving_generation_prefers_a_valid_record(httpx_mock, rows, served):
     httpx_mock.add_response(method="GET", url=_GENS, json=rows)
     row = G.serving_generation("u", "o/m")
     assert (row or {}).get("id") == served
+    # The ranking has a second reader — the list fold that answers "my
+    # modules", one row per host (`routes/modules._own_graph_modules`) —
+    # so it is a rule of its own. Asked directly over the same rows it must
+    # land on the row this read landed on; a fold that drifted would offer
+    # a module from a record whose overlay is never built.
+    assert (G.served_row(rows) or {}).get("id") == served
     assert "status" not in httpx_mock.get_requests()[0].url.params
     if row is not None and row["status"] in ("needs_repair", "rejected"):
         assert row["status"] not in G.SERVED

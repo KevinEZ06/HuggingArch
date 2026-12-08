@@ -2080,3 +2080,264 @@ def test_bound_models_line_up_a_dim_two_of_three_components_carry(monkeypatch):
             browser.close()
     finally:
         httpd.shutdown()
+
+
+def test_a_module_of_my_own_is_a_chip_and_its_column_goes_to_the_account_route():
+    """A module whose graph is mine shows up as its own chip, labelled with
+    the host its record declares, and picking it draws a column through the
+    ACCOUNT bench route — the public one cannot see my overlay, where that
+    host and that draft are the only copies.
+
+    The chips come from `/api/account/modules`' `own` key, which is the one
+    producer of "which modules are mine, and at which host"; the page does
+    not work the host out from the name. The latency sweep stays on the
+    public route, so with my module in the set it says so rather than
+    drawing a blank that would read as "still settling".
+    """
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    _ensure_built()
+    if not (_DIST / "index.html").exists():
+        pytest.skip("web/dist not built")
+    httpd = _serve_dist()
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as exc:  # chromium not installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page(viewport={"width": 1400, "height": 1600})
+
+            def _json(route, payload):
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(payload))
+
+            posted = {"public": [], "account": []}
+
+            def _public_bench(route):
+                body = json.loads(route.request.post_data or "{}")
+                posted["public"].append(body)
+                _json(route, _bench_payload(body))
+
+            def _account_bench(route):
+                body = json.loads(route.request.post_data or "{}")
+                posted["account"].append(body)
+                # A column for an own module, under that entry's identity.
+                # The shared stub's canned rows are keyed by LIBRARY
+                # component (an own module has none), so one stands in for
+                # the module's graph while the row keeps the entry's key —
+                # which is the only part of it this test reads.
+                _json(route, _bench_payload({**body, "entries": [
+                    {"name": "mla_attention", "model_id": e.get("model_id"),
+                     "seeded": True,
+                     "label": f"{e['name']}@{e['model_id']}"}
+                    for e in body.get("entries") or []]}))
+
+            page.route("**/api/playground/components", lambda r: _json(r, _COMPONENTS))
+            page.route("**/supported-models", lambda r: _json(r, _MODELS))
+            page.route("**/dim-glossary", lambda r: _json(r, {"items": {}}))
+            page.route("**/api/playground/component-dims**", lambda r: _json(r, {
+                "success": True, "component": "mla_attention",
+                "bindings": _BINDINGS_BY_COMPONENT["mla_attention"], "failed": {}}))
+            page.route("**/api/account/playground/module-bench", _account_bench)
+            page.route("**/api/playground/module-bench", _public_bench)
+            page.route("**/api/auth/me", lambda r: _json(r, {
+                "authEnabled": True,
+                "user": {"id": "u1", "email": "e2e@example.com", "user_metadata": {}},
+                "profile": {"username": None}, "isAdmin": False}))
+            page.route("**/api/account/modules**", lambda r: _json(r, {
+                "success": True, "variants": [],
+                "own": [{"kind": "own_graph", "component": "sliding_window_gate",
+                         "name": "sliding_window_gate",
+                         "host_model_id": "custom:gate-probe",
+                         "status": "generated", "servable": True},
+                        # A record that needs repair has no overlay to bench
+                        # in, and the row says so, so its chip is offered as
+                        # unusable instead of failing when it is clicked.
+                        {"kind": "own_graph", "component": "broken_gate",
+                         "name": "broken_gate",
+                         "host_model_id": "custom:half-written",
+                         "status": "needs_repair", "servable": False}]}))
+
+            page.goto(f"http://127.0.0.1:{httpd.server_address[1]}/playground.html")
+            chip = page.locator("#pg-own-modules button", has_text="sliding_window_gate")
+            chip.wait_for(timeout=15000)
+            # the host is shown on the chip, read off the row
+            assert "custom:gate-probe" in chip.inner_text()
+            assert page.locator("#pg-own-modules button",
+                                has_text="broken_gate").is_disabled()
+            chip.click()
+            _wait_picks(page, 1)
+            _run_picks(page)
+            page.wait_for_selector("#pg-summary", timeout=15000)
+            assert posted["account"], "the column must go to the account route"
+            assert posted["public"] == [], posted["public"]
+            entries = posted["account"][-1]["entries"]
+            assert [(e["name"], e["model_id"]) for e in entries] == [
+                ("sliding_window_gate", "custom:gate-probe")]
+            page.get_by_text("Not timed for a module of your own yet").wait_for(
+                timeout=10000)
+            browser.close()
+    finally:
+        httpd.shutdown()
+
+
+def test_the_page_knows_its_own_posted_request_by_the_door_it_went_through():
+    """What a posted request IS, to this page, is its body AND the door it
+    went to — and the page has to recognise its own: everything that reads
+    the settled comparison (the latency sweep, "save as my module", and the
+    scheduler's "already posted") compares the two.
+
+    The door is only known once the reads land, so the comparison is staged
+    BEFORE it: a page that derived "which door did this go through" a second
+    way — from its current state rather than from what was handed to the
+    post — believes its own answer was never posted. Nothing breaks loudly;
+    the sweep stays blank (which reads as "still settling"), the save button
+    never arms, and the same set is benched twice.
+
+    Pinned by counting the posts and by the sweep actually asking, because
+    those are what a reader sees; a test that only asserted which door was
+    used would share the bug's own assumption."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    _ensure_built()
+    if not (_DIST / "index.html").exists():
+        pytest.skip("web/dist not built")
+    httpd = _serve_dist()
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as exc:  # chromium not installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page(viewport={"width": 1400, "height": 1600})
+
+            def _json(route, payload):
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(payload))
+
+            posted, swept = [], []
+
+            def _public_bench(route):
+                body = json.loads(route.request.post_data or "{}")
+                posted.append(body)
+                _json(route, _bench_payload(body))
+
+            page.route("**/api/playground/components", lambda r: _json(r, _COMPONENTS))
+            page.route("**/supported-models", lambda r: _json(r, _MODELS))
+            page.route("**/dim-glossary", lambda r: _json(r, {"items": {}}))
+            page.route("**/api/playground/module-bench", _public_bench)
+            page.route("**/api/playground/module-latency-sweep",
+                       lambda r: swept.append(1) or _json(r, {"success": True, "rows": []}))
+            page.route("**/api/auth/me", lambda r: _json(r, {
+                "authEnabled": True,
+                "user": {"id": "u1", "email": "e2e@example.com", "user_metadata": {}},
+                "profile": {"username": None}, "isAdmin": False}))
+            # Signed in, and the modules read lands LAST: until it does the
+            # set holds no door, which is the state the staged comparison is
+            # created in.
+            page.route("**/api/account/modules**", lambda r: _json(r, {
+                "success": True, "variants": [], "own": []}))
+
+            base = f"http://127.0.0.1:{httpd.server_address[1]}/playground.html"
+            page.goto(f"{base}?pick=mla_attention")
+            page.wait_for_selector("#pg-summary", timeout=15000)
+            # The sweep runs, which is only possible if the page recognises
+            # the request it posted as the one on screen. Waited for as a
+            # condition, not a duration — a loaded machine must not turn
+            # this into a flake.
+            for _ in range(40):
+                if swept:
+                    break
+                page.wait_for_timeout(250)
+            assert swept, "the settled comparison was not recognised as posted"
+            # and the set is benched ONCE: a second post is what a page that
+            # does not recognise its own request does next, 450ms later.
+            page.wait_for_timeout(900)
+            assert len(posted) == 1, posted
+            browser.close()
+    finally:
+        httpd.shutdown()
+
+
+def test_a_set_this_page_cannot_place_is_not_posted_to_the_public_door():
+    """When the records cannot be read, "which modules are mine" is UNKNOWN
+    — not "none of them are". A comparison restored from a URL that names
+    something which is not a library component may be one of mine, and the
+    public route cannot see my overlay: it would answer "no such component",
+    which is not the real reason. So nothing is posted and the page says
+    what happened.
+
+    A library-only comparison still runs during the same outage (the other
+    half of this): a module of mine is never named after a library
+    component, so that set needs no records to be placed."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    _ensure_built()
+    if not (_DIST / "index.html").exists():
+        pytest.skip("web/dist not built")
+    httpd = _serve_dist()
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as exc:  # chromium not installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page(viewport={"width": 1400, "height": 1600})
+
+            def _json(route, payload):
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(payload))
+
+            posted = {"public": [], "account": []}
+
+            def _public_bench(route):
+                posted["public"].append(json.loads(route.request.post_data or "{}"))
+                _json(route, _bench_payload(json.loads(route.request.post_data or "{}")))
+
+            page.route("**/api/playground/components", lambda r: _json(r, _COMPONENTS))
+            page.route("**/supported-models", lambda r: _json(r, _MODELS))
+            page.route("**/dim-glossary", lambda r: _json(r, {"items": {}}))
+            page.route("**/api/playground/module-bench", _public_bench)
+            page.route("**/api/account/playground/module-bench",
+                       lambda r: posted["account"].append(1) or _json(r, {}))
+            page.route("**/api/auth/me", lambda r: _json(r, {
+                "authEnabled": True,
+                "user": {"id": "u1", "email": "e2e@example.com", "user_metadata": {}},
+                "profile": {"username": None}, "isAdmin": False}))
+            # The records are down: the list half answers 502 (B1's rule).
+            records = {"status": 502}
+            page.route("**/api/account/modules**", lambda r: r.fulfill(
+                status=records["status"], content_type="application/json",
+                body=json.dumps({"detail": "could not load your modules"})))
+
+            base = f"http://127.0.0.1:{httpd.server_address[1]}/playground.html"
+            page.goto(f"{base}?pick=sliding_window_gate@custom:gate-probe")
+            # A gateway status is a read still in flight (`api.fetchJson`
+            # retries those), so the answer is not in yet — and an unplaced
+            # set waits for it instead of guessing a door.
+            page.get_by_text("Checking your modules").wait_for(timeout=15000)
+            assert posted == {"public": [], "account": []}, posted
+
+            # A failure that is not retried: the page says what happened
+            # instead of comparing the name as a library component.
+            records["status"] = 500
+            page.goto(f"{base}?pick=sliding_window_gate@custom:gate-probe")
+            page.get_by_text("cannot be placed").wait_for(timeout=15000)
+            # and the chip row says the same thing in its own words
+            page.locator("#pg-own-modules").get_by_text(
+                "could not be read").wait_for(timeout=10000)
+            assert posted == {"public": [], "account": []}, posted
+
+            # Same outage, a library-only set: placed without the records.
+            page.goto(f"{base}?pick=mla_attention")
+            page.wait_for_selector("#pg-summary", timeout=15000)
+            assert posted["account"] == [] and posted["public"], posted
+            assert [e["name"] for e in posted["public"][-1]["entries"]] \
+                == ["mla_attention"]
+            browser.close()
+    finally:
+        httpd.shutdown()

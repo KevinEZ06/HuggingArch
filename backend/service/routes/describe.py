@@ -48,7 +48,7 @@ from pydantic import BaseModel
 from backend import spec_worker
 from backend.api import _spec_preflight as preflight
 from backend.api._app import app
-from backend.api._models import ComposeModelRequest
+from backend.api._models import ComposeModelRequest, ModuleBenchRequest
 from backend.arch import roles
 from backend.arch.component_reuse import reusable_components
 from backend.arch.loader import SpecLoadError, get_default_loader
@@ -57,11 +57,13 @@ from backend.service import auth as _auth
 from backend.service import agent_credentials as _creds
 from backend.service import attachments as _attachments
 from backend.service import rate_limit as _rate_limit
+from backend.service.spec_generations import SpecGenerationsUnavailable
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import records
 from backend.spec_worker.bundle import SpecBundleError
 from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 
+from .modules import OwnModule, own_modules_by_name, resolve_own_module
 from .spec import (
     _allowance,
     _bundle_failure,
@@ -70,8 +72,11 @@ from .spec import (
     _preflight,
     _records_unavailable,
     _run_stamp,
+    overlay_of,
+    served_record_by_id,
     user_model_overlay,
 )
+
 
 #: A custom model name: what `custom:<name>` may carry on disk and in a URL.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -612,6 +617,141 @@ def _owned_compose(user_id: str, req: ComposeModelRequest) -> dict:
         )
     except (ValueError, KeyError) as exc:
         return {"success": False, "message": str(exc)}
+
+
+def _own_module_of(user_id: str, req: ModuleBenchRequest
+                   ) -> tuple[Optional[OwnModule], Optional[dict]]:
+    """`(own, refusal)` for the one module of the caller's own this compare
+    draws, `(None, None)` for a compare of library components only.
+
+    Which entries are mine is `own_modules_by_name`'s answer and not a guess
+    from the request (`routes/modules.resolve_own_module`): an entry whose
+    name is one of my own-graph modules is that module, served from its own
+    record's host and overlay; every other entry is a library component,
+    served from the shared tree the overlay layers over.
+
+    At most one, because an overlay holds ONE of a caller's models
+    (`overlay.materialize_user_spec` writes per (user, model)), so two own
+    modules in one walk would be two overlays — and that needs the rule B5
+    owns: a draft name in both is refused, never silently resolved in favour
+    of either. Refused here rather than quietly dropping the second.
+
+    One of mine sent in the flat `components:` form is refused too: that
+    form carries no host per name, and a module of mine is a component plus
+    the host its record declares.
+    """
+    try:
+        mine = own_modules_by_name(user_id)
+    except SpecGenerationsUnavailable:
+        # Not knowing which modules are mine is not "none of them are": it
+        # would quietly bench the entry as a library component. The sentence
+        # has one author (`_records_unavailable`), and the failure itself is
+        # logged where the read happened.
+        return None, _records_unavailable()
+    # Every component the request names, in whichever form it arrived
+    # (`named_components`): a form this door did not look at would be a way
+    # around the decision it makes, not another way to spell the request.
+    named = sorted({name for name in req.named_components() if name in mine})
+    if not named:
+        # Every entry is a library component — or a name that is neither,
+        # which is the bench's refusal to make and not a second name
+        # validator's here (it answers per entry, in `errors[]`).
+        return None, None
+    if len(named) > 1:
+        return None, {"success": False, "status": "one_own_module", "message": (
+            "A comparison draws one module of your own at a time ("
+            + ", ".join(named)
+            + " were asked for). Each is served from its own host's "
+              "overlay, and mounting two records in one walk is not "
+              "available yet.")}
+    component = named[0]
+    entries = [entry for entry in req.entries if entry.name == component]
+    if not entries:
+        # It came in the legacy flat `components:` form, which carries no
+        # host per name — and a module of mine is a component plus the host
+        # its record declares. Said rather than benched as a library name.
+        return None, {"success": False, "status": "entries_required", "message": (
+            f"{component} is a module of yours, which is compared in the "
+            "host its record declares, so it has to be sent as an entry "
+            "(`entries: [{\"name\": …}]`) rather than in the flat "
+            "`components` list.")}
+    own, refusal = resolve_own_module(user_id, mine[component])
+    if own is None:
+        return None, refusal
+    for entry in entries:
+        if entry.model_id and entry.model_id != own.host_model_id:
+            return None, {"success": False, "status": "wrong_host", "message": (
+                f"{own.component} is yours and is compared in the host its "
+                f"record declares ({own.host_model_id}); "
+                f"{entry.model_id} is not that host. Comparing it inside "
+                "another model is not available yet.")}
+    return own, None
+
+
+def _owned_module_bench(own: Optional[OwnModule],
+                        req: ModuleBenchRequest) -> dict:
+    """The compare payload for a signed-in caller, with their own module as
+    one of its columns.
+
+    `own` is an argument rather than something resolved in here because it
+    is what this call is memoised by (`api.offload.call_key` pickles the
+    arguments): the overlay is rewritten in place and its path does not
+    change, so WHICH record and at WHICH revision is what makes an edited
+    module a new call instead of a served stale one."""
+    from backend.playground.compose import model_cache_at
+    from backend.playground.module_bench import module_bench
+    overlay = None
+    if own is not None:
+        # The record is read and the overlay built HERE, inside the job that
+        # walks it, because building CLEARS the directory
+        # (`overlay.materialize_user_spec`): a bench past its deadline
+        # answers 503 and the client re-posts the same request, which joins
+        # the running job on one key — and a door that built the overlay
+        # would delete, on that retry, the directory its own job is reading.
+        # By id, so no ranking happens twice, and judged again by the mint,
+        # because `status` is not monotone.
+        record, refusal = served_record_by_id(own.user_id, own.record_id)
+        if refusal is not None:
+            return refusal
+        overlay, refusal = overlay_of(record)
+        if refusal is not None:
+            return refusal
+    try:
+        return {"success": True, **module_bench(
+            # The request says what to bench (one owner of that translation,
+            # shared with the public door); this door says where my own
+            # module is benched — in the host its record declares, never the
+            # one a client sent — and which overlay it is served from.
+            **req.bench_arguments(
+                host_of={} if own is None
+                else {own.component: own.host_model_id}),
+            model_cache=model_cache_at,
+            overlay_dir=overlay,
+        )}
+    except (ValueError, KeyError) as exc:
+        return {"success": False, "message": str(exc)}
+
+
+@app.post("/api/account/playground/module-bench")
+async def account_module_bench(req: ModuleBenchRequest,
+                               user: dict = Depends(_auth.require_user)):
+    """The compare, with a module of the caller's own as one of its columns.
+    The public route serves the library and needs no sign-in; this one
+    resolves the caller's module first and hands the same bench its
+    overlay.
+
+    Resolving is off the loop, like every other reader of the records: it
+    is a record read, which the event loop may not wait on. It is only a
+    READ — the overlay is built inside the job (`_owned_module_bench`), so a
+    retry of this door joins that job instead of clearing its directory. The
+    read is the ranked one plus, on first use, the library scan
+    `reusable_components` builds; neither may run on the loop."""
+    from backend.api.offload import offload
+    own, refusal = await asyncio.to_thread(
+        _own_module_of, user.get("sub"), req)
+    if refusal is not None:
+        return refusal
+    return await offload(_owned_module_bench, own, req)
 
 
 @app.get("/api/account/playground/model-skeleton")
