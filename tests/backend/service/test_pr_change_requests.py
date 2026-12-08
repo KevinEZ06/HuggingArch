@@ -87,12 +87,23 @@ def test_an_author_without_write_access_never_reaches_the_fix_prompt(monkeypatch
     assert gh.pr_change_requests(PR) == work_order.Read()
 
 
-def test_a_bot_asks_for_nothing(monkeypatch):
-    """A third-party review bot must not be able to speak for a reviewer."""
-    _stub(monkeypatch, _payload(threads=[
-        _thread(_comment("coderabbit[bot]", "nit: rename this", typename="Bot"))]),
+def test_only_this_deployments_own_app_speaks_among_bots(monkeypatch):
+    """Maintainers post their reviews through the site's own App, so its
+    CHANGES_REQUESTED is a change request; a third-party review bot must not
+    be able to speak for a reviewer, and a PERSON with the App's name is not
+    the App. GraphQL names a bot without its `[bot]` suffix."""
+    asked = _stub(monkeypatch, _payload(
+        threads=[_thread(_comment("coderabbit", "nit: rename this", typename="Bot")),
+                 _thread(_comment("huggingarch-bot", "a user named like the App"))],
+        reviews=[{"state": "CHANGES_REQUESTED", "body": "split the draft",
+                  "author": {"login": "huggingarch-bot", "__typename": "Bot"}}]),
         writers=("coderabbit[bot]",))
-    assert gh.pr_change_requests(PR) == work_order.Read()
+    monkeypatch.setattr(gh, "_own_app_login", lambda: "huggingarch-bot[bot]")
+    [item] = gh.pr_change_requests(PR).items
+    assert item.who == "huggingarch-bot[bot]"
+    assert "split the draft" in item.text
+    # bots are never asked about as collaborators; the person is
+    assert asked == ["huggingarch-bot"]
 
 
 def test_a_resolved_thread_asks_for_nothing(monkeypatch):

@@ -65,6 +65,8 @@ _DEFAULT_REPO = "shenh10/HuggingArch"
 
 # Installation-token cache: App tokens last ~1h; refresh proactively.
 _inst_token: dict = {"token": None, "exp": 0.0}
+# This deployment's own App, as GitHub names its author (`_own_app_login`).
+_own_app: dict = {}
 
 
 class GitHubNotConfigured(RuntimeError):
@@ -133,6 +135,27 @@ def _mint_installation_token() -> str:
         r = cx.post(f"{_API}/app/installations/{inst}/access_tokens")
         r.raise_for_status()
         return r.json()["token"]
+
+
+def _own_app_login() -> Optional[str]:
+    """The login this deployment's own GitHub App writes under
+    (`<slug>[bot]`), or None when it authenticates as a person (a PAT, whose
+    write access is checked like anyone's).
+
+    Asked of GitHub (`GET /app`, the App's own JWT) rather than configured:
+    the App's identity is whichever App the key belongs to, so a second
+    setting naming it could only disagree with it."""
+    if not _app_configured():
+        return None
+    if "login" not in _own_app:
+        with httpx.Client(timeout=15.0, headers={
+                "Authorization": f"Bearer {_app_jwt()}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": _API_VERSION}) as cx:
+            r = cx.get(f"{_API}/app")
+            r.raise_for_status()
+            _own_app["login"] = f"{r.json()['slug']}[bot]"
+    return _own_app["login"]
 
 
 def _token() -> str:
@@ -1141,13 +1164,17 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 
 def _login(node: dict) -> str:
-    """The comment author's login, or "" for a bot or an unknown author. A
-    bot never asks for work: nothing it writes is a person's request, and a
-    third-party review bot must not be able to speak for a reviewer."""
+    """The comment author's login ("" for an unknown author). A bot's is its
+    bot login, `<slug>[bot]` — GraphQL drops the suffix, so it is put back:
+    a bot and a person can share a name, and only the suffix keeps "this
+    deployment's own App" from being claimed by a user called the same.
+
+    Whether the author may ask for anything is `_writers`'s answer, not
+    this one's."""
     author = node.get("author") or {}
     login = author.get("login") or ""
-    if author.get("__typename") == "Bot" or login.endswith("[bot]"):
-        return ""
+    if login and (author.get("__typename") == "Bot") and not login.endswith("[bot]"):
+        return f"{login}[bot]"
     return login
 
 
@@ -1156,6 +1183,13 @@ def _writers(cx: httpx.Client, owner: str, repo: str,
     """Which of `logins` GitHub reports as having write access to the
     repository, and whose access could not be checked.
 
+    A bot is not a collaborator and has no permission to read: it writes
+    for whoever runs it. The one bot that may ask for a change is this
+    deployment's own App (`_own_app_login`) — maintainers post their reviews
+    through it, and it pushes the contribution branches, so it has write
+    access by construction. Every other bot (a third-party review bot) asks
+    for nothing: it must not be able to speak for a reviewer.
+
     One request per distinct author. An author whose permission cannot be
     read is NOT trusted — their comments produce no work order item — and
     that is not the same as "they have no write access": it is the one case
@@ -1163,7 +1197,13 @@ def _writers(cx: httpx.Client, owner: str, repo: str,
     the caller reports it as unread rather than as nothing
     (`work_order.Read`)."""
     out, unknown = set(), []
+    bots = {x for x in logins if x.endswith("[bot]")}
+    own = _own_app_login() if bots else None
     for login in sorted(logins):
+        if login in bots:
+            if login == own:
+                out.add(login)
+            continue
         try:
             r = cx.get(f"{_API}/repos/{owner}/{repo}/collaborators/"
                        f"{login}/permission")
@@ -1239,8 +1279,8 @@ def pr_change_requests(pr_url: str):
     Two GitHub facts count as asking for a change: an unresolved review
     thread, and a CHANGES_REQUESTED review the same reviewer has not since
     approved. Both are taken only from an author GitHub reports as having
-    write access to the repository (`_writers`) — never from a bot, and
-    never on the strength of anything a user says about themselves: a
+    write access to the repository (`_writers`) — never from a bot other
+    than this deployment's own App, and never on the strength of anything a user says about themselves: a
     record's owner asks for a change through Agent Fix's own note, which is
     authenticated, not through a login they typed into their profile.
 
