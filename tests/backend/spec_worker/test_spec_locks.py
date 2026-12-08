@@ -367,6 +367,59 @@ class TestSupersededRun:
         assert runtime.acquire("k") == "ok"
         assert runtime.owns("k") is True
 
+    def test_a_key_taken_mid_run_belongs_to_the_run_that_took_it(self, dev_env):
+        """A repair campaign takes the fix and review keys from inside its own
+        thread. Those keys get the same epoch tie as the key the job started
+        under — otherwise `owns` answers True for a key the thread knows
+        nothing about, and a round that wakes up late releases (and kills) a
+        key whoever holds it now is running under."""
+        import threading
+        from backend.spec_worker import runtime
+        assert runtime.acquire("campaign") == "ok"
+        took, reclaimed, done, seen = (threading.Event(), threading.Event(),
+                                       threading.Event(), {})
+
+        def job():
+            assert runtime.acquire("round") == "ok"
+            took.set()
+            reclaimed.wait(5)
+            seen["owns"] = runtime.owns("round")
+            runtime.release("round")               # late: not ours any more
+            done.set()
+            yield {"type": "done", "success": True}
+
+        runtime.start_job("campaign", job)
+        assert took.wait(5)
+        import time
+        runtime._model_locks["round"] = (time.monotonic()
+                                         - runtime._LOCK_TTL_SECONDS - 1)
+        assert runtime.acquire("round") == "ok"     # a new owner takes it
+        reclaimed.set(); assert done.wait(5)
+        assert seen["owns"] is False
+        assert "round" in runtime._model_locks      # the new owner still has it
+
+    def test_a_run_that_releases_a_key_it_took_stops_owning_it(self, dev_env):
+        import threading
+        from backend.spec_worker import runtime
+        assert runtime.acquire("campaign") == "ok"
+        done, seen = threading.Event(), {}
+
+        def job():
+            assert runtime.acquire("round") == "ok"
+            runtime.release("round")
+            # the key is free: whoever takes it next owns it, and this thread
+            # must not compare against the epoch it used to hold
+            assert runtime.acquire("round") == "ok"
+            seen["owns"] = runtime.owns("round")
+            runtime.release("round")
+            done.set()
+            yield {"type": "done", "success": True}
+
+        runtime.start_job("campaign", job)
+        assert done.wait(5)
+        assert seen["owns"] is True
+        assert "round" not in runtime._model_locks
+
 
 class TestRpcRaising:
     def test_a_non_json_lock_reply_gives_back_reservation_and_slot(self, supabase_env, httpx_mock):

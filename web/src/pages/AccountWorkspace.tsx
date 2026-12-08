@@ -3,11 +3,15 @@ import { Link, useNavigate } from "react-router-dom";
 import { ApiError, fetchJson } from "../api";
 import { agentLabel, useAgentBackends, type AgentBackends } from "../agents";
 import { authJson, loadAuth, loginRedirect, refreshSession, signOut, type AuthState } from "../auth";
-import { AgentJobCard, Spinner } from "../AgentJob";
+import { AgentJobCard, type AgentJobKind, Spinner } from "../AgentJob";
 import { ACCOUNT_PANELS, AccountNav, WORKSPACE_PANELS } from "../AccountNav";
 import { SpecFiles } from "../SpecFiles";
 import { MarkdownReport } from "../Markdown";
 import { specStatusLabel } from "../specGen";
+import { RUN_ENDING_TONE, runEnding, type RunTone } from "../runEnding";
+import { fixButton, noteSentWith, noteWasSpent, workOrderRead,
+  type WorkOrderOrigin,
+         type WorkOrderPayload, type WorkOrderRead } from "../repairButton";
 import { isPendingStatus, type EngineGap } from "../specStatus";
 import { EngineBlockedBadge, EngineGapTable } from "../EngineGaps";
 import { AdmissionLine, admissionView, prGate, type AdmissionRow } from "../Admission";
@@ -24,6 +28,10 @@ type LogRef = {
   // A review log: the verdict recorded for its review, which can differ from
   // the one the agent wrote at the end of the transcript.
   verdict?: string | null;
+  // Why THIS run's verdict is unknown, when the reviews table could not be
+  // read. Carried by the row it is about, so the page never has to decide
+  // which rows an outage was about.
+  verdict_unread?: string | null;
 };
 
 type Generation = {
@@ -40,6 +48,11 @@ type Generation = {
   fix_logs?: LogRef[];
   review_logs?: LogRef[];
   latest_verdict?: string | null;
+  // Why this record's latest verdict is unknown, when the reviews table
+  // could not be read (`spec_generation_reviews.ReviewsUnavailable`). An
+  // empty verdict is drawn as "nobody has reviewed this", so this is what
+  // keeps a rejected spec from looking un-reviewed while the table is down.
+  latest_verdict_unread?: string | null;
   // The library spec that supersedes this record (the Inspector serves that
   // spec, never this record); set by the backend, null otherwise.
   superseded_by?: string | null;
@@ -53,6 +66,17 @@ type Generation = {
   engine_gaps?: EngineGap[] | null;
   repairable_errors?: string[] | null;
   engine_changed?: boolean;
+};
+
+// What each producer is called on the page. The backend sends the origin
+// key, never English (the keys are `repairButton.WorkOrderOrigin`, which is
+// also what types the rows of an order).
+const WORK_ORDER_LABEL: Record<WorkOrderOrigin, string> = {
+  load_refusal: "Load refusals",
+  recheck: "Re-check errors",
+  review: "Review findings",
+  pr_feedback: "Pull request comments",
+  owner_note: "What you asked for",
 };
 
 // Full generation payload (owner-scoped GET /api/account/generations/{id}) —
@@ -69,6 +93,7 @@ type OrphanLog = {
   id: string;
   model_id?: string;
   success?: boolean | null;
+  state?: string | null;
   agent_cli?: string;
   agent_model?: string;
   created_at?: string;
@@ -100,12 +125,17 @@ type Review = AdmissionRow & {
   report?: string;
 };
 
-// A live job on one record. Review/fix are polled from
-// /api/spec/{review,fix}-status; `pr` (Open PR / update-pr: the corpus
-// admission against main, then GitHub) from the record's pr-status.
+// A live job on one record. Review/fix/repair are polled from
+// /api/spec/{review,fix,repair}-status; `pr` (Open PR / update-pr: the
+// corpus admission against main, then GitHub) from the record's pr-status.
 // Setting a PR job must not clobber a running review.
+//
+// `repair` is a CAMPAIGN: the server runs fix → review → … until nothing
+// names a defect any more (`spec_worker.campaign`). The browser used to be
+// that loop — it chained a review after every fix — which meant the rule
+// lived in a tab and nothing bounded it. Now it follows one job.
 type AgentJob = {
-  kind: "review" | "fix" | "pr" | "recheck";
+  kind: AgentJobKind;
   startedAt: number;
   steps: string[];
 };
@@ -115,19 +145,33 @@ type JobStatus = {
   // `fixable` rides on a review's `done` event when the saved spec does not
   // load but Agent Fix can open it on those errors.
   events?: { type?: string; text?: string; fixable?: boolean; pr_url?: string;
-    code?: string; draft?: boolean; record?: { outcome?: string; id?: string } }[];
+    code?: string; draft?: boolean; record?: { outcome?: string; id?: string };
+    // a repair campaign: one `step` per run inside a round (the run's own
+    // `done`, rewritten), one `round` per round, and the job's own `done`
+    phase?: string; success?: boolean; message?: string;
+    number?: number; verdict?: string; moved?: boolean;
+    // what a run answered, one shape: a single fix run's `answers` event
+    // and a campaign round's `round` event both carry these rows
+    answers?: { tag?: string; origin?: string; verb?: string; reason?: string;
+                text?: string }[] }[];
   next_cursor?: number;
   success?: boolean | null;
   message?: string | null;
   started_at?: number | null;
 };
 
-type ActionMsg = { text: string; tone: "ok" | "err" };
+// A run's tone (`runEnding.ts`): it did what it was asked, it broke, or it
+// ran and left something outstanding (`campaign.Stop` — nothing confirmed
+// the spec, the rounds ran out, somebody is waiting for a reply). With two,
+// that third ending had to borrow one of the others, and "nothing confirms
+// this spec" came out green.
+type ActionMsg = { text: string; tone: RunTone };
 
 type GenLog = {
   id: string;
   model_id?: string;
   success?: boolean | null;
+  state?: string | null;
   created_at?: string;
   log?: string;
   kind?: string | null;
@@ -236,7 +280,18 @@ const LIBRARY_VERDICT_TITLE = "Review of this record's own spec; the library spe
 
 // Latest review verdict: an outlined pill with an icon, so it never reads as
 // another status. `historical` greys it (see LIBRARY_VERDICT_TITLE).
-function verdictBadge(v?: string | null, historical = false) {
+function verdictBadge(v?: string | null, historical = false, unknown = "") {
+  // No verdict and a reason why it could not be read is NOT "nobody has
+  // reviewed this": the badge says unknown and carries the reason.
+  if (!v && unknown) {
+    return (
+      <span
+        className="shrink-0 inline-flex items-center gap-1 px-1.5 py-px rounded-md border bg-white text-10 font-semibold tracking-wide border-gray-200 text-gray-400"
+        title={unknown}
+        data-verdict="unknown"
+      >?</span>
+    );
+  }
   if (!v) return null;
   const tone = historical
     ? "border-gray-200 text-gray-400"
@@ -890,9 +945,22 @@ export function AccountWorkspace() {
   const [reviewsLoaded, setReviewsLoaded] = useState<Record<string, boolean>>({});
   const [jobs, setJobs] = useState<Record<string, AgentJob>>({});
   const [actionMsg, setActionMsg] = useState<Record<string, ActionMsg>>({});
-  // Records whose last review could not start because the saved spec does not
-  // load, with errors Agent Fix can repair: Fix is offered on those, too.
-  const [fixableLoad, setFixableLoad] = useState<Record<string, boolean>>({});
+  // What Agent Fix would repair on a record, as the backend resolved it
+  // (`/work-order`, which reads the record's PR — fetched apart from the
+  // detail payload so the drawer does not wait on GitHub).
+  // One read per record, all of it or none (`repairButton.workOrderRead`):
+  // the order's rows, what a repair would be on it
+  // (`routes/spec.repair_offer_for`), the producers that could not be read
+  // (`work_order.WorkOrder.unread`), and — when nothing names a defect —
+  // the answer `/fix` would give (`record_jobs.no_work_order`). Held as one
+  // value because they are one answer: an order that is short because
+  // GitHub was down is not an order with nothing in it, and half of an old
+  // read beside half of a failed one is how the page said "nothing names a
+  // defect in this spec" on its own.
+  const [reads, setReads] = useState<Record<string, WorkOrderRead>>({});
+  // What the owner typed into Agent Fix for a record: their own entry in its
+  // work order (the `owner_note` origin), sent with the fix request.
+  const [fixNote, setFixNote] = useState<Record<string, string>>({});
   const [now, setNow] = useState(() => Date.now());
   const [orphanLogs, setOrphanLogs] = useState<OrphanLog[]>([]);
   // Run logs of models the library now serves: archived with those records.
@@ -1092,9 +1160,10 @@ export function AccountWorkspace() {
       // A run the engine blocked is not a failure of its spec: it carries the
       // engine-blocked badge. Every other error kind reads as failed.
       const engineBlocked = row.success === false && row.error_kind === "blocked_by_engine";
-      const outcome = row.success === true ? "succeeded" : row.success === false ? "failed" : "unknown";
-      const dot = row.success === true ? "bg-green-500" : row.success === false ? "bg-red-500" : "bg-gray-400";
-      const text = row.success === true ? "text-green-700" : row.success === false ? "text-red-600" : "text-gray-500";
+      const outcome = runEnding(row);
+      const tone = RUN_ENDING_TONE[outcome];
+      const dot = tone === "ok" ? "bg-green-500" : tone === "err" ? "bg-red-500" : tone === "open" ? "bg-amber-500" : "bg-gray-400";
+      const text = tone === "ok" ? "text-green-700" : tone === "err" ? "text-red-600" : tone === "open" ? "text-amber-700" : "text-gray-500";
       const jobKind = logKind(row);
       const jobBadge = jobKind === "fix" ? "fix log" : jobKind === "review" ? "review log" : "log only";
       return (
@@ -1255,14 +1324,14 @@ export function AccountWorkspace() {
             ) : null}
             {job ? (
               <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-11 font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                <Spinner />{job.kind === "review" ? "Reviewing…" : job.kind === "fix" ? "Fixing…" : job.kind === "recheck" ? "Re-checking…" : g.pr_url ? "Updating PR…" : "Opening PR…"}
+                <Spinner />{job.kind === "review" ? "Reviewing…" : job.kind === "fix" ? "Fixing…" : job.kind === "repair" ? "Repairing…" : job.kind === "recheck" ? "Re-checking…" : g.pr_url ? "Updating PR…" : "Opening PR…"}
               </span>
             ) : null}
           </div>
           <div className={META_GROUP}>
             <div className={STATUS_COL}>
               <span className="shrink-0 min-w-[4.75rem]"><RecordStatus g={g} /></span>
-              {verdictBadge(g.latest_verdict, !!g.library_spec)}
+              {verdictBadge(g.latest_verdict, !!g.library_spec, g.latest_verdict_unread || "")}
             </div>
             <span className={RELEASE_COL} title={g.release_date ? `Published on Hugging Face ${g.release_date}` : "No Hugging Face createdAt on record"}>
               {publishedDate(g.release_date)}
@@ -1378,6 +1447,21 @@ export function AccountWorkspace() {
       .catch(() => { /* transient — keep showing what we have */ });
   };
 
+  // Re-read what Fix would repair: on opening a record, and after anything
+  // that can change it (a review's verdict, a fix, a re-check, a PR action).
+  const loadWorkOrder = (id: string) => {
+    const got = (answer: Parameters<typeof workOrderRead>[1]) =>
+      setReads((p) => ({ ...p, [id]: workOrderRead(p[id], answer) }));
+    got("loading");
+    void accountJson<WorkOrderPayload>(
+      "GET", `/api/account/generations/${encodeURIComponent(id)}/work-order`)
+      .then(got)
+      // A read that failed replaces this record's answers, rather than
+      // leaving the last read's beside an error state — the rule is
+      // `workOrderRead`'s, with its own tests.
+      .catch(() => got("failed"));
+  };
+
   const openDetail = (id: string) => {
     detailIdRef.current = id;
     setDetailId(id);
@@ -1385,6 +1469,7 @@ export function AccountWorkspace() {
     setDetailErr("");
     setReviewsLoaded((prev) => ({ ...prev, [id]: false }));
     void loadReviews(id);
+    loadWorkOrder(id);
     attachRunningJobs(id);
     void accountJson<GenDetail>("GET", `/api/account/generations/${encodeURIComponent(id)}`)
       .then((d) => { if (detailIdRef.current === id) setDetail(d); })
@@ -1404,7 +1489,7 @@ export function AccountWorkspace() {
       setLogModal({ title: "Loading…", body: "" });
       try {
         const row = await accountJson<GenLog>("GET", `/api/account/gen-logs/${encodeURIComponent(logId)}`);
-        const verdict = row.success === true ? "success" : row.success === false ? "failed" : "unknown";
+        const verdict = runEnding(row);
         const kind = logKind(row);
         setLogModal({
           title: `${row.model_id} · ${kind || "run"} · ${verdict} · ${row.created_at ? new Date(row.created_at).toLocaleString() : ""}`,
@@ -1429,7 +1514,9 @@ export function AccountWorkspace() {
 
   // Follow one background agent run to completion, streaming its log lines
   // into the job's `steps` so the drawer can show what it is doing right now.
-  const trackJob = (id: string, kind: AgentJob["kind"]) => {
+  // `sentNote` is what THIS click sent with the run (empty when it sent
+  // none — a run that was already going was not given what is in the box).
+  const trackJob = (id: string, kind: AgentJob["kind"], sentNote = "") => {
     setJobs((p) => (p[id]?.kind === kind ? p : { ...p, [id]: { kind, startedAt: Date.now(), steps: [] } }));
     let cursor = 0;
     startPoll(`${kind}-${id}`, async () => {
@@ -1444,7 +1531,45 @@ export function AccountWorkspace() {
           return true;
         }
         cursor = s.next_cursor ?? cursor;
-        const lines = (s.events || []).filter((e) => e.type === "log" && e.text).map((e) => e.text as string);
+        // What the person typed is spent the moment the run it was sent
+        // with reports an answer to it (`noteWasSpent`). Asked on every
+        // poll, because each poll moves the cursor and brings only what
+        // happened since the last one: asking in the done handler saw only
+        // the final batch, so a note answered in round 1 of a campaign that
+        // ended in round 3 looked unanswered and would have been ordered
+        // again on the next click.
+        setFixNote((p) => (noteWasSpent(s.events, sentNote, p[id])
+          ? { ...p, [id]: "" } : p));
+        const lines = (s.events || []).flatMap((e) => {
+          if (e.type === "log" && e.text) return [e.text as string];
+          // A campaign's own events, as lines in the same running log: a
+          // round's result, and what the fix answered for each item.
+          if (e.type === "answers") {
+            // What one fix run did with each item it was given. A single
+            // Agent Fix emits this too (a campaign's rounds repeat it in
+            // their `round` event), and a declined claim is an answer to a
+            // person: it has to be visible, not only in the transcript.
+            return (e.answers || []).map((a) =>
+              `  ${a.verb === "declined" ? "left alone" : "applied"}: ${(a.text || "").slice(0, 80)}${a.reason ? ` — ${a.reason}` : ""}`);
+          }
+          if (e.type === "step") {
+            // One run inside a round, as it ended. Shown because a round
+            // that failed says why here — the campaign's own message only
+            // says which of its runs it was.
+            const what = e.phase === "review" ? "review" : "fix";
+            return [`  ${what}: ${e.success === false ? "failed" : "done"}${
+              e.message ? ` — ${e.message}` : ""}`];
+          }
+          if (e.type === "round") {
+            const verdict = e.verdict ? `review: ${e.verdict}` : "the fix did not finish";
+            return [
+              `Round ${e.number ?? "?"} — ${verdict}${e.moved ? "" : " (nothing changed)"}`,
+              ...(e.answers || []).map((a) =>
+                `  ${a.verb === "declined" ? "left alone" : "applied"}: ${(a.text || "").slice(0, 80)}${a.reason ? ` — ${a.reason}` : ""}`),
+            ];
+          }
+          return [];
+        });
         setJobs((p) => {
           const j = p[id];
           if (!j) return p;
@@ -1459,6 +1584,7 @@ export function AccountWorkspace() {
         if (kind === "pr") {
           const done = (s.events || []).find((e) => e.type === "done");
           await loadReviews(id);
+          loadWorkOrder(id);
           void loadGens();
           reloadDetail(id);
           if (s.success) flash(id, done?.draft ? `Draft PR ready: ${s.message || ""}` : (s.message || "PR ready."));
@@ -1466,20 +1592,42 @@ export function AccountWorkspace() {
           return true;
         }
         if (kind === "review") {
-          const fixable = (s.events || []).some((e) => e.type === "done" && e.fixable === true);
-          setFixableLoad((p) => ({ ...p, [id]: fixable }));
           await loadReviews(id);
           void loadGens();  // refresh the row's latest_verdict badge
+          // The verdict (and, when the spec would not load, its refusals)
+          // change what Fix would repair: read the record's work order again
+          // rather than tracking it here.
+          loadWorkOrder(id);
           if (s.success === false) flash(id, s.message || "The review did not complete — try again.", "err");
           return true;
         }
         if (kind === "recheck") {
           void loadGens();
           reloadDetail(id);
+          loadWorkOrder(id);
           flash(id, s.message || "Re-check finished.", s.success === false ? "err" : "ok");
           return true;
         }
-        // fix finished
+        if (kind === "repair") {
+          // The campaign already ran the reviews; the browser only reads
+          // what it settled on. How it ended is on the job's own `done`
+          // (below); the work order and the reviews are re-read because a
+          // round rewrote the spec and wrote review rows.
+          await loadReviews(id);
+          void loadGens();
+          reloadDetail(id);
+          loadWorkOrder(id);
+          // The campaign's three endings, as the run recorded them: it
+          // repaired the spec, it broke, or it ran and left something
+          // outstanding (`success` true / false / null). Read from the job
+          // and not from the `campaign` event: events are the live log, and
+          // a reload mid-campaign starts polling a run whose earlier events
+          // are already gone.
+          flash(id, s.message || "The repair finished.", RUN_ENDING_TONE[runEnding(s)]);
+          return true;
+        }
+        // a single fix finished (admin / local driver; the browser starts
+        // campaigns, which verify themselves)
         if (s.success === false) {
           flash(id, s.message || "The fix did not complete — see the review report.", "err");
           return true;
@@ -1489,9 +1637,8 @@ export function AccountWorkspace() {
         const landed = (s.events || []).find((e) => e.type === "done")?.record?.id || id;
         void loadGens();
         if (landed !== id) openDetail(landed);
-        else reloadDetail(id);  // the fix rewrote the spec bundle in place
-        flash(landed, "Fix applied — re-reviewing the updated spec.");
-        await startReview(landed);
+        else { reloadDetail(id); loadWorkOrder(id); }  // the fix rewrote the spec bundle in place
+        flash(landed, "Fix applied — run a review to confirm it.");
         return true;
       } catch (e) {
         if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
@@ -1508,7 +1655,7 @@ export function AccountWorkspace() {
   // On opening a record, attach to any review/fix already running for it
   // (started earlier, or before a page reload).
   const attachRunningJobs = (id: string) => {
-    for (const kind of ["fix", "review", "pr", "recheck"] as const) {
+    for (const kind of ["fix", "review", "pr", "recheck", "repair"] as const) {
       void accountJson<JobStatus>("GET", jobStatusPath(id, kind, 0))
         .then((s) => { if (s.state === "running") trackJob(id, kind); })
         .catch((e) => flash(id, `Could not check for a running ${kind}: ${e instanceof Error ? e.message : String(e)}`, "err"));
@@ -1526,7 +1673,7 @@ export function AccountWorkspace() {
     }
   }
 
-  const stopJob = async (id: string, kind: "review" | "fix") => {
+  const stopJob = async (id: string, kind: "review" | "fix" | "repair") => {
     try {
       const r = await accountJson<{ success?: boolean; message?: string }>(
         "POST", "/api/spec/stop", { kind, record_id: id, model_id: "" });
@@ -1547,12 +1694,46 @@ export function AccountWorkspace() {
     }
   };
 
-  const startFix = async (id: string) => {
+  // Agent Fix starts a repair CAMPAIGN: the server fixes what the work
+  // order names, re-verifies with a review, and goes again while that is
+  // still making progress. The browser no longer chains the review itself —
+  // one place owns the rule, and it keeps running when the tab is closed.
+  const startFix = async (id: string, note = "") => {
+    // One endpoint: which repair this record takes is the backend's answer
+    // (`_start_repair` → `repair_offer_for`), and the page never picks a URL
+    // from its own copy of it — a copy it may not have (a failed read) or
+    // may have stale (a re-check landed since) sent the request to the one
+    // the record does not take, and got a refusal back.
     try {
-      const r = await accountJson<{ status?: string; message?: string }>(
-        "POST", `/api/account/generations/${encodeURIComponent(id)}/fix`);
-      if (r.status === "started" || r.status === "already_running") trackJob(id, "fix");
-      else flash(id, r.message || "Could not start the fix.", "err");
+      const r = await accountJson<{ status?: string; message?: string; kind?: string }>(
+        "POST", `/api/account/generations/${encodeURIComponent(id)}/repair`,
+        note.trim() ? { note: note.trim() } : {});
+      // Which run started is the answer's own `kind`, not a guess from the
+      // URL — the record decides whether a repair is the campaign or one
+      // fix run (`_start_repair`).
+      // The note stays in the box until a run reports what it did with it
+      // (`noteWasSpent`, asked on every poll): a repair that never got
+      // to it ends with advice to start again, and starting again without
+      // it would silently drop what the person asked for.
+      const started = r.kind === "fix" ? "fix" : r.kind === "repair" ? "repair" : null;
+      if (r.status === "started" || r.status === "already_running") {
+        // A run that IS going names itself (`run_claim.take_claim`), so
+        // the page can poll it. One that does not is a backend this page
+        // cannot follow — it says so rather than appearing to do nothing.
+        if (!started) {
+          flash(id, "A repair is going, but the server did not say which run — reload to follow it.", "err");
+          return;
+        }
+        trackJob(id, started, noteSentWith(r.status, note));
+        if (r.status === "already_running") {
+          flash(id, r.message || "A repair is already running on this record.");
+        }
+        return;
+      }
+      // Nothing started, and the refusal says why in its own words (the
+      // record takes no repair, the order names nothing, the allowance is
+      // used up).
+      flash(id, r.message || "Could not start the repair.", "err");
     } catch (e) {
       flash(id, e instanceof Error ? e.message : String(e), "err");
     }
@@ -1876,13 +2057,36 @@ export function AccountWorkspace() {
               const job = jobs[id];
               const busy = !!job;
               const passed = latest?.verdict === "pass";
-              const loadFix = !!fixableLoad[id];
+              // What Agent Fix would repair, as the backend resolved it, and
+              // whether that answer has arrived at all.
+              // One read, one set of facts (`workOrderRead`): the order's
+              // rows, whether the read has answered, the producers it could
+              // not read, and — when nothing names a defect — the answer
+              // `/fix` itself would give. What counts as an empty order is
+              // the backend's rule, in the backend's words, never a count
+              // this page adds up.
+              const read = reads[id] || workOrderRead(undefined, "loading");
+              const order = read.items;
+              const orderState = read.state;
+              const unread = read.unread;
+              const nothing = read.nothing;
+              const note = fixNote[id] || "";
               // A pending record is re-checked, not reviewed; an engine-blocked
               // one has nothing to fix, a needs_repair one opens Fix on the
               // errors its re-check found.
               const pending = isPendingStatus(d.status);
+              // Engine-blocked: it is re-checked rather than reviewed, and
+              // the re-check is only worth running once the engine moved.
               const blocked = d.status === "blocked_by_engine";
-              const showFix = !blocked && (latest?.verdict === "no_pass" || loadFix || d.status === "needs_repair");
+              // Whether a repair is offered at all, and which one, is the
+              // backend's `RepairOffer` — the same answer the endpoints
+              // refuse by. Unknown (the read failed) still offers it: the
+              // server then refuses in its own words, which beats the page
+              // hiding a button on a guess.
+              const fix = fixButton({
+                state: orderState, offer: read.offer, nothing, note, busy,
+                summary: order.map((w) => `${WORK_ORDER_LABEL[w.origin].toLowerCase()}: ${w.count}`).join(", "),
+              });
               const deletable = genDeletable(d);
               // Archived: the library spec replaced it, so the backend
               // refuses Review / Fix / PR on it — none are offered.
@@ -1940,26 +2144,24 @@ export function AccountWorkspace() {
                         Review
                       </button>
                     )}
-                    {superseded ? null : job?.kind === "fix" ? (
+                    {superseded ? null : job?.kind === "fix" || job?.kind === "repair" ? (
                       <button
                         type="button"
                         className={`${BTN_2} border-red-200 text-red-600 hover:bg-red-50 font-medium`}
-                        title="Stop the running fix."
-                        onClick={() => void stopJob(id, "fix")}
+                        title="Stop the running repair — the campaign and whichever run it is in."
+                        onClick={() => void stopJob(id, job.kind === "repair" ? "repair" : "fix")}
                       >
-                        Stop fix
+                        {job.kind === "repair" ? "Stop repair" : "Stop fix"}
                       </button>
-                    ) : showFix ? (
+                    ) : fix.show ? (
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={fix.disabled}
                         className={`${BTN_2} border-indigo-300 text-indigo-700 hover:bg-indigo-50 font-medium`}
-                        title={loadFix
-                          ? "Have an agent repair the errors that stop this spec from loading, then re-review."
-                          : "Have an agent fix the defects the latest NO_PASS review named, then re-review."}
-                        onClick={() => { setActionMsg((p) => { const n = { ...p }; delete n[id]; return n; }); void startFix(id); }}
+                        title={fix.title}
+                        onClick={() => { setActionMsg((p) => { const n = { ...p }; delete n[id]; return n; }); void startFix(id, note); }}
                       >
-                        Agent Fix
+                        {fix.label}
                       </button>
                     ) : null}
                     {superseded || pending ? null : d.status === "rejected" ? (
@@ -2035,9 +2237,10 @@ export function AccountWorkspace() {
                     // Transcripts sit apart from the actions: one quiet line,
                     // newest first, each entry a plain link.
                     const logs = [
-                      ...(rowLogId ? [{ id: rowLogId, kind: "Run", at: d.created_at, title: "Run log — the run that produced this spec", verdict: null }] : []),
-                      ...fixLogs.map((l) => ({ id: l.id, kind: "Fix", at: l.created_at, title: "Fix log — the agent-fix transcript", verdict: null })),
+                      ...(rowLogId ? [{ id: rowLogId, kind: "Run", at: d.created_at, title: "Run log — the run that produced this spec", verdict: null, verdict_unread: "" }] : []),
+                      ...fixLogs.map((l) => ({ id: l.id, kind: "Fix", at: l.created_at, title: "Fix log — the agent-fix transcript", verdict: null, verdict_unread: "" })),
                       ...reviewLogs.map((l) => ({ id: l.id, kind: "Review", at: l.created_at, verdict: l.verdict || null,
+                        verdict_unread: l.verdict_unread || "",
                         title: "Review log — the review transcript. The badge is the verdict recorded, after the validator and the evidence check; the transcript ends on the agent's own." })),
                     ].sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
                     return logs.length ? (
@@ -2052,6 +2255,10 @@ export function AccountWorkspace() {
                                 className={`ml-1 px-1 rounded text-10 font-semibold ${reviewBadgeClass(l.verdict)}`}>
                                 {l.verdict.toUpperCase()}
                               </span>
+                            ) : l.verdict_unread ? (
+                              // This run HAS a verdict; it could not be read.
+                              <span data-log-verdict="unknown" title={l.verdict_unread}
+                                className="ml-1 px-1 rounded text-10 font-semibold bg-gray-100 text-gray-400">?</span>
                             ) : null}
                             {l.at ? <span className="text-gray-400"> · {shortDate(l.at)}</span> : null}
                           </button>
@@ -2060,7 +2267,7 @@ export function AccountWorkspace() {
                     ) : null;
                   })()}
                   {msg ? (
-                    <div className={`mt-2 text-xs ${msg.tone === "err" ? "text-red-600" : "text-green-700"}`}>{msg.text}</div>
+                    <div className={`mt-2 text-xs ${msg.tone === "err" ? "text-red-600" : msg.tone === "open" ? "text-amber-700" : msg.tone === "none" ? "text-gray-500" : "text-green-700"}`}>{msg.text}</div>
                   ) : !superseded && !pending && !busy && !passed && d.status !== "rejected" ? (
                     <div className="mt-2 text-xs text-gray-400">
                       {d.pr_url ? "Update PR" : "Open PR"} unlocks once the latest review is PASS.
@@ -2068,6 +2275,73 @@ export function AccountWorkspace() {
                   ) : !superseded && !busy && !d.pr_url && gate?.disabled ? (
                     <div className="mt-2 text-xs text-gray-500" data-pr-gate>{gate.reason}</div>
                   ) : null}
+
+                  {superseded || blocked ? null : (
+                    <div className="mt-5">
+                      <h3 className="text-sm font-semibold text-gray-700 mb-1">What Agent Fix would work from</h3>
+                      {orderState === "loading" ? (
+                        <p className="text-xs text-gray-400 mb-2">Reading this spec's work order…</p>
+                      ) : orderState === "error" ? (
+                        <p className="text-xs text-gray-500 mb-2">
+                          Could not read this spec's work order just now. Agent Fix still answers
+                          for itself — it repairs what is named, or tells you nothing is.
+                        </p>
+                      ) : nothing ? (
+                        <p className="text-xs text-gray-500 mb-2"
+                           data-work-order-unread={nothing.status === "work_order_unread" ? "" : undefined}>
+                          {nothing.message} Say below what you want changed, and Agent Fix will
+                          work from that — an unresolved review comment on this spec's pull
+                          request counts too.
+                        </p>
+                      ) : (
+                        <ul className="text-xs text-gray-700 space-y-2 mb-2" data-work-order>
+                          {unread.length ? (
+                            <li className="text-11 text-gray-500" data-work-order-unread>
+                              {unread.join(" ")} What is listed below is what could be read.
+                            </li>
+                          ) : null}
+                          {order.map((w, i) => (
+                            <li key={i}>
+                              <span className={`px-2 py-0.5 rounded-full text-11 font-medium ${w.framing === "refusal" ? "bg-rose-50 text-rose-700" : w.framing === "audited" ? "bg-amber-50 text-amber-700" : "bg-sky-50 text-sky-700"}`}>{WORK_ORDER_LABEL[w.origin]}</span>
+                              <span className="ml-2 text-11 text-gray-500">
+                                {w.count > 1 ? `${w.count} entries` : ""}
+                                {w.framing === "audited" ? `${w.count > 1 ? " · " : ""}each finding is checked against the model's own source at fix time — see the review below` : ""}
+                              </span>
+                              {w.items.map((it, j) => (
+                                <div key={j} className="text-gray-600 mt-0.5 break-words">
+                                  {it.who || it.where ? (
+                                    <span className="text-11 text-gray-400">
+                                      {[it.who, it.where].filter(Boolean).join(" · ")}{" — "}
+                                    </span>
+                                  ) : null}
+                                  {it.text}
+                                </div>
+                              ))}
+                              {w.count > w.items.length && w.items.length > 0 ? (
+                                <div className="text-11 text-gray-400 mt-0.5">
+                                  and {w.count - w.items.length} more
+                                </div>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <textarea
+                        value={note}
+                        rows={2}
+                        onChange={(e) => setFixNote((prev) => ({ ...prev, [id]: e.target.value }))}
+                        placeholder={order.length ? "Anything else to change? (optional)" : "What should the agent change?"}
+                        className="w-full text-xs border border-gray-300 rounded-lg px-2 py-1.5"
+                      />
+                      <p className="text-11 text-gray-400 mt-1">
+                        A reviewer's comment and your own note are claims, not evidence. The fix
+                        run is told to weigh each against config.json, the checkpoint and the
+                        model's source, and to report back — not apply — any the source
+                        contradicts. Only comments from someone with write access to the
+                        repository are passed on.
+                      </p>
+                    </div>
+                  )}
 
                   {blocked ? (
                     <>
@@ -2078,14 +2352,6 @@ export function AccountWorkspace() {
                         {d.engine_changed ? " The engine has changed since — re-check it." : ""}
                       </p>
                       <EngineGapTable gaps={d.engine_gaps} />
-                    </>
-                  ) : d.status === "needs_repair" ? (
-                    <>
-                      <h3 className="text-sm font-semibold text-amber-800 mt-6 mb-1">Errors a re-check found</h3>
-                      <p className="text-xs text-gray-600 mb-2">Agent Fix repairs these; the fixed spec then becomes your working candidate.</p>
-                      <ul className="text-xs text-gray-700 list-disc pl-5 space-y-1">
-                        {(d.repairable_errors || []).map((e, i) => <li key={i}>{e}</li>)}
-                      </ul>
                     </>
                   ) : null}
 

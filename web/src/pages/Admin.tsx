@@ -10,6 +10,7 @@ import { SpecFiles, type SpecFile } from "../SpecFiles";
 import { MarkdownReport } from "../Markdown";
 import { AdmissionLine, type AdmissionRow } from "../Admission";
 import { specStatusLabel } from "../specGen";
+import { runEnding, type RunRow } from "../runEnding";
 import {
   generationBadge, isPendingStatus, RUN_ERROR_KIND_BADGE, gapsTitle,
   type EngineGap, type GenerationVocabulary,
@@ -1104,8 +1105,8 @@ export function Admin() {
                     key: "result",
                     header: "Result",
                     className: "text-xs",
-                    render: (r) => r.state === "running" ? "running" : r.success === true ? "succeeded" : r.state === "interrupted" ? "interrupted" : "failed",
-                    sortValue: (r) => r.state === "running" ? "running" : r.success === true ? "succeeded" : r.state === "interrupted" ? "interrupted" : "failed",
+                    render: (r) => runEnding(r as RunRow),
+                    sortValue: (r) => runEnding(r as RunRow),
                   },
                   { key: "error", header: "Error kind", className: "whitespace-nowrap", render: (r) => <RunErrorBadge row={r} />, sortValue: (r) => r.error_kind ? RUN_ERROR_KIND_BADGE[String(r.error_kind)]?.label || String(r.error_kind) : null },
                   {

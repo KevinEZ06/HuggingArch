@@ -508,10 +508,13 @@ def delete_for_user(log_id: str, user_id: str) -> bool:
 
 def _get_summary(client, url: str, key: str, params: dict, select: str):
     """GET `select` plus agent_cli,agent_model (migration 0041),
-    error_kind,engine_gaps (migration 0002) and record_id (migration 0005);
-    the same read without them while a column is undeployed."""
+    error_kind,engine_gaps (migration 0002), record_id (migration 0005) and
+    state (migration 0034 — a null `success` is the outstanding ending only
+    on a `done` row, so a reader of the verdict needs it); the same read
+    without them while a column is undeployed."""
     headers = supabase_rest.service_headers(key, json_body=False)
-    extra = ("agent_cli", "agent_model", "error_kind", "engine_gaps", "record_id")
+    extra = ("agent_cli", "agent_model", "error_kind", "engine_gaps", "record_id",
+             "state")
     r = client.get(f"{url}/rest/v1/spec_generation_logs",
                    params={**params, "select": f"{select},{','.join(extra)}"},
                    headers=headers)

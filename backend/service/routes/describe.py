@@ -58,12 +58,11 @@ from backend.spec_worker import records
 from backend.spec_worker.bundle import SpecBundleError
 
 from .spec import (
+    _allowance,
     _bundle_failure,
-    _claim_run,
     _normalize_record_bundle,
     _peruser_active,
     _preflight,
-    _quota_refund,
     _records_unavailable,
     _run_stamp,
     user_model_overlay,
@@ -205,7 +204,9 @@ def describe_model(req: DescribeModelRequest,
     if refused:
         return refused
     run_key = preflight.job_run_key(model_id, kind="generate", user_id=user_id)
-    refused = _claim_run(run_key, model_id, user_id, is_admin)
+    held, refused = preflight.claim(
+        run_key, model_id, kind="generate",
+        allowance=_allowance(user_id, "admin" if is_admin else "user"))
     if refused:
         return refused
     try:
@@ -217,9 +218,9 @@ def describe_model(req: DescribeModelRequest,
                 model_id, kind="generate", user_id=user_id, discard_draft=True)
         staged = _overlay.stage_attachments(target_root, attached) if attached else []
     except BaseException:
-        spec_worker.release(run_key)
-        if not is_admin:
-            _quota_refund(user_id)
+        # Claimed and paid for, and now it is not going to run: the claim
+        # goes back whole, key and spend together (`Claim.give_back`).
+        held.give_back()
         raise
 
     byok_cli = resolved["agent_cli"] if resolved else None
@@ -258,17 +259,15 @@ def describe_model(req: DescribeModelRequest,
                        "attached": [a.origin for a in attached]}}
         return prep
 
-    spec_worker.start_job(
-        run_key,
+    held.launch(
         spec_worker.generation_job(model_id, prep_fn, run_key=run_key,
                                    stamp=_run_stamp(user_id, byok_cli, byok_env),
                                    target_root=target_root,
                                    failover=spec_worker.Failover(
                                        model_id, target_root=target_root,
                                        task_prep=failover_prep)),
-        model_id=model_id, user_id=user_id, kind="generate",
-        agent_cli=byok_cli, agent_env=byok_env,
-    )
+        model_id=model_id, user_id=user_id,
+        agent_cli=byok_cli, agent_env=byok_env)
     return {"status": "started", "model_id": model_id, "run_key": run_key}
 
 

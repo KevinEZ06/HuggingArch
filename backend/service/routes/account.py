@@ -21,7 +21,7 @@ from typing import Optional
 
 from fastapi import Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import httpx
 
 from backend.api._app import app
@@ -34,15 +34,18 @@ from backend.service import spec_generation_logs as _genlogs
 from backend.service import spec_generation_reviews as _reviews
 from backend.service import github as _github
 from backend.service.routes.spec import (
+    repair_offer_for,
     RecordJob,
     admission_run_key,
     fix_seed_bundle,
     launch_admission,
     launch_fix,
     launch_recheck,
+    launch_repair,
     launch_review,
     mark_engine_changed,
-    pending_refusal,
+    no_work_order,
+    offer_refusal,
     launch_spec_pr,
     add_library_standing,
     library_standing,
@@ -60,7 +63,11 @@ from backend.spec_worker.bundle import (
     record_fingerprint,
 )
 from backend.spec_worker.self_register import stamp_match_model_id as _stamp_match_model_id
-from backend.spec_worker.outcome import GenerationStatus, RunErrorKind
+from backend.spec_worker.outcome import RunErrorKind
+from backend.spec_worker import campaign
+from backend.spec_worker import work_order
+from backend.spec_worker.work_order import Read as WorkOrderRead
+from backend.spec_worker.work_order import WorkOrder
 from backend.service.routes.admin import _contributor_for
 from backend.service import personal_tokens as _pat
 from backend.service import profiles as _profiles
@@ -751,15 +758,42 @@ def list_my_generations(
     items = [it for it in items if bool(it["superseded_by"]) == superseded]
     orphan_logs = [l for l in orphan_logs if bool(l["superseded_by"]) == superseded]
     record_ids = [g["id"] for g in items if g.get("id")]
-    verdicts = _reviews.latest_verdicts_for_records(record_ids)
-    by_log = _reviews.verdicts_by_log(record_ids)
+    # A row with no verdict is drawn as a record nobody has reviewed, so a
+    # table that could not be read must not simply leave the column empty:
+    # it is said on the rows whose verdict is now unknown, and the rows
+    # still come back — the records themselves are readable, and hiding them
+    # would be a bigger lie than an unknown verdict.
+    def read(what, describe: str):
+        """One reader's answer, and the sentence for the rows it leaves
+        unknown ("" when it answered). Each reader on its own: one failing
+        must not erase what another answered, and the two are about
+        different rows — a record's own latest verdict, and the verdict
+        recorded for one review run."""
+        try:
+            return what(record_ids), ""
+        except _reviews.ReviewsUnavailable as e:
+            return {}, f"The {describe} could not be read ({e})."
+
+    verdicts, verdicts_unread = read(
+        _reviews.latest_verdicts_for_records, "records' verdicts")
+    by_log, log_verdicts_unread = read(
+        _reviews.verdicts_by_log, "review runs' verdicts")
     for it in items:
         if verdicts.get(it.get("id")):
             it["latest_verdict"] = verdicts[it["id"]]
+        elif verdicts_unread:
+            # Carried by the row it is about, not as one sentence beside the
+            # list: the page draws a badge per row, so a list-level sentence
+            # has to be joined back to its subject by whoever draws it — and
+            # that join was made once, wrongly, smearing one reader's outage
+            # over every row of both readers.
+            it["latest_verdict_unread"] = verdicts_unread
         # A review log is the agent's transcript; the verdict recorded for
         # it can differ from the one the agent wrote, so the list says it.
         for ref in it.get("review_logs") or []:
             ref["verdict"] = by_log.get(ref["id"])
+            if not ref["verdict"] and log_verdicts_unread:
+                ref["verdict_unread"] = log_verdicts_unread
     dates = _release_dates_for(
         [it.get("model_id") for it in items]
         + [l.get("model_id") for l in orphan_logs]
@@ -837,7 +871,12 @@ def list_my_generation_reviews(
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
-    rows = _reviews.list_for_record_owner(record_id, user_id)
+    try:
+        rows = _reviews.list_for_record_owner(record_id, user_id)
+    except _reviews.ReviewsUnavailable as e:
+        # Not "this spec has no reviews": the page would show that as a
+        # verdict, and the drawer's own buttons read it.
+        raise HTTPException(status_code=503, detail=f"Reviews are unavailable: {e}") from None
     if rows:
         try:
             rec = _gens.get_for_user(record_id, user_id)
@@ -914,30 +953,259 @@ def delete_my_generation(
     return {"deleted": True, "id": record_id}
 
 
-def _opens_on_refusals(rec: dict) -> bool:
-    """Whether Fix opens this record on its load refusals: a repairable
-    refusal stops it from loading, so no review of it can exist. A record
-    that loads, or whose refusal is not repairable (`RefusedRecord`), does
-    not."""
-    return isinstance(fix_seed_bundle(rec), BlockedBundle)
+def _record_producers(rec: dict, user_id: str, *, owner_note: str = "",
+                      seed=None) -> work_order.Producers:
+    """Every producer of this record's work order, as the readers that
+    answer them (`work_order.Producers`): the refusals that stop the saved
+    bundle from loading — a record a repairable refusal stops cannot be
+    reviewed at all, so those refusals are its work order — the record's
+    latest review, the unresolved change requests on its pull request, and
+    what the caller typed into Agent Fix. The errors a re-check stored on a
+    `needs_repair` record are read from the record itself.
+
+    `Producers` has no optional fields, so this is the whole list: a reader
+    added there has to be answered here, rather than quietly going missing
+    from every fix run.
+
+    `pr_items` is a GitHub round trip, which is why the work order is NOT
+    folded into the record's detail payload: the page asks for it on its own
+    (`/work-order`), and a GitHub that is down costs it that panel rather
+    than the drawer. Both readers that leave this process — that one and the
+    reviews table (`_review_read`) — answer with a `Read`, so a gap arrives
+    as a gap.
+    """
+    seed = fix_seed_bundle(rec) if seed is None else seed
+    pr_url = rec.get("pr_url") or ""
+    return work_order.Producers(
+        load_errors=lambda: (seed.errors if isinstance(seed, BlockedBundle)
+                             else ()),
+        review_items=lambda: _review_read(rec, user_id),
+        pr_items=lambda: (_github.pr_change_requests(pr_url) if pr_url
+                          else WorkOrderRead()),
+        owner_note=owner_note,
+        # Not the handle on the caller's profile: that is self-declared, and
+        # it would put a name the user chose into the prompt as if GitHub
+        # had vouched for it. The note's own section says whose it is.
+        owner_handle="",
+    )
+
+
+def _review_read(rec: dict, user_id: str) -> WorkOrderRead:
+    """What the record's newest review names — or that the reviews could not
+    be read (`work_order.Read`).
+
+    The rule for which review orders anything is `work_order.from_review`
+    (a NO_PASS of the bundle the record holds now); this only reads the row
+    and says when it could not. A table that is down used to read as a
+    record nothing complains about, which is the one wrong answer here."""
+    try:
+        rows = _reviews.list_for_record_owner(rec["id"], user_id)
+    except _reviews.ReviewsUnavailable as e:
+        return WorkOrderRead(unread=(
+            f"This spec's own review could not be read ({e}), so a finding "
+            "it reported may be missing from this list.",))
+    return WorkOrderRead(
+        work_order.from_review(next(iter(rows), None), record=rec))
+
+
+def _record_work_order(rec: dict, user_id: str, *, owner_note: str = "",
+                       settled: frozenset = frozenset(),
+                       seed=None) -> WorkOrder:
+    """What Agent Fix would repair on this record — the one answer the fix
+    route, the account page and a repair campaign's rounds all read.
+    `settled` is what a campaign's earlier rounds already answered. `seed`
+    is the record's bundle for a caller that has already opened it."""
+    return work_order.resolve(
+        rec, _record_producers(rec, user_id, owner_note=owner_note, seed=seed),
+        settled=settled)
+
+
+def _record_standing(record_id: str, user_id: str, *, owner_note: str = ""):
+    """The reader a repair campaign re-reads the record with between rounds
+    (`campaign.Standing`): the record as it is stored NOW, and the work
+    order resolved against it minus what earlier rounds settled.
+
+    A fix writes the record back, so every round must re-read it — the
+    campaign's second round repairs the spec the first round produced, and
+    measures its own progress against the same read. The producers are the
+    record's own (`_record_producers`), so a round's order is the same
+    answer the page shows, never a second derivation of it."""
+    def standing(settled: frozenset) -> campaign.Standing:
+        try:
+            rec = _gens.get_for_user(record_id, user_id)
+        except _gens.SpecGenerationsUnavailable as e:
+            # Three answers, not two: the record as stored, the record that
+            # is gone, and "the database did not answer". Without the third
+            # the campaign either told the person their record no longer
+            # exists or let a raw `spec_generations get 503` out as its
+            # message — after earlier rounds had already written to it.
+            return campaign.Standing({}, WorkOrder(), refusal=(
+                f"The record could not be read just now ({e}), so the "
+                "repair stopped here. What earlier rounds stored is saved; "
+                "start the repair again."))
+        if rec is None:
+            # Deleted under the campaign: nothing to read, nothing to repair,
+            # and the campaign stops on the refusal rather than handing an
+            # empty record to a run (`campaign.Stop.WITHDRAWN`).
+            return campaign.Standing(
+                {}, WorkOrder(), refusal="The record no longer exists.")
+        # Opened once per round and handed to both readers: opening a
+        # record re-reads the deployment's spec tree, and this runs between
+        # every pair of runs.
+        seed = fix_seed_bundle(rec)
+        offer = repair_offer_for(rec, seed=seed)
+        return campaign.Standing(
+            rec,
+            _record_work_order(rec, user_id, owner_note=owner_note,
+                               settled=settled, seed=seed),
+            refusal="" if offer["kind"] == "campaign" else offer["why"])
+    return standing
+
+
+@app.get("/api/account/generations/{record_id}/work-order")
+def my_generation_work_order(
+    record_id: str,
+    user: dict = Depends(_auth.require_user),
+):
+    """What Agent Fix would repair on the caller's own record, one row per
+    producer (`work_order.WorkOrder.summary`), and what repairing it means
+    (`repair`). The account page labels and routes the Agent Fix button from
+    this and never decides for itself whether there is anything to fix, or
+    which kind of repair a record takes.
+
+    Separate from the record's detail payload because it reads the record's
+    pull request: the drawer renders without waiting for GitHub, and a
+    GitHub that is down costs this panel only.
+    """
+    user_id, rec = _owned_record(record_id, user)
+    # Opened once for this request: both answers below need the record's
+    # bundle, and opening it re-reads the deployment's whole spec tree.
+    seed = fix_seed_bundle(rec)
+    order = _record_work_order(rec, user_id, seed=seed)
+    return {"items": order.summary(),
+            # Producers that could not be read (`work_order.WorkOrder.unread`):
+            # the page says so rather than showing an empty order, which
+            # would read as "nothing names a defect in this spec".
+            "unread": list(order.unread),
+            # What repairing it would mean (`repair_offer_for`): a campaign, a
+            # single fix run, or neither and why. The page labels and routes
+            # its button from this and never reads the status itself.
+            "repair": repair_offer_for(rec, seed=seed),
+            # When nothing names a defect, the answer `/fix` would give —
+            # which is also the one thing the owner's own note would change
+            # (`no_work_order`). The page used to decide this for itself
+            # ("no items and nothing unread"), so the rule for what counts
+            # as an empty order lived in two places, in two wordings.
+            "nothing_to_repair": None if order else no_work_order(order)}
+
+
+class FixBody(BaseModel):
+    #: What the owner wants changed, when they are the one asking (the
+    #: `owner_note` producer of the work order). A claim like a reviewer's
+    #: comment: the fix run checks it against config.json, the checkpoint
+    #: and the model's source before applying it. Bounded here, where the
+    #: request is parsed, so a pasted log cannot crowd the ground truth out
+    #: of the prompt.
+    note: str = Field(default="", max_length=work_order.TEXT_LIMIT)
+
+
+def _fix_credentials(user_id: str) -> dict:
+    """The caller's own agent credentials for a fix or repair run, or the
+    refusal to answer with (`{"status": …}`): a run spends the caller's key,
+    never the host's.
+
+    One wording for both, and it is the name of the button the person
+    pressed ("Agent Fix"): whether that is one fix run or a whole campaign
+    is the record's answer, not something the person chose
+    (`_start_repair`), so a refusal that said "to run a fix" was naming a
+    distinction they had never been offered."""
+    try:
+        resolved = _creds.resolve_env(user_id, task="fix")
+    except _creds.CredentialDecryptError:
+        return {"status": "credential_undecryptable",
+                "message": "Your saved agent API key could not be decrypted — please re-enter it in account settings."}
+    except _creds.CredentialRefusal as exc:
+        return exc.refusal("run Agent Fix")
+    if resolved is None:
+        return {"status": "no_credentials",
+                "message": "Add your own agent API key in account settings to run Agent Fix."}
+    return resolved
+
+
+def _start_repair(rec: dict, user_id: str, note: str) -> dict:
+    """Start whichever repair this record takes — the campaign, or the one
+    fix run a `needs_repair` record takes — and refuse, in one wording, the
+    records that take neither.
+
+    One entry for the page's one button, because which repair a record takes
+    is `repair_offer_for`'s answer and nobody else's. The page used to
+    choose the ENDPOINT from its own copy of that answer, so a page that
+    could not read it — our own API answering 502, say — sent a
+    `needs_repair` record to the campaign and got back a refusal that read
+    as if something were wrong with the record, while the button it came
+    from had just promised that the server would answer. A stale copy (a
+    re-check landed between the read and the click) did the same thing. What
+    started is in the answer (`kind`), so the page does not have to infer
+    that either.
+
+    The rest is what both repairs need and neither decides: the record's
+    work order including the caller's own note, and the caller's own agent
+    credentials."""
+    # Opened once for this request and handed to everyone who needs it: the
+    # offer, the order and the launcher's own re-reading of the offer all
+    # need the record's bundle, and opening one re-reads the deployment's
+    # spec tree.
+    seed = fix_seed_bundle(rec)
+    offer = repair_offer_for(rec, seed=seed)
+    if offer["kind"] == "":
+        return offer_refusal(rec, offer["why"], "Agent Fix")
+    order = _record_work_order(rec, user_id, owner_note=note, seed=seed)
+    if not order:
+        return no_work_order(order)
+    creds = _fix_credentials(user_id)
+    if "status" in creds:
+        return creds
+    resolved = creds
+    if offer["kind"] == "fix":
+        # One run, no re-verification: this record's fix is promoted onto
+        # the working candidate, which may be a different record, so
+        # "repair this record until nothing names a defect in it" is not a
+        # question about it (`record_jobs.repair_offer`).
+        return launch_fix(rec, fixer_id=user_id, fixer_role="user",
+                          order=order, seed=seed,
+                          agent_cli=resolved["agent_cli"],
+                          agent_env=resolved["env"])
+    return launch_repair(
+        rec, actor_id=user_id, actor_role="user", seed=seed,
+        standing=_record_standing(rec["id"], user_id, owner_note=note),
+        agent_cli=resolved["agent_cli"], agent_env=resolved["env"])
 
 
 @app.post("/api/account/generations/{record_id}/fix")
 def fix_my_generation(
     record_id: str,
+    body: Optional[FixBody] = None,
     user: dict = Depends(_auth.require_user),
 ):
-    """Start an agent FIX of the caller's own generation: repair the defects the
-    latest NO_PASS review named, editing only this record's own draft, and write
-    the fixed bundle back. Uses the caller's BYOK creds. Returns
+    """Start ONE agent FIX of the caller's own generation: repair what this
+    record's work order names, editing only this record's own draft, and
+    write the fixed bundle back. Uses the caller's BYOK creds. Returns
     {status:"started", run_key}; poll GET /api/spec/fix-status.
 
-    A record that a repairable refusal stops from loading cannot be reviewed,
-    so it opens on those refusals instead: Fix stages it as saved and they
-    are its work order; a `needs_repair` record opens on the errors its
-    re-check found. An engine-blocked record has nothing to fix
-    ({status:"blocked_by_engine"}). Any other record needs its latest review
-    to be NO_PASS; {status:"no_review"} otherwise."""
+    One run, and no review after it: this is the endpoint for a caller that
+    wants exactly that. The account page's button does not use it — it asks
+    for a repair (`/repair`), and the record decides whether that is a
+    campaign or this one run, because a page cannot be relied on to know
+    (see `_start_repair`).
+
+    The work order has several producers (`_record_work_order`): the refusals
+    that stop a saved record from loading, a `needs_repair` record's re-check
+    errors, the latest NO_PASS review, the unresolved change requests on the
+    record's pull request, and `note` — what the caller typed into Agent Fix.
+    Any one of them is enough, so a spec whose review PASSed and whose PR is
+    open is still fixable on what its reviewers asked for. An engine-blocked
+    record has nothing to fix ({status:"blocked_by_engine"}); a record
+    nothing names a defect in answers {status:"no_work_order"}."""
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
@@ -946,34 +1214,52 @@ def fix_my_generation(
         raise HTTPException(status_code=404, detail="No such generation")
     if rec.get("user_id") != user_id:
         raise HTTPException(status_code=403, detail="Not your generation")
-    library_spec = superseded_by(rec)
-    if library_spec:
-        return superseded_refusal(rec["model_id"], library_spec, "Agent Fix")
-    if rec.get("status") == GenerationStatus.BLOCKED_BY_ENGINE:
-        return pending_refusal(rec, "Agent Fix")
-    rows = _reviews.list_for_record_owner(record_id, user_id)
-    if rec.get("status") == GenerationStatus.NEEDS_REPAIR:
-        # The re-check's errors are the work order (`launch_fix`).
-        report = ""
-    elif rows and str(rows[0].get("verdict")) == "no_pass":
-        report = rows[0].get("report") or ""
-    elif _opens_on_refusals(rec):
-        report = ""
-    else:
-        return {"status": "no_review",
-                "message": "Run a review first — the latest review must be NO_PASS to fix."}
-    try:
-        resolved = _creds.resolve_env(user_id, task="fix")
-    except _creds.CredentialDecryptError:
-        return {"status": "credential_undecryptable",
-                "message": "Your saved agent API key could not be decrypted — please re-enter it in account settings."}
-    except _creds.CredentialRefusal as exc:
-        return exc.refusal("run a fix")
-    if resolved is None:
-        return {"status": "no_credentials",
-                "message": "Add your own agent API key in account settings to run a fix."}
-    return launch_fix(rec, fixer_id=user_id, fixer_role="user", review_report=report,
-                      agent_cli=resolved["agent_cli"], agent_env=resolved["env"])
+    seed = fix_seed_bundle(rec)       # opened once for this request
+    offer = repair_offer_for(rec, seed=seed)
+    if offer["kind"] == "":
+        # The same answer `/repair` and the page's button read: a library
+        # spec replaced the record, or its spec only waits on the engine.
+        return offer_refusal(rec, offer["why"], "Agent Fix")
+    order = _record_work_order(rec, user_id, seed=seed,
+                               owner_note=body.note if body else "")
+    if not order:
+        return no_work_order(order)
+    creds = _fix_credentials(user_id)
+    if "status" in creds:
+        return creds
+    return launch_fix(rec, fixer_id=user_id, fixer_role="user", order=order,
+                      seed=seed, agent_cli=creds["agent_cli"],
+                      agent_env=creds["env"])
+
+
+@app.post("/api/account/generations/{record_id}/repair")
+def repair_my_generation(
+    record_id: str,
+    body: Optional[FixBody] = None,
+    user: dict = Depends(_auth.require_user),
+):
+    """Repair the caller's own generation — the same entry as `/fix`
+    (`_start_repair`), kept because that is what the account page's button
+    posts to and what a repair is usually called.
+
+    A live record takes the CAMPAIGN: fix what the record's work order
+    names, re-verify it with a review, and go again while that is still
+    making progress (`campaign.run`). Poll GET /api/spec/repair-status: each
+    round reports itself as it happens (what it was asked to repair, what
+    the fix answered, the review's verdict), and the `done` event is how the
+    campaign ended and why. A `needs_repair` record takes one fix run instead, and
+    an engine-blocked one neither — the record answers that, never the URL
+    (`repair_offer_for`, the same answer the page labels its button from).
+
+    The same work order and the same producers as a single fix
+    (`_record_work_order`), re-resolved each round from the record as it is
+    stored then — including `note`, what the caller typed when they asked
+    for the repair."""
+    user_id = _auth.uid(user, detail="No user_id in token")
+    rec = _gens.get_for_user(record_id, user_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="No such generation")
+    return _start_repair(rec, user_id, body.note if body else "")
 
 
 def _latest_review_is_pass(rows: list, record: dict) -> bool:
@@ -1008,7 +1294,13 @@ def _owned_record(record_id: str, user: dict) -> tuple[str, dict]:
 def _pass_review(record_id: str, user_id: str, rec: dict) -> Optional[dict]:
     """The record's latest review when it is a PASS of the bundle the record
     holds now; None otherwise."""
-    rows = _reviews.list_for_record_owner(record_id, user_id)
+    try:
+        rows = _reviews.list_for_record_owner(record_id, user_id)
+    except _reviews.ReviewsUnavailable as e:
+        # A PASS is what opens a PR, so an unreadable table is not "no
+        # PASS" — it is a question we cannot answer, and the caller is told
+        # rather than quietly refused.
+        raise HTTPException(status_code=503, detail=f"Reviews are unavailable: {e}") from None
     return rows[0] if _latest_review_is_pass(rows, rec) else None
 
 

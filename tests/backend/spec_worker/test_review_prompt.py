@@ -18,8 +18,9 @@ from backend.spec_worker._prompts.tasks import (
     build_refine_task_body,
 )
 from backend.spec_worker.overlay import stage_forward_source
-from backend.spec_worker.review_evidence import ReviewEvidence, SnapshotFacts
+from backend.spec_worker.review_evidence import SnapshotFacts
 from backend.spec_worker.reviewer import _extract
+from tests.work_orders import review_order
 
 _NO_FACTS = SnapshotFacts.empty()
 
@@ -31,7 +32,7 @@ def _review_body(**kw):
 
 def _fix_body(**kw):
     return build_fix_task_body("org/model", "a: 1", [], {"valid": True},
-                               ReviewEvidence.audit("r", _NO_FACTS), facts=_NO_FACTS, **kw)
+                               facts=_NO_FACTS, order=review_order("r"), **kw)
 
 
 def test_requested_report_block_round_trips_through_parser():

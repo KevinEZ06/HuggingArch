@@ -151,7 +151,7 @@ def test_recheck_storage_failure_is_failed(recheck):
 def test_user_recheck_starts_a_job_on_its_own_key(client, user_token, monkeypatch):
     monkeypatch.setattr(_gens, "get", lambda rid: _pending())
     keys = []
-    monkeypatch.setattr(_sw, "acquire", lambda k: keys.append(k) or "ok")
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: keys.append(k) or "ok")
     monkeypatch.setattr(_sw, "start_job", lambda k, fn, **kw: None)
     r = client.post("/api/account/generations/rec-1/recheck", headers=_auth(user_token))
     assert r.status_code == 200 and r.json()["status"] == "started"
@@ -160,7 +160,7 @@ def test_user_recheck_starts_a_job_on_its_own_key(client, user_token, monkeypatc
 
 def test_user_recheck_refuses_a_record_that_is_not_pending(client, user_token, monkeypatch):
     monkeypatch.setattr(_gens, "get", lambda rid: _pending(status="generated"))
-    monkeypatch.setattr(_sw, "acquire", lambda k: pytest.fail("no job"))
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: pytest.fail("no job"))
     r = client.post("/api/account/generations/rec-1/recheck", headers=_auth(user_token))
     assert r.json()["status"] == "not_pending"
 
@@ -175,7 +175,7 @@ def test_admin_recheck_runs_under_the_admins_key(client, admin_token, httpx_mock
     mock_admins_yes(httpx_mock, "admin-uuid-1")
     monkeypatch.setattr(_gens, "get", lambda rid: _pending())
     keys = []
-    monkeypatch.setattr(_sw, "acquire", lambda k: keys.append(k) or "ok")
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: keys.append(k) or "ok")
     monkeypatch.setattr(_sw, "start_job", lambda k, fn, **kw: None)
     r = client.post("/api/admin/spec-generations/rec-1/recheck", headers=_auth(admin_token))
     assert r.json()["status"] == "started"

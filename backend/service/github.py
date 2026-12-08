@@ -46,6 +46,7 @@ from backend.arch.promote_op_proposal import (
 )
 from backend.arch.loader import SpecLoader, arch_fingerprint
 from backend.arch.component_signature import component_structure_signature
+from backend.spec_worker import work_order
 from backend.spec_worker.bundle import (
     BundleFile,
     FormalComponent,
@@ -1079,3 +1080,277 @@ def pr_merged_state(pr_url: str) -> Optional[str]:
     except httpx.RequestError as e:
         logger.warning(f"pr_merged_state failed: {e}")
         return None
+
+
+# ── change requests on a contribution PR ──────────────────────────────────
+#
+# A reviewer asking for a change on the PR is one of the producers of a
+# record's work order (`spec_worker.work_order`): Agent Fix repairs what
+# they named. The text goes into the prompt of a run that WRITES this
+# record's spec draft, so who may produce one is decided here, from
+# GitHub's own facts, and from nothing a user can set about themselves.
+
+#: Repository permissions that mean write access. `authorAssociation` is NOT
+#: one of these: `MEMBER` only says the author belongs to the organisation,
+#: which may be read-only, and `CONTRIBUTOR` says nothing about access. So
+#: the permission itself is read, per author (`_writers`).
+_WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+#: At most this many threads/reviews become work order items, OLDEST first:
+#: the oldest unresolved comment is the one that has been waiting, and a
+#: fixed slice of the newest would hide the first one for ever. What does not
+#: fit is reported as unread, not dropped silently.
+_MAX_CHANGE_REQUESTS = 20
+
+_PR_THREADS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          isResolved
+          path
+          comments(first: 50) {
+            pageInfo { hasNextPage }
+            nodes {
+              body
+              createdAt
+              path
+              line
+              originalLine
+              author { login __typename }
+            }
+          }
+        }
+      }
+      reviews(last: 30) {
+        pageInfo { hasPreviousPage }
+        nodes {
+          state
+          body
+          createdAt
+          author { login __typename }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _login(node: dict) -> str:
+    """The comment author's login, or "" for a bot or an unknown author. A
+    bot never asks for work: nothing it writes is a person's request, and a
+    third-party review bot must not be able to speak for a reviewer."""
+    author = node.get("author") or {}
+    login = author.get("login") or ""
+    if author.get("__typename") == "Bot" or login.endswith("[bot]"):
+        return ""
+    return login
+
+
+def _writers(cx: httpx.Client, owner: str, repo: str,
+             logins: set) -> tuple[frozenset, tuple[str, ...]]:
+    """Which of `logins` GitHub reports as having write access to the
+    repository, and whose access could not be checked.
+
+    One request per distinct author. An author whose permission cannot be
+    read is NOT trusted — their comments produce no work order item — and
+    that is not the same as "they have no write access": it is the one case
+    where this cannot say whether a comment is a change request at all, so
+    the caller reports it as unread rather than as nothing
+    (`work_order.Read`)."""
+    out, unknown = set(), []
+    for login in sorted(logins):
+        try:
+            r = cx.get(f"{_API}/repos/{owner}/{repo}/collaborators/"
+                       f"{login}/permission")
+            if r.status_code != 200:
+                unknown.append(login)
+                continue
+            if (r.json() or {}).get("permission") in _WRITE_PERMISSIONS:
+                out.add(login)
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning("permission of %s on %s/%s unreadable: %s",
+                           login, owner, repo, e)
+            unknown.append(login)
+    return frozenset(out), tuple(unknown)
+
+
+def _thread_item(thread: dict, writers: frozenset):
+    """One unresolved review thread as `(when it was opened, the item)`, or
+    None when it is resolved or has nothing in it from someone with write
+    access.
+
+    The timestamp is GitHub's, carried because the cap below keeps the
+    OLDEST change requests and they come from two places on the same pull
+    request (threads and PR-level reviews). Without one, "the oldest" meant
+    "every thread, then whatever reviews fit", so a maintainer's review from
+    last week lost its place to a thread from this morning."""
+    if thread.get("isResolved"):
+        return None
+    comments = [c for c in ((thread.get("comments") or {}).get("nodes") or []) if c]
+    said = [(_login(c), (c.get("body") or "").strip()) for c in comments]
+    said = [(who, body) for who, body in said if who in writers and body]
+    if not said:
+        return None
+    # The item names its author; only a thread several people wrote in needs
+    # each line attributed as well.
+    many = len({who for who, _ in said}) > 1
+    text = "\n".join(f"{who}: {body}" if many else body for who, body in said)
+    first = comments[0]
+    path = first.get("path") or thread.get("path") or ""
+    line = first.get("line") or first.get("originalLine")
+    where = f"{path}:{line}" if path and line else path
+    return (str(first.get("createdAt") or ""),
+            work_order.pr_item(said[0][0], text, where))
+
+
+def _review_items(reviews: list, writers: frozenset):
+    """PR-level change requests as `(when it was written, the item)`: a
+    reviewer's CHANGES_REQUESTED body that they have not since approved or
+    dismissed."""
+    settled: set = set()
+    items = []
+    for review in reversed(reviews or []):  # newest first
+        login = _login(review)
+        if login not in writers:
+            continue
+        state = str(review.get("state") or "").upper()
+        if state in ("APPROVED", "DISMISSED"):
+            settled.add(login)
+            continue
+        if state != "CHANGES_REQUESTED" or login in settled:
+            continue
+        body = (review.get("body") or "").strip()
+        if body:
+            items.append((str(review.get("createdAt") or ""),
+                          work_order.pr_item(login, f"{login}: {body}")))
+    items.reverse()
+    return items
+
+
+def pr_change_requests(pr_url: str):
+    """The unresolved change requests on an OPEN contribution PR, as work
+    order items (`spec_worker.work_order.Item`).
+
+    Two GitHub facts count as asking for a change: an unresolved review
+    thread, and a CHANGES_REQUESTED review the same reviewer has not since
+    approved. Both are taken only from an author GitHub reports as having
+    write access to the repository (`_writers`) — never from a bot, and
+    never on the strength of anything a user says about themselves: a
+    record's owner asks for a change through Agent Fix's own note, which is
+    authenticated, not through a login they typed into their profile.
+
+    A merged or closed PR asks for nothing: there is nowhere left to push
+    the repair, so its leftover threads must not keep a record marked
+    fixable for ever.
+
+    Answers with a `work_order.Read`: the items, and whatever could not be
+    read. Only one thing here truly names nothing — a merged or closed pull
+    request, where there is nowhere left to push a repair. Everything else
+    that stops this from answering in full is reported as unread, because
+    the caller only asks when the record HAS a pull request: GitHub
+    unconfigured or without credentials, a `pr_url` that is not a pull
+    request link, a failed read, an author whose write access could not be
+    checked, and more threads or reviews than one prompt takes. "GitHub
+    returned 502" is not "the reviewers are happy", and a repair campaign
+    that took it for one would report a record with an unresolved change
+    request on it as fully repaired.
+    """
+    if not enabled():
+        # The record has a pull request (its `pr_url` is how it got here), so
+        # a deployment that cannot talk to GitHub does not know what its
+        # reviewers asked for. Reading that as "nobody asked for anything"
+        # is the same silent green answer as a 502 — worse, because a
+        # rotated token lasts months rather than minutes.
+        return work_order.Read(unread=(
+            "This site cannot read GitHub at the moment — nothing to do with "
+            "your spec — so the pull request's review comments are unknown.",))
+    m = _PR_HTML.search(pr_url or "")
+    if not m:
+        return work_order.Read(unread=(
+            f"This spec's pull request link ({pr_url}) is not one that can "
+            "be read, so its review comments are unknown.",))
+    owner, repo, num = m.group(1), m.group(2), int(m.group(3))
+    try:
+        with httpx.Client(timeout=15.0, headers=_headers()) as cx:
+            data = _graphql(cx, _PR_THREADS_QUERY,
+                            {"owner": owner, "name": repo, "number": num})
+            pr = ((data.get("repository") or {}).get("pullRequest") or {})
+            state = str(pr.get("state") or "").upper()
+            if state in ("MERGED", "CLOSED"):
+                return work_order.Read()
+            if state != "OPEN":
+                # Not a state this knows, or no pull request in the reply at
+                # all (GraphQL answers a number that does not exist with a
+                # null node and no `errors`). "I did not understand the
+                # answer" is not "the reviewers are happy".
+                return work_order.Read(unread=(
+                    "GitHub did not say what state this pull request is in, "
+                    "so its review comments are unknown.",))
+            threads = (pr.get("reviewThreads") or {}).get("nodes") or []
+            reviews = (pr.get("reviews") or {}).get("nodes") or []
+            # Only the authors who could produce an item: a resolved
+            # thread's commenters and an approving reviewer ask for nothing
+            # whatever their access is, so an unreadable permission for them
+            # must not leave the record unrepairable for ever.
+            logins = {_login(node)
+                      for thread in threads if not (thread or {}).get("isResolved")
+                      for node in ((thread or {}).get("comments")
+                                   or {}).get("nodes") or []}
+            logins |= {_login(review) for review in reviews
+                       if review and str(review.get("state") or "").upper()
+                       not in ("APPROVED", "DISMISSED")}
+            writers, unknown = _writers(cx, owner, repo,
+                                        {x for x in logins if x})
+            # Every window this query reads is bounded, so every window
+            # can hide a change request. "More than we read" is one answer
+            # whichever window it came from: more threads than 100, more
+            # comments than 50 in one of them, or reviews older than the
+            # last 30 — a CHANGES_REQUESTED outside the window asks for
+            # something nobody would ever see.
+            more = bool(((pr.get("reviewThreads") or {})
+                         .get("pageInfo") or {}).get("hasNextPage"))
+            more = more or bool(((pr.get("reviews") or {})
+                                 .get("pageInfo") or {}).get("hasPreviousPage"))
+            more = more or any(
+                (((thread or {}).get("comments") or {}).get("pageInfo") or {})
+                .get("hasNextPage") for thread in threads)
+    except (httpx.HTTPError, GitHubNotConfigured, KeyError, ValueError) as e:
+        logger.warning("pr_change_requests %s failed: %s", pr_url, e)
+        return work_order.Read(unread=(
+            "The pull request's review comments could not be read from "
+            f"GitHub just now ({type(e).__name__}).",))
+    asked = [item for item in
+             (_thread_item(t or {}, writers) for t in threads) if item]
+    asked.extend(_review_items(reviews, writers))
+    # Oldest first, across both places a change request can come from: the
+    # cap below keeps a prefix of this list, so what the prefix MEANS is
+    # this sort. An item GitHub gave no timestamp for is not thereby the
+    # oldest — it sorts after the dated ones (keeping, stably, the place its
+    # source gave it), because an undated item ahead of them would push a
+    # genuinely older request out of the prefix.
+    asked.sort(key=lambda pair: (not pair[0], pair[0] or ""))
+    items = [item for _when, item in asked]
+    unread = []
+    if unknown:
+        unread.append(
+            "GitHub could not say whether "
+            + ", ".join(sorted(unknown)[:5])
+            + (" and others" if len(unknown) > 5 else "")
+            + " may ask for changes on this repository, so what they wrote "
+              "on the pull request was neither repaired nor dismissed.")
+    if more or len(items) > _MAX_CHANGE_REQUESTS:
+        # The cap is the prompt's, not GitHub's: a fix run cannot be handed
+        # an unbounded wall of comments. What it cannot show, it says —
+        # otherwise the 21st unresolved thread is invisible for ever and a
+        # campaign reports the record as repaired without it.
+        unread.append(
+            "This pull request has more review comments than one fix run "
+            f"takes ({_MAX_CHANGE_REQUESTS}); the oldest unresolved ones "
+            "are shown and the rest are not. Resolve some on GitHub to "
+            "bring them in.")
+    return work_order.Read(tuple(items[:_MAX_CHANGE_REQUESTS]), tuple(unread))

@@ -188,9 +188,17 @@ def newer_than(rows: list[dict], review_id: str) -> list[dict]:
 def list_for_record(record_id: str) -> list[dict]:
     """Every review of a record, newest first, unscoped. For the service's own
     jobs (an Open PR re-reading the latest verdict before it writes GitHub),
-    never a response to a caller."""
+    never a response to a caller.
+
+    Raises `ReviewsUnavailable` for the same reason the owner-scoped read
+    does, and this reader is the one where it matters most: its caller is the
+    gate that decides whether the PASS a pull request stands on still
+    stands. An empty list there reads as "no newer review exists", so a
+    table that answered 500 would let a PASS that a later NO_PASS has
+    already overturned be pushed to GitHub."""
     if not supabase_env.configured() or not record_id:
-        return []
+        raise ReviewsUnavailable(
+            "no reviews database is configured for this site")
     url, key = supabase_env.service_role()
     headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     try:
@@ -198,11 +206,13 @@ def list_for_record(record_id: str) -> list[dict]:
             r, deployed = _select_with_admission(
                 client, url, headers, {"record_id": f"eq.{record_id}", "order": _ORDER})
         if r is None or r.status_code >= 400:
-            return []
+            raise ReviewsUnavailable(
+                f"the reviews table answered {getattr(r, 'status_code', 'nothing')}")
         return mark_admission_unavailable(r.json() or [], deployed)
     except httpx.RequestError as e:
         logger.warning(f"spec_generation_reviews read errored: {e}")
-        return []
+        raise ReviewsUnavailable(
+            f"the reviews table could not be reached: {e}") from e
 
 
 def latest_pr_report(rows: list[dict]) -> Optional[dict]:
@@ -225,9 +235,16 @@ def admission_of(row: dict) -> Optional[dict[str, Any]]:
 def latest_verdicts_for_records(record_ids: list[str]) -> dict[str, str]:
     """Latest review verdict per record, in one bulk query — for list rows.
     `record_ids` must already be owner-scoped by the caller (they come from the
-    caller's own generation rows); this adds no ownership check of its own."""
-    if not supabase_env.configured() or not record_ids:
+    caller's own generation rows); this adds no ownership check of its own.
+
+    Raises `ReviewsUnavailable` rather than answering `{}`: a row with no
+    verdict is drawn as a record nobody has reviewed, and "the table is
+    down" is not that. An empty `record_ids` is a real empty answer."""
+    if not record_ids:
         return {}
+    if not supabase_env.configured():
+        raise ReviewsUnavailable(
+            "no reviews database is configured for this site")
     url, key = supabase_env.service_role()
     headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     try:
@@ -239,23 +256,33 @@ def latest_verdicts_for_records(record_ids: list[str]) -> dict[str, str]:
             }, headers=headers)
         if r.status_code >= 400:
             logger.warning(f"spec_generation_reviews bulk list failed: {r.status_code} {r.text[:200]}")
-            return {}
+            raise ReviewsUnavailable(
+                f"the reviews table answered {r.status_code}")
         out: dict[str, str] = {}
         for row in r.json() or []:
             out.setdefault(row["record_id"], str(row.get("verdict") or ""))
         return out
     except httpx.RequestError as e:
         logger.warning(f"spec_generation_reviews bulk list errored: {e}")
-        return {}
+        raise ReviewsUnavailable(
+            f"the reviews table could not be reached: {e}") from e
 
 
 def verdicts_by_log(record_ids: list[str]) -> dict[str, str]:
     """The recorded verdict of each review run, keyed by its run log
     (`log_id`, migration 0020), over the given records' reviews — so a list
-    of review logs can say what each review concluded. Empty while the
-    column is undeployed. `record_ids` must already be owner-scoped."""
-    if not supabase_env.configured() or not record_ids:
+    of review logs can say what each review concluded. `record_ids` must
+    already be owner-scoped.
+
+    Empty while the `log_id` column is undeployed — that is a real answer
+    about this deployment, not a read that failed. Anything else that stops
+    the read raises `ReviewsUnavailable`: a log whose verdict is missing is
+    drawn as a review that recorded none."""
+    if not record_ids:
         return {}
+    if not supabase_env.configured():
+        raise ReviewsUnavailable(
+            "no reviews database is configured for this site")
     url, key = supabase_env.service_role()
     headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     try:
@@ -267,13 +294,29 @@ def verdicts_by_log(record_ids: list[str]) -> dict[str, str]:
             }, headers=headers)
     except httpx.RequestError as e:
         logger.warning(f"spec_generation_reviews log verdicts errored: {e}")
-        return {}
+        raise ReviewsUnavailable(
+            f"the reviews table could not be reached: {e}") from e
     if r.status_code >= 400:
-        if not supabase_rest.is_unknown_column(r.status_code, r.text):
-            logger.warning(f"spec_generation_reviews log verdicts failed: "
-                           f"{r.status_code} {r.text[:200]}")
-        return {}
+        if supabase_rest.is_unknown_column(r.status_code, r.text):
+            return {}        # the column is not deployed here
+        logger.warning(f"spec_generation_reviews log verdicts failed: "
+                       f"{r.status_code} {r.text[:200]}")
+        raise ReviewsUnavailable(
+            f"the reviews table answered {r.status_code}")
     return {str(row["log_id"]): str(row.get("verdict") or "") for row in r.json() or []}
+
+
+class ReviewsUnavailable(RuntimeError):
+    """The reviews of a record could not be read just now.
+
+    Distinct from "this record has no reviews", which is an empty list. They
+    used to be the same answer, and the consumer that could not survive that
+    is the work order: a record whose latest review is a NO_PASS reads as a
+    record nothing complains about the moment the table is unreachable, so
+    Agent Fix says "nothing names a defect in this spec" about a spec a
+    review has just rejected. Each caller decides what to do about a gap;
+    none of them can mistake it for an answer.
+    """
 
 
 def list_for_record_owner(record_id: str, user_id: str) -> list[dict]:
@@ -282,9 +325,14 @@ def list_for_record_owner(record_id: str, user_id: str) -> list[dict]:
     Service-role bypasses RLS, so ownership is enforced here: confirm the record
     belongs to `user_id` first, else return [] (a caller can never read reviews
     of a record they don't own). `reviewer_id` is omitted from the response.
+
+    Raises `ReviewsUnavailable` when the table could not be read — an
+    unconfigured deployment, a Supabase error, a transport failure. An empty
+    list means this record has no reviews, and nothing else.
     """
     if not supabase_env.configured() or not user_id:
-        return []
+        raise ReviewsUnavailable(
+            "no reviews database is configured for this site")
     url, key = supabase_env.service_role()
     headers = {"apikey": key, "Authorization": f"Bearer {key}"}
     try:
@@ -294,14 +342,21 @@ def list_for_record_owner(record_id: str, user_id: str) -> list[dict]:
                 "user_id": f"eq.{user_id}",
                 "select": "id",
             }, headers=headers)
-            if owns.status_code >= 400 or not (owns.json() or []):
+            if owns.status_code >= 400:
+                logger.warning(f"spec_generation_reviews ownership check failed: "
+                               f"{owns.status_code} {owns.text[:200]}")
+                raise ReviewsUnavailable(
+                    f"the record could not be read ({owns.status_code})")
+            if not (owns.json() or []):
+                # Not the caller's record (or no such record): a real answer,
+                # and the only answer they may have — no reviews.
                 return []
             r, deployed = _select_with_admission(
                 client, url, headers, {"record_id": f"eq.{record_id}", "order": _ORDER})
         if r.status_code >= 400:
             logger.warning(f"spec_generation_reviews list failed: {r.status_code} {r.text[:200]}")
-            return []
+            raise ReviewsUnavailable(f"the reviews table answered {r.status_code}")
         return mark_admission_unavailable(r.json() or [], deployed)
     except httpx.RequestError as e:
         logger.warning(f"spec_generation_reviews list errored: {e}")
-        return []
+        raise ReviewsUnavailable(f"the reviews table could not be reached: {e}") from e

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+
+import pytest
 from pathlib import Path
 
 from backend._agent_runner import runner as R
@@ -10,8 +12,10 @@ from backend.spec_worker import fixer as FX
 from backend.spec_worker import worker as W
 from backend.spec_worker._prompts.fix import build_fix_task_body
 from backend.spec_worker.bundle import FormalSource, normalize_bundle
+from backend.spec_worker.work_order import WorkOrder
 from backend.spec_worker.fixer import _harvest_fixed_bundle
 from backend.spec_worker.review_evidence import ReviewEvidence, SnapshotFacts
+from tests.work_orders import recheck_order, refusal_order, review_order
 
 
 def test_fix_prompt_embeds_the_review_report_and_scopes_edits():
@@ -19,8 +23,8 @@ def test_fix_prompt_embeds_the_review_report_and_scopes_edits():
     facts = SnapshotFacts.empty()
     body = build_fix_task_body(
         "acme/Foo-Flash", "match: {model_type: [acme_foo]}", [],
-        {"valid": False, "errors": ["e1"]}, ReviewEvidence.audit(report, facts),
-        facts=facts)
+        {"valid": False, "errors": ["e1"]},
+        facts=facts, order=review_order(report))
     # the report's finding reaches the fix run (untagged, so as a lead: its
     # title, not its suggested fix)
     assert "acme_linear_attention omits attn_variant" in body
@@ -83,11 +87,11 @@ _LOAD_ERROR = ("draft component 'same' for 'acme/Foo' conflicts with the "
 def test_fix_prompt_on_load_refusals_alone_makes_them_the_work_order():
     facts = SnapshotFacts.empty()
     body = build_fix_task_body(
-        "acme/Foo", "drafts: [same]\n", [], None, None, facts=facts,
-        load_errors=[_LOAD_ERROR])
+        "acme/Foo", "drafts: [same]\n", [], None, facts=facts,
+        order=refusal_order(_LOAD_ERROR))
     assert "cannot be loaded under the current schema" in body
     assert "## Load refusals" in body
-    assert f"- {_LOAD_ERROR}" in body
+    assert f"] {_LOAD_ERROR}" in body  # the item, under its own tag
     assert "seeded exactly as it was saved" in body
     # no review was run, so none is quoted or claimed
     assert "The review's findings" not in body
@@ -98,9 +102,9 @@ def test_fix_prompt_carries_load_refusals_before_the_review():
     facts = SnapshotFacts.empty()
     report = "- **a defect**: fix it"
     body = build_fix_task_body(
-        "acme/Foo", "drafts: [same]\n", [], None,
-        ReviewEvidence.audit(report, facts), facts=facts,
-        load_errors=[_LOAD_ERROR])
+        "acme/Foo", "drafts: [same]\n", [], None, facts=facts,
+        order=WorkOrder.of(refusal_order(_LOAD_ERROR).items,
+                           review_order(report).items))
     assert "and a prior adversarial review returned **NO_PASS**" in body
     assert body.index("## Load refusals") < body.index("## The review's findings")
     assert "a defect" in body
@@ -152,14 +156,16 @@ def test_prepare_fix_stages_a_blocked_record_as_saved_and_harvest_rechecks_it(
     assert isinstance(bundle, BlockedBundle)
     assert bundle.errors == (_LOAD_ERROR,)
 
+    # The run's own refusals are added by `prepare_fix`; a caller that
+    # resolved the order earlier passes none of them.
     prep = fixer.prepare_fix("acme/Foo", record_id="rec-1", fixer_id="u",
-                             bundle=bundle)
+                             bundle=bundle, order=WorkOrder())
     root = Path(prep["target_root"])
     identity = (root / "models" / "acme__Foo.yaml").read_text()
     assert identity.startswith("# citation\nbase: parent\n")  # not flattened
     assert (root / "models" / "parent.yaml").read_text() == "drafts: [same]\n"
     assert (root / "components" / "drafts" / "same.yaml").read_text() == draft
-    assert f"- {_LOAD_ERROR}" in prep["prompt"]
+    assert f"] {_LOAD_ERROR}" in prep["prompt"]
     assert "The review's findings" not in prep["prompt"]
     assert prep["seed_bundle"] is bundle
 
@@ -248,23 +254,25 @@ def test_a_review_with_no_checked_finding_hands_the_work_order_to_the_checks():
     facts = SnapshotFacts.empty()
     stub = ReviewEvidence.audit(_STUB_REPORT, facts)
     assert not stub.gives_work_order()
+    stub_order = review_order(_STUB_REPORT)
     invalid = {"valid": False, "errors": ["D3 model.visual.blocks has no inputs:"]}
 
-    body = build_fix_task_body("acme/Foo", "a: 1", [], invalid, stub,
-                               facts=facts, load_errors=[_LOAD_ERROR])
+    body = build_fix_task_body(
+        "acme/Foo", "a: 1", [], invalid, facts=facts,
+        order=WorkOrder.of(refusal_order(_LOAD_ERROR).items, stub_order.items))
     assert "No finding of this review checked out" in body
     assert ("The work order is the load refusals above and the errors in the "
             "deterministic validator result below") in body
     assert "EXACTLY the defects\nthe load refusals and the validator named" in body
 
-    body = build_fix_task_body("acme/Foo", "a: 1", [], invalid, stub,
-                               facts=facts)
+    body = build_fix_task_body("acme/Foo", "a: 1", [], invalid,
+                               facts=facts, order=stub_order)
     assert ("The work order is the errors in the deterministic validator "
             "result below") in body
 
     # Nothing failed and nothing checked out: leads only, else no edit.
-    body = build_fix_task_body("acme/Foo", "a: 1", [], {"valid": True}, stub,
-                               facts=facts)
+    body = build_fix_task_body("acme/Foo", "a: 1", [], {"valid": True},
+                               facts=facts, order=stub_order)
     assert "make no edits and stop" in body
     assert "EXACTLY the defects\nyou confirm among the review's leads" in body
 
@@ -273,10 +281,10 @@ def test_a_review_with_no_checked_finding_hands_the_work_order_to_the_checks():
 def test_fix_prompt_on_a_recheck_makes_its_errors_the_work_order():
     facts = SnapshotFacts.empty()
     body = build_fix_task_body(
-        "acme/Foo", "match: {}\n", [], {"valid": False, "errors": ["e1"]}, None,
-        facts=facts, validation_errors=["node `x`: fix the dims"])
+        "acme/Foo", "match: {}\n", [], {"valid": False, "errors": ["e1"]},
+        facts=facts, order=recheck_order("node `x`: fix the dims"))
     assert "A re-check found validation errors" in body
-    assert "- node `x`: fix the dims" in body
+    assert "] node `x`: fix the dims" in body
     assert "NO_PASS" not in body.split("## Validation errors")[0]
 
 
@@ -343,7 +351,7 @@ def _fix_done(monkeypatch, tmp_path, verdict, *, status, writes=None):
     monkeypatch.setattr(G, "update_spec", lambda rid, **kw: calls.setdefault("update", (rid, kw)) and True)
     prep = {"prompt": "p", "target_root": str(tmp_path), "seed_bundle": _Bundle(),
             "record_id": "rec-1", "record_status": status, "record_revision": 3,
-            "agent_cli": "claude"}
+            "agent_cli": "claude", "order": recheck_order("fix the dims")}
     frames = list(FX.stream_fix("acme/Foo", prep, run_key="fix|u|rec-1"))
     events = [json.loads(f[6:]) for f in frames if f.startswith("data: ")]
     (done,) = [e for e in events if e.get("type") == "done"]
@@ -394,3 +402,53 @@ def test_a_fix_stores_the_snapshot_it_ran_against(monkeypatch, tmp_path):
     done, calls = _fix_done(monkeypatch, tmp_path, None, status="generated")
     assert done["success"] is True
     assert calls["update"][1]["snapshot_json"] == snap
+
+
+# -- what the run says it did with each item --------------------------------
+
+class _Talker(_Backend):
+    """An agent that reports its answers, as the prompt asks it to."""
+
+    def __init__(self, said: str):
+        self.said = said
+
+    def parse_event(self, evt):
+        return [{"type": "log", "author": "agent", "text": self.said},
+                {"type": "done", "success": True}]
+
+
+def _answers_of(monkeypatch, tmp_path, said, order):
+    monkeypatch.setattr(R, "get_backend", lambda cli: _Talker(said))
+    for name in ("bind_job_log", "release", "_stage_snapshot", "_upload_run_log"):
+        monkeypatch.setattr(FX, name, lambda *a, **k: None)
+    monkeypatch.setattr(FX, "_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(FX, "_verify_spec_output", lambda *a, **k: (None, {}))
+    monkeypatch.setattr(FX, "_harvest_fixed_bundle", lambda *a, **k: _Bundle())
+    monkeypatch.setattr(FX, "_max_repair_rounds", lambda: 0)
+    monkeypatch.setattr(FX.records, "update_spec", lambda rid, **kw: True)
+    prep = {"prompt": "p", "target_root": str(tmp_path), "seed_bundle": _Bundle(),
+            "record_id": "rec-1", "agent_cli": "claude", "order": order}
+    list(FX.stream_fix("acme/Foo", prep, run_key="fix|u|rec-1"))
+    return prep["answers"]
+
+
+def test_a_fix_run_answers_the_items_it_was_given(monkeypatch, tmp_path):
+    """The fix used to report this in prose only, so "I set rope_theta" and
+    "I left this alone, config.json says otherwise" both read as a
+    successful run. A repair campaign needs the difference."""
+    order = recheck_order("node `x`: fix the dims", "node `y`: and the rope")
+    dims, rope = order.items
+    answers = _answers_of(
+        monkeypatch, tmp_path,
+        f"- {dims.tag}: applied — set d_head to 128\n"
+        f"- {rope.tag}: declined — config.json says rope_theta 10000", order)
+    assert [a.verb.value for a in answers.answers] == ["applied", "declined"]
+    assert answers.tags() == {dims.tag, rope.tag}
+
+
+def test_a_fix_run_prepared_without_its_work_order_is_a_programming_error():
+    """`prepare_fix` always puts the order it rendered on the prep, so a
+    prep without one would run an agent whose answers nobody could match to
+    anything. Loud, not tolerated."""
+    with pytest.raises(FX.SpecBundleError, match="without its work order"):
+        list(FX.stream_fix("acme/Foo", {"prompt": "p"}, run_key="k"))

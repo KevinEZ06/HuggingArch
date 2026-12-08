@@ -18,7 +18,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Generator, Optional, Sequence
+from typing import Generator, Optional
 
 from backend._agent_runner import stream_agent_core
 from backend.agents.base import host_agent_credentials
@@ -36,7 +36,8 @@ from .limits import (
 )
 from .overlay import seed_fix_overlay, _safe
 from .bundle import BlockedBundle, NormalizedBundle, SpecBundleError
-from .review_evidence import ReviewEvidence, SnapshotFacts
+from .review_evidence import SnapshotFacts
+from .work_order import Answers, WorkOrder
 from .outcome import PENDING, RecordOutcome
 from .worker import (
     Downgrade,
@@ -60,19 +61,27 @@ logger = logging.getLogger(__name__)
 
 def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
                 bundle: NormalizedBundle | BlockedBundle,
-                review_report: str = "",
-                work_order: Sequence[str] = ()) -> dict:
+                order: WorkOrder) -> dict:
     """Build the fix prep dict (mirror `prepare_review`, but WRITABLE). Seeds the
     record's draft into a record-scoped writable overlay, runs the deterministic
-    validator against it, and assembles the fix prompt whose work order is the
-    NO_PASS review report after its evidence is checked against this run's
-    snapshot: only verified findings are work orders, unverified ones are
-    leads to confirm, contradicted ones are withheld. A `BlockedBundle` is
-    seeded as it was saved, and its refusals come first in the work order;
-    with no review report they are the whole of it. `work_order` is the
-    validation errors a re-check stored on a `needs_repair` record: they
-    order the fix the same way. Runs at prep time (network OK); only the
-    agent subprocess is sandboxed."""
+    validator against it, and assembles the fix prompt from `order` — what
+    this run was asked to repair (`work_order.WorkOrder`): a re-check's
+    validation errors, a NO_PASS review's report (whose findings the prompt
+    builder checks against this run's snapshot — only verified ones are work
+    orders, unverified ones are leads, contradicted ones are withheld), the
+    PR's unresolved change requests, and the author's own note.
+
+    The refusals of a `BlockedBundle` are this run's own and are added here
+    (`plus_refusals`): the run holds the bundle it seeded, so the prompt
+    cannot show one set of refusals and validate another. A caller resolving
+    the order earlier passes none of them.
+
+    An order that is empty once they are added is a refusal, not a prompt:
+    it means every defect anyone named has gone away between the caller's
+    read and this run (a library component was promoted, say), and a fix
+    run with nothing named would be an agent rewriting a spec on its own
+    initiative. Runs at prep time (network OK); only the agent subprocess is
+    sandboxed."""
     target_root = seed_fix_overlay(
         fixer_id, record_id, model_id, bundle)
     system, ground_truth, meta = _build_prompt_context(model_id)
@@ -90,17 +99,22 @@ def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
     except Exception as e:  # deterministic validator is best-effort evidence
         logger.warning(f"fix: validate CLI failed for {model_id}: {e}")
     facts = SnapshotFacts.from_run(meta.get("_snapshot_data"), source_files)
-    load_errors = bundle.errors if isinstance(bundle, BlockedBundle) else ()
-    ordered = (*load_errors, *work_order)
-    review = (ReviewEvidence.audit(review_report, facts)
-              if review_report.strip() or not ordered else None)
+    order = order.plus_refusals(
+        bundle.errors if isinstance(bundle, BlockedBundle) else ())
+    if not order:
+        raise SpecBundleError(
+            "nothing names a defect in this spec any more — the errors it was "
+            "sent to repair are gone. Re-check or review it again.")
     task_body = build_fix_task_body(
         model_id, bundle.spec_yaml, bundle.record_files(), validate_result,
-        review, facts=facts, target_root=target_root,
-        source_files=source_files, load_errors=load_errors,
-        validation_errors=tuple(work_order))
+        facts=facts, order=order, target_root=target_root,
+        source_files=source_files)
     return {
         "prompt": assemble_task_prompt(system, ground_truth, task_body),
+        # The order the prompt actually showed, refusals and all. The run's
+        # answers are read against THIS order (`Answers.read`), so a caller
+        # cannot audit the run against a different list than the agent saw.
+        "order": order,
         "snapshot_data": meta.get("_snapshot_data"),
         "target_root": target_root,
         # The overlay is seeded, so a correct no-edit run judges the existing
@@ -166,7 +180,15 @@ def stream_fix(model_id: str, prep_result: dict, *,
     validate the fixed bundle is written back to the record. Mirror of
     `worker.stream_agent`, scoped to this record's draft. `prep_result` carries
     `record_id` + `fixer_id`/`owner_scope` + BYOK config (`agent_cli`/`agent_env`),
-    stamped by the route's run_fn."""
+    stamped by the route's run_fn, and the `order` the prompt was built from
+    (`prepare_fix`) — the run's answers are read against it, so a prep
+    without one would run an agent whose answers nobody could match to
+    anything, and that is a programming error, not a state to tolerate."""
+    order = prep_result.get("order")
+    if order is None:
+        raise SpecBundleError(
+            f"a fix run on {model_id} was prepared without its work order; "
+            "build the prep with `prepare_fix`")
     run_key = run_key or model_id
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_id = _safe(model_id)
@@ -194,6 +216,10 @@ def stream_fix(model_id: str, prep_result: dict, *,
 
     record_id = prep_result.get("record_id")
     owner_scope = prep_result.get("owner_scope")
+    # Only the agent's own prose can answer the work order; tool echoes and
+    # runner notes are the run log. Same split the reviewer makes for its
+    # report — a work order item is answered by the run, not by its shell.
+    said: list[str] = []
 
     def _on_success(_key, log_file, started_at, pr) -> Optional[str]:
         # Deterministic gate + repair loop, identical to generate/refine: a fix
@@ -274,15 +300,24 @@ def stream_fix(model_id: str, prep_result: dict, *,
             repair_prompt_fn=_repair_prompt_fn(model_id),
             max_repair_rounds=_max_repair_rounds(),
         ):
-            if final_success is None and "done" in frame and frame.startswith("data: "):
+            if frame.startswith("data: "):
                 try:
                     evt = json.loads(frame[len("data: "):].strip())
                 except (ValueError, json.JSONDecodeError):
                     evt = None
-                if evt and evt.get("type") == "done":
+                if (evt and evt.get("type") == "log" and evt.get("text")
+                        and evt.get("author") == "agent"):
+                    said.append(str(evt["text"]))
+                if final_success is None and evt and evt.get("type") == "done":
                     final_success = bool(evt.get("success"))
             yield frame
     finally:
+        # What this run did with each item it was given. Read from the run's
+        # own words against the order the prompt showed: an item it applied
+        # or declined is settled, one it never mentioned is still
+        # outstanding (`work_order.Answers`), which is how a repair loop
+        # tells a round that moved from a round that did not.
+        prep_result["answers"] = Answers.read("\n\n".join(said), order)
         release(run_key)
         stamp = {**prep_result, "user_id": (
             prep_result.get("user_id")

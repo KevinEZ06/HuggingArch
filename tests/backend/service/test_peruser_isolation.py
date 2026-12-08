@@ -374,7 +374,7 @@ def test_refine_seeds_overlay_and_starts(host_credentials, client, user_token, t
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
     monkeypatch.setattr("backend.service.spec_generations.serving_generation",
                         lambda uid, mid: {"status": "generated", "spec_yaml": "name: foo\n", "new_component_yamls": []})
-    monkeypatch.setattr(S.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     captured = {}
     monkeypatch.setattr(S.spec_worker, "start_job",
                         lambda run_key, fn, **kw: captured.update(run_key=run_key, **kw))
@@ -410,7 +410,7 @@ def test_refine_job_carries_the_seed_bundle_to_publication(host_credentials, cli
             "spec_yaml": "match: {model_id: meta/Foo}\n",
             "new_component_yamls": [proposal.as_json()],
         })
-    monkeypatch.setattr(S.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     captured = {}
 
     def fake_prepare_refine_prompt(*_args, seed_bundle=None, **_kwargs):
@@ -453,7 +453,7 @@ def test_refine_peruser_off_takes_global_path(host_credentials, client, user_tok
     monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/claude")
     monkeypatch.setattr(S._auth, "is_admin", lambda uid: True)
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
-    monkeypatch.setattr(S.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr("backend.spec_worker.overlay.load_seed_spec_yaml",
                         lambda mid: "name: foo\n")
     captured = {}
@@ -515,7 +515,7 @@ def test_in_flight_generate_and_refine_use_different_overlay_roots(host_credenti
     monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/claude")
     monkeypatch.setattr(S._auth, "is_admin", lambda uid: True)
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
-    monkeypatch.setattr(S.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr("huggingface_hub.hf_hub_download",
                         lambda **k: (_ for _ in ()).throw(OSError("offline")))
     monkeypatch.setattr("backend.service.spec_generations.serving_generation",
@@ -547,7 +547,7 @@ def test_peruser_off_in_flight_generate_and_refine_use_different_overlay_roots(h
     monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/claude")
     monkeypatch.setattr(S._auth, "is_admin", lambda uid: True)
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
-    monkeypatch.setattr(S.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr("huggingface_hub.hf_hub_download",
                         lambda **k: (_ for _ in ()).throw(OSError("offline")))
     monkeypatch.setattr("backend.spec_worker.overlay.load_seed_spec_yaml",
@@ -576,7 +576,7 @@ def test_custom_in_flight_generate_and_refine_use_different_overlay_roots(host_c
     import backend.api.routes.spec as core
     monkeypatch.setattr(core.spec_worker, "get_agent_binary", lambda: "claude")
     monkeypatch.setattr("shutil.which", lambda _b: "/usr/bin/claude")
-    monkeypatch.setattr(core.spec_worker, "acquire", lambda k: "ok")
+    monkeypatch.setattr(core.spec_worker, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr(core, "_load_custom", lambda name: {"config": {}})
     monkeypatch.setattr("backend.spec_worker.overlay.load_seed_spec_yaml",
                         lambda mid: "match:\n  model_type: [toy]\n")

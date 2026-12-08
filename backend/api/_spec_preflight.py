@@ -28,6 +28,7 @@ from backend.arch.loader import SpecLoader
 from backend.arch.snapshots import load_config as load_snapshot_config
 from backend.hf.task_gate import unsupported_task_refusal
 from backend.spec_worker import overlay as _overlay
+from backend.spec_worker import run_claim
 from backend.custom_id import is_custom_id
 
 
@@ -161,17 +162,45 @@ def with_resumable(status: dict, model_id: str, kind: str, *,
     return {**status, "resumable": _overlay.has_resumable_draft(leaf)}
 
 
-def claim(run_key: str, model_id: str) -> Optional[dict]:
-    """Take the run lock for `run_key`; the refusal when another run holds
-    it or every slot is busy, None once it is this caller's."""
-    status = spec_worker.acquire(run_key)
-    if status == "duplicate":
-        return {"success": False, "status": "duplicate",
-                "message": f"Already analyzing {model_id}"}
-    if status == "overloaded":
-        return {"success": False, "status": "overloaded",
-                "message": "Too many concurrent tasks, please retry later"}
-    return None
+def claim(run_key: str, model_id: str, *, kind: str,
+          allowance) -> tuple:
+    """Claim a run keyed by MODEL (a generate, a refine, a describe):
+    `(the claim, None)` once it holds its key and has paid for it, or
+    `(None, the refusal to answer with)`.
+
+    "Take the key, make sure the run is still wanted, pay for it, and undo
+    both if it does not start" has one implementation
+    (`spec_worker.run_claim`, which every record's runs go through too), so
+    this is the adapter and nothing more: it supplies the two sentences
+    about a model-keyed run and translates the refusal into the older
+    envelope these routes reply in — `success: False`, and `duplicate` for
+    what a record's endpoints call `already_running`.
+
+    The claim itself is what the caller launches the run with
+    (`Claim.launch`) and what it gives back when its own preparation fails
+    (`Claim.give_back` — allocating the run's overlay, seeding the leaf the
+    agent edits), so the key, the run's name and the spend travel together
+    instead of being re-paired by each of five callers.
+
+    `allowance` is `run_claim.Allowance` or None when nothing counts this
+    caller's runs (a self-hosted run, an admin).
+
+    The older envelope has no field for the run's name, and these callers do
+    not need one: a refused generate is answered to the page that clicked
+    generate, and what it polls is this model's own key, which it already
+    has. A record's endpoints are the ones that have to be told, because one
+    record takes several kinds of run and which of them a repair means is
+    the backend's answer (`record_jobs.repair_offer`)."""
+    held, refused = run_claim.take_claim(
+        run_key, kind=kind, allowance=allowance,
+        running=f"Already analyzing {model_id}",
+        busy="Too many concurrent tasks, please retry later")
+    if held is not None:
+        return held, None
+    status = ("duplicate" if refused["status"] == "already_running"
+              else refused["status"])
+    return None, {"success": False, "status": status,
+                  "message": refused["message"]}
 
 
 def no_seed_refusal() -> JSONResponse:

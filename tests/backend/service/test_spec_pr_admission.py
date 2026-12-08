@@ -486,14 +486,32 @@ def test_a_legacy_branch_with_a_decision_on_it_is_refused(world):
     assert gh.branches[BRANCH] == legacy and admitter.runs == []
 
 
+def _unreadable(_rid):
+    raise reviews.ReviewsUnavailable("the reviews table answered 500")
+
+
 def test_a_review_store_that_cannot_be_read_does_not_move_the_branch(world, monkeypatch):
     gh, store, _admitter = world
     assert _done(_run(store))["success"]
     store.record["pr_url"] = gh.pull(BRANCH)["html_url"]
     head = gh.branches[BRANCH]
-    monkeypatch.setattr(reviews, "list_for_record", lambda _rid: [])  # a failed read reads as []
+    monkeypatch.setattr(reviews, "list_for_record", _unreadable)
     done = _done(_run(store, update=True))
     assert done["code"] == "branch_unproven" and gh.branches[BRANCH] == head
+
+
+def test_a_review_store_that_cannot_be_read_does_not_open_a_pull_request(
+        world, monkeypatch):
+    """Whether the PASS this run started from still stands is a question
+    about the reviews table. An unreadable table used to answer it with "no
+    newer review exists" — so a PASS that a later NO_PASS had overturned
+    could be pushed to GitHub, which is the one wrong answer here."""
+    gh, store, _admitter = world
+    monkeypatch.setattr(reviews, "list_for_record", _unreadable)
+    done = _done(_run(store))
+    assert done["success"] is False
+    assert "could not be read" in done["message"]
+    assert not gh.pulls
 
 
 def test_open_pr_refuses_a_branch_that_appears_while_it_runs(world):

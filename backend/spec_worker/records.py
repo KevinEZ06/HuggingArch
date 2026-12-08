@@ -48,7 +48,9 @@ from pathlib import Path
 from typing import Optional
 
 from backend import supabase_env
-from backend.spec_worker.outcome import MUTABLE, GenerationStatus, RecordOutcome
+from backend.spec_worker.outcome import (
+    MUTABLE, PENDING, GenerationStatus, RecordOutcome,
+)
 from backend.spec_worker.overlay import _atomic_write_text, _safe, run_overlay_owner
 
 logger = logging.getLogger(__name__)
@@ -296,9 +298,18 @@ def update_spec(
     snapshot_json: Optional[dict] = None,
 ) -> bool:
     """Replace a record's spec bundle IN PLACE — the agent-fix write-back.
-    True only when a record was really rewritten. As in the hosted PATCH, a
-    pending record is never matched (its fix lands by `promote_pending`) and
-    `user_id`, when given, scopes the write to that owner."""
+    True only when a record was really rewritten. As in the hosted PATCH, the
+    one status that is never matched is a pending one (its fix lands by
+    `promote_pending`), and `user_id`, when given, scopes the write to that
+    owner.
+
+    `MUTABLE` is deliberately NOT the rule here: that set says which row a
+    new generation may overwrite, and it leaves out `contributed` — a record
+    with an open pull request, which is exactly what Agent Fix repairs when
+    a reviewer asks for a change. Reading it here made a fix on such a
+    record run the agent and then fail to store the result on a
+    database-less deployment, while the hosted path stored it.
+    """
     hosted = _hosted()
     if hosted is not None:
         return hosted.update_spec(
@@ -310,7 +321,7 @@ def update_spec(
             standing = next(
                 (row for row in _iter_local() if row.get("id") == record_id),
                 None)
-            if standing is None or standing.get("status") not in MUTABLE:
+            if standing is None or standing.get("status") in PENDING:
                 return False
             if user_id and standing.get("user_id") != run_overlay_owner(user_id):
                 return False

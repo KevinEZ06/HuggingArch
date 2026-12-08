@@ -30,6 +30,7 @@ prompt builders also live here.
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import logging
@@ -212,8 +213,19 @@ _rpc_locks: dict = {}
 # the same critical section that records a reservation, so every admission
 # either lands before the drain (and is waited on) or is refused.
 _draining = False
-# run_key → True while start_job's thread has not finished (its finally
-# persists the verdict after the reservation is already released).
+# run_key → True while a run of that key is still going in THIS process.
+# Written by `start_job` (its finally persists the verdict after the
+# reservation is already released) and by `nested_run_row` (a repair
+# campaign's rounds, which run under the campaign's job and so have no
+# `_jobs` entry of their own). Read by `in_flight` and by
+# `_interpret_persisted_running` — one table, so a live run cannot look
+# finished to one reader and running to another.
+#
+# The value is what a reader has to SAY about the run: `{"model_id", "kind",
+# "started_at", "log_id"}`. A job of its own has them in `_jobs`; a round
+# has them nowhere else, so `in_flight` used to describe it by its key and
+# call it "admitting" — in a restart report a person reads — and a restart
+# could not finish the row the round was still writing.
 _job_threads: dict = {}
 
 
@@ -233,11 +245,22 @@ def _rpc_lock_for(model_id: str) -> threading.Lock:
 
 
 class _RunContext(threading.local):
-    """Per-thread: the reservation epoch each key's job was started under.
-    Empty on every thread that is not a job thread."""
+    """Per-thread: the reservation epoch each key's job was started under,
+    and whether this thread is a job at all. Empty / False on every thread
+    that is not a job thread.
+
+    `in_job` is what lets `acquire` bind a key the thread takes WHILE it runs
+    (a repair campaign's rounds take the fix and review keys from inside the
+    campaign's own thread). Without it those keys had no epoch here, and
+    `owns` answers True for a key it knows nothing about — so a round could
+    release, and kill, a key a later owner had taken. A request thread must
+    NOT bind: it hands its key to `start_job`, which binds it on the job
+    thread, and a binding left behind on a pooled request thread would make
+    a later request think it owns a key it never took."""
 
     def __init__(self) -> None:
         self.epochs: dict = {}
+        self.in_job: bool = False
 
 
 _run_ctx = _RunContext()
@@ -321,6 +344,11 @@ def _process_start_ns() -> int:
 _BOOT_ID = f"{os.getpid()}:{_process_start_ns()}"
 
 INTERRUPTED_MESSAGE = "Interrupted by a server restart. You can retry."
+#: A run that stopped without reporting an ending (no `done`) ended as a
+#: failure, whether it is its own job (`start_job`) or a round inside a
+#: campaign's (`nested_run_row`): `success: null` is a run that DID end and
+#: left something outstanding, so it cannot also mean "never said".
+ENDED_WITHOUT_RESULT = "Ended without result"
 
 # Migration 0034 adds v2 lock RPCs and keeps the 0009 signatures. Production
 # may run this code before 0034 is applied: probe v2 once, cache the result,
@@ -589,7 +617,7 @@ def _cross_vm_release(model_id: str) -> None:
         _remember_lock_mode("v2")
 
 
-def acquire(model_id: str) -> str:
+def acquire(model_id: str, *, agent: bool = True) -> str:
     """Acquire per-model lock. Returns:
         'ok'         — caller holds the lock
         'duplicate'  — same model_id already being generated elsewhere
@@ -599,8 +627,16 @@ def acquire(model_id: str) -> str:
     The semaphore is checked first because it's cheap and returns the
     most actionable error; the DB hit only happens when we know we
     have a slot.
+
+    `agent=False` takes the mutex WITHOUT a semaphore slot: the caller
+    reserves the key (so a second run on it is still `duplicate`) but runs no
+    agent of its own. A repair campaign is the case — it holds its key for
+    the whole campaign while its rounds take the fix and review keys, each
+    with a slot of its own. Taking a slot for the campaign too would spend
+    two of a VM's three on one record, one of them on a thread that only
+    waits.
     """
-    if not semaphore.acquire(blocking=False):
+    if agent and not semaphore.acquire(blocking=False):
         return "overloaded"
 
     # Local reservation first, atomically, in BOTH modes. The cross-VM lock
@@ -621,14 +657,16 @@ def acquire(model_id: str) -> str:
     reclaimed = None
     with _locks_lock:
         if _draining:
-            semaphore.release()
+            if agent:
+                semaphore.release()
             raise ServerDraining()
         held_since = _model_locks.get(model_id)
         if held_since is not None and time.monotonic() - held_since > _LOCK_TTL_SECONDS:
             del _model_locks[model_id]
             reclaimed = (_model_procs.pop(model_id, None), _slot_held.pop(model_id, False))
         if model_id in _model_locks:
-            semaphore.release()
+            if agent:
+                semaphore.release()
             return "duplicate"
         _model_locks[model_id] = time.monotonic()
         _lock_epoch[model_id] = next(_epoch_counter)
@@ -655,7 +693,8 @@ def acquire(model_id: str) -> str:
             with _locks_lock:
                 _model_locks.pop(model_id, None)
                 _lock_epoch.pop(model_id, None)
-            semaphore.release()
+            if agent:
+                semaphore.release()
 
         try:
             with _rpc_lock_for(model_id):
@@ -672,8 +711,15 @@ def acquire(model_id: str) -> str:
             # RPC failure → let the caller retry; held elsewhere → duplicate.
             return "overloaded" if row is None else "duplicate"
 
+    # `_slot_held` is what `release` gives a slot back for, so a
+    # reservation-only acquire must not set it.
     with _locks_lock:
-        _slot_held[model_id] = True
+        if agent:
+            _slot_held[model_id] = True
+        if _run_ctx.in_job:
+            # A job taking a further key mid-run owns it under the epoch it
+            # was taken at, exactly as `start_job` ties a job to its own key.
+            _run_ctx.epochs[model_id] = _lock_epoch.get(model_id)
     return "ok"
 
 
@@ -720,6 +766,10 @@ def release(model_id: str) -> None:
             _model_locks.pop(model_id, None)
             _lock_epoch.pop(model_id, None)
             held = _slot_held.pop(model_id, False)
+            # A job that releases a key it took mid-run stops owning it: the
+            # binding must go, or a later `owns` compares against an epoch
+            # that is no longer anybody's.
+            _run_ctx.epochs.pop(model_id, None)
         # Everything local is settled before the DB is told, so an RPC that
         # raises (a body that is not JSON) cannot leave the agent running or
         # the slot taken.
@@ -743,12 +793,17 @@ def release(model_id: str) -> None:
 
 def stop(model_id: str) -> bool:
     """Kill a running spec worker for a run_key. Returns True if a live
-    subprocess was killed or a running job was marked interrupted
-    (prep can sit with no proc yet)."""
+    subprocess was killed or a running run was marked interrupted
+    (prep can sit with no proc yet).
+
+    "A run of this key is going here" is `_job_threads` — the one table, so
+    that a run with no `_jobs` entry of its own (a repair campaign's round,
+    which runs under the campaign's job) can still be stopped while it is
+    preparing, before it has a subprocess to kill. Reading `_jobs` alone
+    answered False for such a round and left its key held."""
     with _locks_lock:
         proc = _model_procs.get(model_id)
-        job = _jobs.get(model_id)
-        running = job is not None and job.get("state") == "running"
+        running = model_id in _job_threads
     killed = False
     if proc and proc.poll() is None:
         proc.kill()
@@ -937,9 +992,15 @@ def recover_on_boot() -> None:
 
 
 def interrupt_on_shutdown() -> None:
-    """SIGTERM / lifespan: persist interrupted, release locks, kill agents."""
+    """SIGTERM / lifespan: persist interrupted, release locks, kill agents.
+
+    Every run going in this process (`_job_threads`), not only the ones with
+    a job of their own: a campaign's round holds its own key and writes its
+    own durability row, and a restart that released the campaign's key but
+    not the round's left the round's row saying "running" with nothing
+    running it."""
     with _locks_lock:
-        keys = [k for k, j in _jobs.items() if j.get("state") == "running"]
+        keys = list(_job_threads)
     for key in keys:
         _mark_interrupted(key)
         try:
@@ -953,8 +1014,16 @@ def interrupt_on_shutdown() -> None:
 
 
 def running_job_count() -> int:
+    """How many runs are in flight in this process, for the health endpoint
+    (`spec_jobs_running`) — read from the one table that answers that
+    question (`_job_threads`, the same one `stop` and a restart read).
+
+    Runs in flight, NOT agents running: a repair campaign is one run in
+    flight that spawns no agent of its own plus, at any moment, one round
+    that does, so it counts as two. "How many agent permits are in use" is
+    the semaphore's answer, and nobody asks it here."""
     with _locks_lock:
-        return sum(1 for j in _jobs.values() if j.get("state") == "running")
+        return len(_job_threads)
 
 
 def set_draining(on: bool) -> None:
@@ -975,12 +1044,15 @@ def in_flight() -> list[dict]:
                       | {k for k, j in _jobs.items() if j.get("state") == "running"})
         out = []
         for key in keys:
-            job = _jobs.get(key) or {}
-            started = job.get("started_at")
+            # A job's own row, else what the thread table says about a run
+            # that has no job of its own (a campaign's round), else a key
+            # that is only reserved — nothing is running under it yet.
+            told = _jobs.get(key) or _job_threads.get(key) or {}
+            started = told.get("started_at")
             out.append({
                 "run_key": key,
-                "model_id": job.get("model_id", key),
-                "kind": job.get("kind", "admitting"),
+                "model_id": told.get("model_id") or key,
+                "kind": told.get("kind") or "admitting",
                 "running_s": round(now - started) if started else 0,
             })
         return out
@@ -992,19 +1064,40 @@ def drain_state() -> dict:
     return {"draining": draining, "in_flight": in_flight()}
 
 
-def _mark_interrupted(run_key: str) -> None:
-    row_id = None
+def interrupted_already(run_key: str) -> bool:
+    """Whether this run of `run_key` was already marked interrupted
+    (`_mark_interrupted`) — the one question a run's finally has to ask
+    before it writes its own outcome.
+
+    `interrupted` is terminal: a shutdown says the run did not finish, and
+    the run's own unwinding must not overwrite that with "done". Both kinds
+    of run ask it here, so there is one sentence to change if the rule
+    changes. A run with no job of its own (a campaign's round) had no way to
+    ask at all — its finally wrote "done, outcome unknown" over a row a
+    restart had just marked interrupted — and a job's own finally had its
+    answer in its in-memory dict, which it copies into `_job_store` one
+    line above asking. So for a job this reads back its own copy; what it
+    buys is that the rule itself is written once."""
     with _locks_lock:
+        return (_job_store.get(run_key) or {}).get("state") == "interrupted"
+
+
+def _mark_interrupted(run_key: str) -> None:
+    with _locks_lock:
+        # The row this run is writing: its job's, or — for a run with no job
+        # of its own (a campaign's round) — the one `nested_run_row` began.
+        row_id = (_job_threads.get(run_key) or {}).get("log_id")
         job = _jobs.get(run_key)
         if job is not None and job.get("state") == "running":
             job["state"] = "interrupted"
+            job["ended"] = True
             job["success"] = False
             job["message"] = INTERRUPTED_MESSAGE
             job["finished_at"] = time.time()
             job["events"].append({
                 "type": "done", "success": False, "message": INTERRUPTED_MESSAGE,
             })
-            row_id = job.get("log_id")
+            row_id = job.get("log_id") or row_id
         _job_store[run_key] = {
             "state": "interrupted",
             "success": False,
@@ -1049,6 +1142,78 @@ def _agent_model_id(cli: Optional[str], env: Optional[dict] = None) -> Optional[
     return (env or {}).get(var) or os.environ.get(var)
 
 
+@contextlib.contextmanager
+def nested_run_row(run_key: str, *, model_id: str, user_id: Optional[str],
+                   kind: str, outcome: dict):
+    """A durability row of its own for a run that is not its own job.
+
+    A repair campaign's rounds are the case: the fix and the review each run
+    under the campaign's job, and a run's transcript goes onto the row its
+    job began (`spec_generation_logs.bind_run_row`). Without a row of its
+    own, both runs of a round write onto the campaign's row and the review's
+    transcript replaces the fix's — the log a person opens to see what the
+    fix actually did. So each run begins one, binds it while it runs, and
+    hands the binding back afterwards.
+
+    `outcome` is the caller's dict, read on the way out: `success` (absent
+    when the run reported no ending — dropped by its campaign, or raised —
+    which ends the row as a failure, the rule `start_job` keeps),
+    `message`, and the machine-readable fields a failure carries
+    (`error_kind`, `engine_gaps`) as the run reported them, so the row
+    carries that run's own verdict rather than the campaign's — and so a
+    round that failed on a missing op or an engine gap says which, the same
+    way a clicked run's row does.
+    """
+    from backend.service import spec_generation_logs as _logs
+    outer = _logs.bound_run_row()
+    row_id = _persist_begin(run_key, model_id=model_id, user_id=user_id,
+                            kind=kind)
+    _logs.bind_run_row(row_id)
+    with _locks_lock:
+        # The same two tables `start_job` writes: "a run of this key is still
+        # going in this process", plus what a reader has to say about it. A
+        # nested run has no `_jobs` entry, so without being in here its live
+        # row reads as "same machine, nobody running it" and a status poll
+        # marks the row it is still writing
+        # (`_interpret_persisted_running`).
+        _job_threads[run_key] = {"model_id": model_id, "kind": kind,
+                                 "started_at": time.time(), "log_id": row_id}
+        # Whatever the last run of this key ended as is not this run's
+        # outcome: dropped here so "was THIS run interrupted"
+        # (`interrupted_already`) cannot read an older run's answer.
+        _job_store.pop(run_key, None)
+    try:
+        yield row_id
+    finally:
+        killed = interrupted_already(run_key)
+        with _locks_lock:
+            _job_threads.pop(run_key, None)
+        _logs.bind_run_row(outer)
+        if not killed:
+            # A shutdown already said this run did not finish, and its row
+            # says so; unwinding past this point is that shutdown, not an
+            # outcome (`interrupted_already`).
+            ended = "success" in outcome
+            _persist_finish(run_key,
+                            success=outcome["success"] if ended else False,
+                            message=(str(outcome.get("message") or "") if ended
+                                     else ENDED_WITHOUT_RESULT),
+                            row_id=row_id,
+                            error_kind=outcome.get("error_kind"),
+                            engine_gaps=outcome.get("engine_gaps"))
+
+
+def _forget_job(run_key: str) -> None:
+    """Drop the in-memory rows `start_job` wrote for a run that then did not
+    start at all. Without this a run that never ran counted towards
+    `running_job_count()` for the life of the process and answered every
+    status poll with "running"."""
+    with _locks_lock:
+        _jobs.pop(run_key, None)
+        _job_threads.pop(run_key, None)
+        _job_store.pop(run_key, None)
+
+
 def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
               user_id: Optional[str] = None, kind: str = "generate",
               agent_cli: Optional[str] = None,
@@ -1069,6 +1234,15 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
     job = {
         "state": "running",
         "events": [],
+        # Whether a verdict has arrived at all, and what it is: two facts,
+        # two fields. `success` is three-valued — a run can finish having
+        # done its work (True), having broken (False), or having run and
+        # left something outstanding (None, a repair campaign's usual
+        # ending). So "no verdict yet" cannot be `success is None` as well;
+        # with one slot for both, the third answer had to be flattened on
+        # arrival and every "ran, but something is still outstanding" came
+        # out of the table as a failure.
+        "ended": False,
         "success": None,
         "message": "",
         "usage": None,
@@ -1082,18 +1256,28 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
     }
     with _locks_lock:
         _jobs[run_key] = job
-        _job_threads[run_key] = True
+        _job_threads[run_key] = job
         _job_store[run_key] = {"state": "running", "success": None, "message": ""}
         epoch = _lock_epoch.get(run_key)
-    job["log_id"] = _persist_begin(
-        run_key, model_id=domain_model, user_id=user_id, kind=kind,
-    )
+    try:
+        job["log_id"] = _persist_begin(
+            run_key, model_id=domain_model, user_id=user_id, kind=kind,
+        )
+    except BaseException:
+        # The three tables that now say a run of this key is going are this
+        # function's own writes, so taking them back is this function's job:
+        # a caller cannot reach into them, and the one that tried would be
+        # keeping its own copy of this module's bookkeeping. Its own undo is
+        # the key and what the run was paid for (`run_claim.Claim.give_back`).
+        _forget_job(run_key)
+        raise
 
     def _run():
         # Tie this job thread to the reservation it was started under (see
         # owns()): if that reservation is later reclaimed, this thread's
         # spawns and releases stop acting for the key.
         _run_ctx.epochs = {run_key: epoch}
+        _run_ctx.in_job = True
         # The run's transcript goes onto the row this run began, not onto
         # whichever row of the key is newest when the upload lands.
         from backend.service import spec_generation_logs as _logs
@@ -1122,7 +1306,9 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
                     # A late transcript after interrupt must not flip the
                     # terminal verdict: interrupted is always success=false.
                     elif etype == "done" and job.get("state") != "interrupted":
-                        job["success"] = bool(evt.get("success"))
+                        job["ended"] = True
+                        said = evt.get("success")
+                        job["success"] = None if said is None else bool(said)
                         job["message"] = evt.get("message", "")
                         # The verdict's machine fields reach the log row.
                         job["terminal"] = _terminal(evt)
@@ -1134,7 +1320,8 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
                 job["events"].append(_scrub(
                     {"type": "done", "success": False, "message": f"Job crashed: {e}"}
                 ))
-                if job.get("state") != "interrupted" and job["success"] is None:
+                if job.get("state") != "interrupted" and not job["ended"]:
+                    job["ended"] = True
                     job["success"] = False
                     job["message"] = f"Job crashed: {scrub_paths(str(e))}"
         finally:
@@ -1143,11 +1330,12 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
                     job["success"] = False
                     job["message"] = job["message"] or INTERRUPTED_MESSAGE
                 else:
-                    if job["success"] is None:
+                    if not job["ended"]:
                         # Generator ended without a terminal `done` — treat as
                         # failure so the poller resolves instead of hanging.
+                        job["ended"] = True
                         job["success"] = False
-                        job["message"] = job["message"] or "Ended without result"
+                        job["message"] = job["message"] or ENDED_WITHOUT_RESULT
                     job["state"] = "done"
                     job["finished_at"] = time.time()
                 _job_store[run_key] = {
@@ -1156,7 +1344,7 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
                     "message": job["message"],
                     **job.get("terminal", {}),
                 }
-            if job["state"] != "interrupted":
+            if not interrupted_already(run_key):
                 _persist_finish(
                     run_key, success=job["success"], message=job["message"] or "",
                     state="done", row_id=job.get("log_id"),
@@ -1173,7 +1361,16 @@ def start_job(run_key: str, run_fn, *, model_id: Optional[str] = None,
                 with _locks_lock:
                     _job_threads.pop(run_key, None)
 
-    threading.Thread(target=_run, daemon=True).start()
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except BaseException:
+        # Same undo, plus the row this run began: nothing will ever finish
+        # it, and a row left saying "running" is read as a run that is still
+        # going (`_interpret_persisted_running`).
+        _forget_job(run_key)
+        _persist_finish(run_key, success=False, row_id=job.get("log_id"),
+                        message="This run could not be started.")
+        raise
 
 
 def _cache_terminal(run_key: str, *, state: str, success, message: str,
@@ -1185,14 +1382,24 @@ def _cache_terminal(run_key: str, *, state: str, success, message: str,
     return stored
 
 
-def _interpret_persisted_running(row: dict) -> str:
+def _interpret_persisted_running(run_key: str, row: dict) -> str:
     """How a persisted `running` row looks on *this* process.
 
-    Same machine + this boot: `_jobs` already missed, so we are not running
-    it → interrupted. Same machine + holder dead → interrupted. Same machine
-    + another live process, or another machine → running. Never invent
+    Same machine + this boot and this process is not running it →
+    interrupted. Same machine + holder dead → interrupted. Same machine +
+    another live process, or another machine → running. Never invent
     interrupted for a live remote owner.
+
+    "`_jobs` already missed" is not the whole of "we are not running it": a
+    run can be live here without being its own job — a repair campaign's
+    rounds, which are in `_job_threads` (the one table that answers "a run
+    of this key is still going in this process") without a `_jobs` entry of
+    their own. Reading one of those as interrupted would mark the very row
+    the round is writing to.
     """
+    with _locks_lock:
+        if run_key in _job_threads:
+            return "running"
     held_host = row.get("host_id") or ""
     held_boot = row.get("boot_id") or ""
     if held_host == _host_id() and held_boot == boot_id():
@@ -1261,7 +1468,7 @@ def job_status(run_key: str, cursor: int = 0) -> dict:
             **_terminal(persist),
         )
     elif persist and persist.get("state") == "running":
-        interpreted = _interpret_persisted_running(persist)
+        interpreted = _interpret_persisted_running(run_key, persist)
         if interpreted == "interrupted":
             _persist_interrupt_row(persist)
             stored = _cache_terminal(

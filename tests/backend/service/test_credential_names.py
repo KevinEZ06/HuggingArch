@@ -195,7 +195,7 @@ def test_an_admin_with_several_undefaulted_credentials_is_refused_not_given_host
     mock_admins_yes(httpx_mock, "admin-uuid-1")
     monkeypatch.setattr(_gens, "get", lambda rid: {"id": rid, "model_id": "m", "user_id": "u"})
     monkeypatch.setattr("backend.service.routes.admin.superseded_by", lambda rec: None)
-    monkeypatch.setattr(_sw, "acquire", lambda k: pytest.fail("the review started"))
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: pytest.fail("the review started"))
     httpx_mock.add_response(method="GET", url=_URL, json=[
         _row(name="work", is_default=False), _row(name="home", is_default=False)])
     httpx_mock.add_response(method="GET", url=_PURL, json=[{"agent_task_routing": {}}])
@@ -322,7 +322,7 @@ def test_an_admin_whose_credentials_cannot_be_read_is_refused_not_given_host_key
     mock_admins_yes(httpx_mock, "admin-uuid-1")
     monkeypatch.setattr(_gens, "get", lambda rid: {"id": rid, "model_id": "m", "user_id": "u"})
     monkeypatch.setattr("backend.service.routes.admin.superseded_by", lambda rec: None)
-    monkeypatch.setattr(_sw, "acquire", lambda k: pytest.fail("the review started"))
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: pytest.fail("the review started"))
     httpx_mock.add_response(method="GET", url=_URL, status_code=503, text="down")
     r = client.post("/api/admin/spec-generations/rec-1/review", headers=_auth(admin_token))
     assert r.json()["status"] == "credentials_unavailable"

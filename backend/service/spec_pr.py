@@ -196,7 +196,14 @@ class SpecPRJob:
         """Why the PASS this run started from no longer stands, or None:
         a newer review (by created_at, then id), or the record's bundle
         changed since it was judged."""
-        rows = _reviews.list_for_record(self.record["id"])
+        try:
+            rows = _reviews.list_for_record(self.record["id"])
+        except _reviews.ReviewsUnavailable as e:
+            # Nothing shows this PASS still stands, which is the answer that
+            # stops the run: an unreadable table used to read as "no newer
+            # review exists", so a PASS a later NO_PASS had overturned could
+            # be pushed to GitHub.
+            return f"the record's reviews could not be read ({e})"
         newer = _reviews.newer_than(rows, self.review["id"])
         if newer:
             return f"a newer review ({newer[0].get('verdict')}) was written"
@@ -229,7 +236,15 @@ class SpecPRJob:
         head = _github.branch_head(self.branch)
         if head is None:
             return None, None
-        recorded = _reviews.latest_pr_report(_reviews.list_for_record(self.record["id"]))
+        try:
+            rows = _reviews.list_for_record(self.record["id"])
+        except _reviews.ReviewsUnavailable as e:
+            # "a store that could not be read" — the case this refusal was
+            # written for, now said by the store itself.
+            raise BranchUnproven(
+                f"{self.branch} exists at {head[:12]}, and the record's "
+                f"reviews could not be read ({e})") from None
+        recorded = _reviews.latest_pr_report(rows)
         bot_head = ((recorded or {}).get("pr") or {}).get("head_sha")
         if bot_head is None:
             raise BranchUnproven(

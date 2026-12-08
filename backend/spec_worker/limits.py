@@ -51,6 +51,11 @@ VALIDATE_TIMEOUT_KNOB = "HA_SPEC_VALIDATE_TIMEOUT_SECONDS"
 OP_CONTINUE_TIMEOUT_KNOB = "HA_SPEC_OP_CONTINUE_SECONDS"
 ROUND_TIMEOUT_KNOB = "HA_SPEC_ROUND_TIMEOUT_SECONDS"
 REPAIR_ROUNDS_KNOB = "HA_SPEC_REPAIR_ROUNDS"
+#: How many fix+review rounds ONE repair campaign may spend
+#: (`campaign.run`). A different budget from `REPAIR_ROUNDS_KNOB`, which
+#: counts the verdict-gate retries INSIDE one agent run: a campaign round is
+#: a whole fix run plus the review that checks it.
+CAMPAIGN_ROUNDS_KNOB = "HA_SPEC_CAMPAIGN_ROUNDS"
 FAILOVER_KNOB = "HA_SPEC_AGENT_FAILOVER"
 
 
@@ -138,20 +143,61 @@ def review_budget_sec(source_bytes: int, n_components: int, *,
     return int(min(max(estimate, floor), max(ceiling, floor)))
 
 
+def max_campaign_rounds() -> int:
+    """Rounds one repair campaign may spend: a fix run plus the review that
+    checks it, twice over by default, because the common case is "the fix
+    took" or "the fix answered what it could not take" and a third round
+    almost always means the loop is not converging. A campaign stops earlier
+    on its own terms (nothing left to repair, a round that moved nothing);
+    this is the backstop, and every round is real token spend on the actor's
+    own key.
+
+    Read like its twin `max_repair_rounds` (a function, not an import-time
+    constant, so the knob takes effect without a restart and a typo names
+    itself instead of killing the process at import)."""
+    raw = os.environ.get(CAMPAIGN_ROUNDS_KNOB)
+    if raw is None or raw == "":
+        return 2
+    try:
+        return max(1, int(raw))
+    except ValueError as e:
+        raise ValueError(
+            f"{CAMPAIGN_ROUNDS_KNOB} must be an integer, got {raw!r}") from e
+
+
 def rounds_hold_sec(round_budget: int, repair_rounds: int) -> int:
     """The longest a run of rounds can run: `1 + repair_rounds` rounds, each
     at its full budget."""
     return round_budget * (1 + max(0, repair_rounds))
 
 
+def campaign_hold_sec(fix: int, review: int, rounds: int) -> int:
+    """The longest a repair campaign holds its own key: every round's fix at
+    its overall deadline plus the review that checks it. The campaign runs no
+    agent itself, but it keeps the key reserved across all of them, so it —
+    not a single run — is what the lock TTL must cover."""
+    return max(0, rounds) * (fix + review)
+
+
 def lock_hold_budget_sec(generate: int, fix: int, review: int,
                          op_continue: int, *, round_budget: int = 0,
-                         repair_rounds: int = 0) -> int:
-    """Seconds the lock must cover the agent itself — the longest holder: a
-    generate / fix at its overall deadline, or its rounds at their full
-    budgets, review, op-continue."""
+                         repair_rounds: int = 0,
+                         campaign_rounds: int = 0) -> int:
+    """Seconds the lock must cover its longest holder: a generate / fix at
+    its overall deadline, or its rounds at their full budgets, review,
+    op-continue, or a repair campaign across all of its rounds.
+
+    A campaign is now the longest of these (two rounds of a fix at its hard
+    cap plus a review at its ceiling), which is why the TTL is what it is.
+    The cost is paid by the reclaim path: a key some dead process never
+    released self-heals after this TTL rather than after one run's budget.
+    It is the right trade here — a campaign reclaimed WHILE IT RUNS would
+    let a second campaign write the same record — and the common case of a
+    dead holder does not wait for it (`lock_holder_is_local_and_dead`
+    releases a key whose holder is this host and gone)."""
     return max(generate, fix, review, op_continue,
-               rounds_hold_sec(round_budget, repair_rounds))
+               rounds_hold_sec(round_budget, repair_rounds),
+               campaign_hold_sec(fix, review, campaign_rounds))
 
 
 def default_lock_ttl_sec(
@@ -162,13 +208,17 @@ def default_lock_ttl_sec(
         validate: int = VALIDATE_SEC,
         grace: int = LOCK_GRACE_SEC,
         round_budget: int = ROUND_BUDGET_SEC,
-        repair_rounds: Optional[int] = None) -> int:
+        repair_rounds: Optional[int] = None,
+        campaign_rounds: Optional[int] = None) -> int:
     """Lock TTL = longest holder + verdict subprocess + metadata/publish grace."""
     if repair_rounds is None:
         repair_rounds = max_repair_rounds()
+    if campaign_rounds is None:
+        campaign_rounds = max_campaign_rounds()
     return lock_hold_budget_sec(
         generate, fix, review, op_continue, round_budget=round_budget,
-        repair_rounds=repair_rounds) + validate + grace
+        repair_rounds=repair_rounds,
+        campaign_rounds=campaign_rounds) + validate + grace
 
 
 def resolve_lock_ttl_sec(
@@ -180,12 +230,13 @@ def resolve_lock_ttl_sec(
         validate: int = VALIDATE_SEC,
         grace: int = LOCK_GRACE_SEC,
         round_budget: int = ROUND_BUDGET_SEC,
-        repair_rounds: Optional[int] = None) -> int:
+        repair_rounds: Optional[int] = None,
+        campaign_rounds: Optional[int] = None) -> int:
     """Floor an explicit TTL at the budget the lock must actually cover."""
     required = default_lock_ttl_sec(
         generate=generate, fix=fix, review=review, op_continue=op_continue,
         validate=validate, grace=grace, round_budget=round_budget,
-        repair_rounds=repair_rounds)
+        repair_rounds=repair_rounds, campaign_rounds=campaign_rounds)
     if requested is None:
         raw = os.environ.get(LOCK_TTL_KNOB)
         if raw is None or raw == "":

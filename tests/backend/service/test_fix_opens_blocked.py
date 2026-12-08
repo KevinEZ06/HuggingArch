@@ -16,6 +16,8 @@ from backend.arch.spec_migrate import SCHEMA_ERROR
 from backend.service import agent_credentials as _creds
 from backend.service import spec_generation_reviews as _reviews
 from backend.service import spec_generations as _gens
+from backend.spec_worker import work_order
+from backend.spec_worker.work_order import Origin
 from backend.spec_worker.bundle import (
     BlockedBundle,
     FormalComponent,
@@ -104,7 +106,7 @@ def _formal(monkeypatch):
 def jobs(monkeypatch):
     """Capture the job instead of running it; the agent never starts."""
     started = []
-    monkeypatch.setattr(_sw, "acquire", lambda k: "ok")
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr(_sw, "release", lambda k: None)
     monkeypatch.setattr(_sw, "start_job", lambda k, fn, **kw: started.append(fn))
     monkeypatch.setattr(_creds, "resolve_env",
@@ -117,10 +119,8 @@ def prep(monkeypatch):
     """A fake prepare_fix that records what Fix was seeded with."""
     seen = {}
 
-    def fake_prepare_fix(model_id, *, record_id, fixer_id, bundle,
-                         review_report="", work_order=()):
-        seen.update(bundle=bundle, review_report=review_report,
-                    work_order=list(work_order))
+    def fake_prepare_fix(model_id, *, record_id, fixer_id, bundle, order):
+        seen.update(bundle=bundle, order=order)
         return {}
     monkeypatch.setattr(_sw, "prepare_fix", fake_prepare_fix)
     monkeypatch.setattr(_sw, "stream_fix", lambda *a, **k: iter(()))
@@ -164,7 +164,7 @@ def test_fix_opens_a_namesake_draft_record_without_a_review(
     assert [f.body for f in bundle.serving_files] == [DRAFT]
     assert len(bundle.errors) == 1
     assert "conflicts with the different formal component" in bundle.errors[0]
-    assert prep["review_report"] == ""
+    assert not prep["order"].review_report()
     assert any("refusal(s) as the work order" in (e.get("text") or "")
                for e in events)
 
@@ -182,7 +182,7 @@ def test_fix_opens_a_declaration_needed_record_as_saved(
     assert bundle.spec_yaml == DECLARATION["spec_yaml"]
     assert "# the author's citation comment" in bundle.spec_yaml
     assert any("omits `inputs:`" in e for e in bundle.errors)
-    assert prep["review_report"] == NO_PASS[0]["report"]
+    assert prep["order"].review_report() == NO_PASS[0]["report"]
 
 
 def test_fix_on_declaration_needed_record_needs_no_review(
@@ -193,33 +193,33 @@ def test_fix_on_declaration_needed_record_needs_no_review(
     assert isinstance(prep["bundle"], BlockedBundle)
 
 
-def test_fix_on_retired_syntax_keeps_the_review_precondition(
+def test_fix_on_retired_syntax_is_refused_before_a_run_is_spent(
         client, user_token, monkeypatch, jobs, prep):
-    """Unrepairable: no review → no Fix, as before."""
-    r = _post_fix(client, user_token, monkeypatch, _record(RETIRED), [])
-    assert r.json()["status"] == "no_review"
-    assert jobs == [] and prep == {}
+    """A record whose saved spec cannot be opened at all (retired syntax, so
+    its refusal is not one an agent can repair) is not a record a repair can
+    work on — whatever else names a defect in it.
+
+    It used to depend on what else did: with no review, "nothing names a
+    defect"; with a NO_PASS review, a fix run that started, spent one of the
+    person's agent runs and failed in prep with `spec_invalid`. Both now
+    answer with the refusal itself, before anything starts."""
+    for reviews in ([], NO_PASS):
+        r = _post_fix(client, user_token, monkeypatch, _record(RETIRED), reviews)
+        body = r.json()
+        assert body["status"] == "not_repairable"
+        assert "cannot be opened at all" in body["message"]
+        assert jobs == [] and prep == {}
 
 
-def test_fix_on_retired_syntax_with_no_pass_fails_prep_as_before(
+def test_fix_on_a_loadable_record_with_nothing_named_is_refused(
         client, user_token, monkeypatch, jobs, prep):
-    r = _post_fix(client, user_token, monkeypatch, _record(RETIRED), NO_PASS)
-    assert r.json()["status"] == "started"
-    done = list(jobs[-1]())[-1]
-    assert done["success"] is False
-    assert done["error_kind"] == "spec_invalid"
-    assert done["fixable"] is False
-    assert "Agent Fix" not in done["message"]
-    assert prep == {}
-
-
-def test_fix_on_a_loadable_record_keeps_the_review_precondition(
-        client, user_token, monkeypatch, jobs, prep):
+    """A spec that loads, with no review and no PR: nothing names a defect,
+    so an agent is not turned loose on it."""
     r = _post_fix(client, user_token, monkeypatch, _record(LOADABLE), [])
-    assert r.json()["status"] == "no_review"
+    assert r.json()["status"] == "no_work_order"
     r = _post_fix(client, user_token, monkeypatch, _record(LOADABLE),
                   [{"verdict": "pass", "report": ""}])
-    assert r.json()["status"] == "no_review"
+    assert r.json()["status"] == "no_work_order"
     assert jobs == []
 
 
@@ -255,13 +255,26 @@ def test_review_of_a_declaration_record_reports_a_fixable_error(
     assert done["message"] == SCHEMA_ERROR
 
 
-def test_review_of_a_retired_syntax_record_is_not_fixable(
+def test_review_of_a_retired_syntax_record_is_refused_before_a_run_is_spent(
         client, user_token, monkeypatch, jobs, prep):
-    done = _review_done(client, user_token, monkeypatch, _record(RETIRED), jobs)
-    assert done["error_kind"] == "spec_invalid"
-    assert done["fixable"] is False
-    assert "Regenerate it from the Inspector" in done["message"]
-    assert "Agent Fix" not in done["message"]
+    """The same fact Agent Fix refuses on, asked by the same reader
+    (`record_jobs.why_unopenable`): a saved spec that cannot be opened at all
+    leaves a review nothing to judge.
+
+    It used to start: the review took the record's key, spent one of the
+    person's agent runs, opened the same bundle in its prep and came back
+    with this same sentence — while the one button the page offered next
+    (Agent Fix) refused on the fact before starting anything."""
+    monkeypatch.setattr(_gens, "get", lambda rid: _record(RETIRED))
+    r = client.post("/api/account/generations/rec-1/review",
+                    headers=_auth(user_token))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "not_repairable"
+    assert "cannot be opened at all" in body["message"]
+    assert jobs == []
+    # and it cost nothing: the hour's runs are untouched
+    assert not _spec._quota_hits.get("user-uuid-1")
 
 
 def test_fix_leaves_a_record_blocked_by_engine_alone(
@@ -289,7 +302,7 @@ def test_fix_reads_the_status_not_the_report_text(
     r = _post_fix(client, user_token, monkeypatch, record, report)
     assert r.json()["status"] == "started"
     list(jobs[-1]())
-    assert prep["review_report"] == report[0]["report"]
+    assert prep["order"].review_report() == report[0]["report"].strip()
 
 
 def test_fix_opens_a_needs_repair_record_on_its_errors(
@@ -301,8 +314,8 @@ def test_fix_opens_a_needs_repair_record_on_its_errors(
     r = _post_fix(client, user_token, monkeypatch, record, [])
     assert r.status_code == 200 and r.json()["status"] == "started"
     list(jobs[-1]())
-    assert prep["work_order"] == ["node `x`: fix the dims"]
-    assert prep["review_report"] == ""
+    assert prep["order"].texts(Origin.RECHECK) == ("node `x`: fix the dims",)
+    assert not prep["order"].review_report()
 
 
 @pytest.mark.parametrize("status", ["blocked_by_engine", "needs_repair"])
@@ -313,3 +326,72 @@ def test_review_refuses_a_pending_record(
     assert r.status_code == 200
     assert r.json()["status"] == status
     assert jobs == []
+
+
+# -- Fix on what someone asked for, not only on a failed review ------------
+
+def test_fix_opens_a_passed_record_on_its_prs_change_requests(
+        client, user_token, monkeypatch, jobs, prep):
+    """The case Agent Fix used to have no entry for: the spec PASSed its
+    review, the PR is open, and a reviewer asked for a change. The verdict
+    is no longer the only thing that can name a defect."""
+    from backend.service import github as _github
+    from backend.service import profiles as _profiles
+
+    monkeypatch.setattr(
+        _profiles, "get_github_handle",
+        lambda uid: pytest.fail("read a self-declared handle for a fix"))
+    asked = []
+    monkeypatch.setattr(
+        _github, "pr_change_requests",
+        lambda url: asked.append(url)
+        or work_order.Read((work_order.pr_item("maintainer",
+                                               "d_head should be 128"),)))
+    record = {**_record(LOADABLE), "status": "contributed",
+              "pr_url": "https://github.com/shenh10/HuggingArch/pull/7"}
+    r = _post_fix(client, user_token, monkeypatch, record,
+                  [{"verdict": "pass", "report": "all good"}])
+    assert r.json()["status"] == "started"
+    list(jobs[-1]())
+    order = prep["order"]
+    assert order.origins() == (Origin.PR_FEEDBACK,)
+    assert "d_head should be 128" in order.items[0].text
+    assert asked == [record["pr_url"]]
+
+
+def test_fix_opens_on_what_the_owner_typed(client, user_token, monkeypatch,
+                                           jobs, prep):
+    """A spec whose review PASSed but whose author sees something wrong: their
+    own note is the work order."""
+    monkeypatch.setattr(_gens, "get", lambda rid: _record(LOADABLE))
+    monkeypatch.setattr(_reviews, "list_for_record_owner", lambda rid, uid: [])
+    r = client.post("/api/account/generations/rec-1/fix",
+                    headers=_auth(user_token),
+                    json={"note": "the router runs in fp32"})
+    assert r.json()["status"] == "started"
+    list(jobs[-1]())
+    assert prep["order"].texts(Origin.OWNER_NOTE) == ("the router runs in fp32",)
+
+
+def test_the_page_reads_the_work_order_from_the_same_resolver(
+        client, user_token, monkeypatch):
+    """`/work-order` is what labels the Agent Fix button, and it is the fix
+    route's own answer — not a second opinion the page assembles. It is apart
+    from the detail payload because it reads the record's PR."""
+    from backend.service import github as _github
+
+    monkeypatch.setattr(_gens, "get", lambda rid: _record(DECLARATION))
+    monkeypatch.setattr(_reviews, "list_for_record_owner", lambda rid, uid: [])
+    monkeypatch.setattr(
+        _github, "pr_change_requests",
+        lambda url: pytest.fail("read a PR a record has not got"))
+    r = client.get("/api/account/generations/rec-1/work-order",
+                   headers=_auth(user_token))
+    assert r.status_code == 200
+    [row] = r.json()["items"]
+    assert row["origin"] == "load_refusal"
+    assert row["framing"] == "refusal"
+    assert any("omits `inputs:`" in it["text"] for it in row["items"])
+    # the drawer's own payload stays free of the GitHub read
+    d = client.get("/api/account/generations/rec-1", headers=_auth(user_token))
+    assert "work_order" not in d.json()

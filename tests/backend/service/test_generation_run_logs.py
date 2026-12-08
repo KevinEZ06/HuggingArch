@@ -183,5 +183,56 @@ class TestListRoute:
         assert [(x["id"], x["verdict"]) for x in item["review_logs"]] == [("l-rev", "error")]
         assert r.json()["orphan_logs"] == []
 
+    def test_a_verdict_that_could_not_be_read_is_said_on_the_rows_it_is_about(
+            self, client, user_token, monkeypatch):
+        """Two readers answer about two different rows: a record's own latest
+        verdict, and the verdict recorded for one review run. Each failing on
+        its own must leave the other's answer alone, and the sentence must
+        reach only the rows whose verdict is now unknown — an empty verdict
+        is drawn as "nobody has reviewed this", so a rejected spec would
+        otherwise look un-reviewed.
+
+        The list-level sentence this replaced was joined back to its subject
+        by the page, which smeared one reader's outage across every row of
+        both.
+        """
+        monkeypatch.setattr(_account, "_release_dates_for",
+                            lambda ids: {m: None for m in ids})
+        monkeypatch.setattr(_gens, "list_for_user",
+                            lambda uid: [_g("g1", "m", "2026-09-13T22:00:00+00:00")])
+        monkeypatch.setattr(_genlogs, "list_for_user", lambda uid, limit=50: [
+            _l("l-rev", "m", "2026-09-13T23:05:00+00:00",
+               run_key="review|u|g1", kind="review"),
+        ])
+
+        def down(ids):
+            raise _reviews.ReviewsUnavailable("reviews read failed: 503")
+
+        def get():
+            r = client.get("/api/account/generations",
+                           headers={"Authorization": f"Bearer {user_token}"})
+            assert r.status_code == 200, r.text
+            return r.json()["items"][0]
+
+        # the records' verdicts are down; the review run's are not
+        monkeypatch.setattr(_reviews, "latest_verdicts_for_records", down)
+        monkeypatch.setattr(_reviews, "verdicts_by_log",
+                            lambda ids: {"l-rev": "no_pass"})
+        item = get()
+        assert not item.get("latest_verdict")
+        assert "503" in item["latest_verdict_unread"]
+        # the other reader answered, and its answer is untouched
+        assert item["review_logs"][0]["verdict"] == "no_pass"
+        assert "verdict_unread" not in item["review_logs"][0]
+
+        # and the other way round
+        monkeypatch.setattr(_reviews, "latest_verdicts_for_records",
+                            lambda ids: {"g1": "pass"})
+        monkeypatch.setattr(_reviews, "verdicts_by_log", down)
+        item = get()
+        assert item["latest_verdict"] == "pass"
+        assert "latest_verdict_unread" not in item
+        assert "503" in item["review_logs"][0]["verdict_unread"]
+
     def test_anonymous_401(self, client):
         assert client.get("/api/account/generations").status_code == 401

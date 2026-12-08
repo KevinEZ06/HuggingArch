@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from backend.hf.header import SafetensorsHeader
 from backend.spec_worker._prompts.fix import build_fix_task_body
+from tests.work_orders import review_order
 from backend.spec_worker.review_evidence import (
     CONTRADICTED, UNVERIFIED, VERIFIED, ReviewEvidence, SnapshotFacts,
 )
@@ -86,7 +87,7 @@ VERIFIED_WINDOW_DEFECT = (
 def _fix_body(report: str, facts: SnapshotFacts) -> str:
     return build_fix_task_body(
         "acme/Orca-7B", "a: 1", [], {"valid": True},
-        ReviewEvidence.audit(report, facts), facts=facts)
+        facts=facts, order=review_order(report))
 
 
 def test_window_claim_contradicted_by_config_never_reaches_the_fixer():
@@ -148,7 +149,7 @@ def test_defect_with_quoted_source_and_backed_numbers_is_the_work_order():
     # A review that orders an edit is the work order, not the validator.
     invalid = build_fix_task_body(
         "m", "a: 1", [], {"valid": False, "errors": ["e"]},
-        ReviewEvidence.audit(VERIFIED_WINDOW_DEFECT, ORCA), facts=ORCA)
+        facts=ORCA, order=review_order(VERIFIED_WINDOW_DEFECT))
     assert "No finding of this review checked out" not in invalid
     assert "EXACTLY the defects\nthe review named" in invalid
 
@@ -566,8 +567,8 @@ def _statuses(report: str) -> list[str]:
 def test_l_prefixed_citations_with_correct_quotes_verify():
     assert _statuses(KESTREL_L_PREFIX) == [VERIFIED, VERIFIED]
     body = build_fix_task_body("acme/Kestrel-30B", "a: 1", [], {"valid": True},
-                               ReviewEvidence.audit(KESTREL_L_PREFIX, KESTREL),
-                               facts=KESTREL)
+                               facts=KESTREL,
+                               order=review_order(KESTREL_L_PREFIX))
     work_order = body.split("### Work order", 1)[1].split("### Unverified", 1)[0]
     assert "shared expert runs the plain gated FFN" in work_order
 

@@ -51,6 +51,7 @@ from backend.service.spec_pr import DryRunAdmission, SpecPRJob
 from backend.spec_worker.bundle import SpecBundleError, normalize_error_payload
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import record_jobs
+from backend.spec_worker import run_claim
 # The record jobs' shared orchestration, re-exported under the names the
 # account / admin routes and their tests already import from here. One
 # definition each; the route layer only adds its quota + HTTP translation.
@@ -58,10 +59,13 @@ from backend.spec_worker.record_jobs import (  # noqa: F401 — re-export
     RecordJob,
     fix_run_key,
     fix_seed_bundle,
+    no_work_order,
+    offer_refusal,
     pending_refusal,
     record_bundle as _normalize_record_bundle,
     review_run_key,
 )
+from backend.spec_worker.work_order import WorkOrder
 from backend.spec_worker.outcome import (
     PENDING,
     GenerationStatus,
@@ -83,23 +87,72 @@ from backend.fingerprint import engine_version
 # already caps *concurrency*. Set SPEC_GEN_HOURLY_QUOTA=0 to disable.
 _QUOTA_MAX = int(os.environ.get("SPEC_GEN_HOURLY_QUOTA", "10") or "10")
 _QUOTA_WINDOW = 3600.0
+#: What one of a repair campaign's rounds costs: a fix, and the review that
+#: checks whether the fix took (`campaign.run`). The check before a campaign
+#: starts asks for this many, so it does not start one it cannot finish a
+#: single round of.
+_ROUND_RUNS = 2
 _quota_lock = threading.Lock()
 _quota_hits: dict[str, deque] = {}
 
 
-def _quota_room(user_id: str) -> bool:
-    """True if the user is under their hourly cap. Records nothing — the early
-    check before any lock or HF work; `_quota_ok` records the start once the
-    run has its lock."""
+def _no_runs_left(need: int = 1) -> str:
+    """The one sentence this deployment says when a caller's hourly agent
+    runs will not cover what they asked for.
+
+    One counter counts them all — generate, refine, describe, review, fix,
+    and every run a repair's rounds start (`_quota_ok`) — so the sentence
+    names the allowance and not the action that was asked for: there is no
+    per-action limit to report, and "Review limit reached" was a limit that
+    does not exist (the hour may have gone on generates). The number comes
+    from here because this is the layer that counts, which is also why core
+    does not write this sentence (`run_claim.Allowance`).
+
+    `need` is how many runs the thing being asked for costs — a repair's
+    round is a fix AND the review that checks it. "Used up" is false when
+    one run is left and two are needed, and it sends the person away from a
+    Review they could still start."""
+    if need > 1:
+        return (f"This hour's agent runs will not cover a repair: it needs "
+                f"{need} and there are fewer than that left "
+                f"({_QUOTA_MAX}/hour). Try again later.")
+    return (f"This hour's agent runs are used up ({_QUOTA_MAX}/hour). "
+            "Try again later.")
+
+
+def _quota_room(user_id: str, runs: int = 1) -> bool:
+    """True if the user has room for `runs` more agent runs this hour.
+    Records nothing — the early check before any lock or HF work; `_quota_ok`
+    is what spends. `runs` is the same unit it spends, so a caller that will
+    need two does not pass a check for one and stop on the budget a moment
+    later."""
     if _QUOTA_MAX <= 0:
         return True
     cutoff = time.time() - _QUOTA_WINDOW
     with _quota_lock:
-        return sum(1 for t in _quota_hits.get(user_id, ()) if t >= cutoff) < _QUOTA_MAX
+        spent = sum(1 for t in _quota_hits.get(user_id, ()) if t >= cutoff)
+    return spent + runs <= _QUOTA_MAX
 
 
-def _quota_ok(user_id: str) -> bool:
-    """True if the user is under their hourly cap; records this start if so."""
+def _quota_ok(user_id: str, runs: int = 1) -> bool:
+    """True if the user has room for `runs` more agent runs this hour;
+    records them if so, and nothing if not.
+
+    The unit is ONE AGENT RUN, not one click: a repair campaign spends one
+    per run a round starts (a fix and the review that checks it), so the
+    same four runs cost the same whether they were four clicks or two
+    rounds. A spend for a run that then could not start is given back
+    (`_quota_refund`), which is the caller's job because only the caller
+    knows whether its run started. Every agent run on a RECORD is paid for
+    in one place — `run_claim.take_claim`, which takes the run's key and spends
+    one run with it (`_allowance` below is how a route hands it those two
+    halves), so a run that cannot start is never charged. A generate, a
+    refine and a describe are keyed by model rather than by record and go
+    through the same claim (`preflight.claim`), so there is one
+    implementation of "the lock first, then the spend" rather than one per
+    key shape. The one give-back is for the case where the run is already
+    theirs and it still does not start — preparing the overlay, or
+    `start_job` itself (`run_claim.Claim.give_back`)."""
     if _QUOTA_MAX <= 0:
         return True
     now = time.time()
@@ -108,9 +161,9 @@ def _quota_ok(user_id: str) -> bool:
         dq = _quota_hits.setdefault(user_id, deque())
         while dq and dq[0] < cutoff:
             dq.popleft()
-        if len(dq) >= _QUOTA_MAX:
+        if len(dq) + runs > _QUOTA_MAX:
             return False
-        dq.append(now)
+        dq.extend([now] * runs)
         return True
 
 
@@ -168,21 +221,6 @@ def _run_stamp(user_id: str, agent_cli=None, agent_env=None) -> dict:
     return stamp
 
 
-def _claim_run(run_key: str, model_id: str, user_id: str,
-               is_admin: bool) -> dict | None:
-    """Take the run lock, then spend the user's quota; the refusal response,
-    or None once the run is theirs. The quota is spent only for a run that
-    starts: a duplicate or overloaded click costs nothing."""
-    refused = preflight.claim(run_key, model_id)
-    if refused:
-        return refused
-    if not is_admin and not _quota_ok(user_id):
-        spec_worker.release(run_key)
-        return {"success": False, "status": "quota_exceeded",
-                "message": f"Generation limit reached ({_QUOTA_MAX}/hour). Try again later."}
-    return None
-
-
 def _preflight(user_id: str, is_admin: bool, verb: str) -> tuple[dict | None, dict | None]:
     """The checks a signed-in generate/refine makes before any lock or HF
     work: `(resolved credentials, None)` to go on, `(None, refusal)` to stop.
@@ -224,7 +262,7 @@ def _preflight(user_id: str, is_admin: bool, verb: str) -> tuple[dict | None, di
     if not is_admin and not _quota_room(user_id):
         return None, {
             "success": False, "status": "quota_exceeded",
-            "message": f"Generation limit reached ({_QUOTA_MAX}/hour). Try again later.",
+            "message": _no_runs_left(),
         }
     return resolved, None
 
@@ -273,7 +311,9 @@ def service_generate_spec(
     peruser = _peruser_active()
     run_key = preflight.job_run_key(
         req.model_id, kind="generate", user_id=user_id if peruser else "")
-    refused = _claim_run(run_key, req.model_id, user_id, is_admin)
+    held, refused = preflight.claim(
+        run_key, req.model_id, kind="generate",
+        allowance=_allowance(user_id, "admin" if is_admin else "user"))
     if refused:
         return refused
     # The overlay is prepared only once this run holds the lock: preparing it
@@ -284,14 +324,12 @@ def service_generate_spec(
             user_id=user_id if peruser else "", resume=req.resume,
             discard_draft=req.discard_draft)
     except _overlay.RunLeafRefusal as exc:
-        spec_worker.release(run_key)
-        if not is_admin:
-            _quota_refund(user_id)
+        # Claimed and paid for, and now it is not going to run: the claim
+        # goes back whole, key and spend together (`Claim.give_back`).
+        held.give_back()
         return JSONResponse(status_code=409, content=exc.refusal())
     except BaseException:
-        spec_worker.release(run_key)
-        if not is_admin:
-            _quota_refund(user_id)
+        held.give_back()
         raise
 
     run_cli = byok_cli or spec_worker.get_agent_cli()
@@ -311,17 +349,15 @@ def service_generate_spec(
             user_id, run_cli, task="generate", host_allowed=is_admin)
         return prep
 
-    spec_worker.start_job(
-        run_key,
+    held.launch(
         spec_worker.generation_job(req.model_id, prep_fn, run_key=run_key,
                                    stamp=_run_stamp(user_id, byok_cli, byok_env),
                                    target_root=target_root,
                                    failover=spec_worker.Failover(
                                        req.model_id, target_root=target_root,
                                        task_prep=task_prep if req.resume else None)),
-        model_id=req.model_id, user_id=user_id, kind="generate",
-        agent_cli=byok_cli, agent_env=byok_env,
-    )
+        model_id=req.model_id, user_id=user_id,
+        agent_cli=byok_cli, agent_env=byok_env)
     # `run_key` is this user's job key: GET /api/spec/status rebuilds it from
     # the JWT, and the admin-only raw /spec-status accepts it directly.
     return {"status": "started", "model_id": req.model_id, "run_key": run_key}
@@ -400,7 +436,9 @@ def service_refine_spec(
     except (SpecBundleError, SpecLoadError) as exc:
         return _bundle_failure(exc, model_id=req.model_id)
 
-    refused = _claim_run(run_key, req.model_id, user_id, is_admin)
+    held, refused = preflight.claim(
+        run_key, req.model_id, kind="refine",
+        allowance=_allowance(user_id, "admin" if is_admin else "user"))
     if refused:
         return refused
     # Seeding writes the leaf the running agent edits: only with the lock.
@@ -410,9 +448,7 @@ def service_refine_spec(
             user_id=user_id if peruser else "",
             seed_bundle=seed_bundle)
     except BaseException:
-        spec_worker.release(run_key)
-        if not is_admin:
-            _quota_refund(user_id)
+        held.give_back()
         raise
 
     byok_cli = resolved["agent_cli"] if resolved else None
@@ -420,14 +456,12 @@ def service_refine_spec(
     prep_fn = lambda: spec_worker.prepare_refine_prompt(
         req.model_id, req.spec_storage_bytes, req.hf_storage_bytes,
         req.storage_diff, target_root=target_root, seed_bundle=seed_bundle)
-    spec_worker.start_job(
-        run_key,
+    held.launch(
         spec_worker.generation_job(req.model_id, prep_fn, run_key=run_key,
                                    stamp=_run_stamp(user_id, byok_cli, byok_env),
                                    target_root=target_root),
-        model_id=req.model_id, user_id=user_id, kind="refine",
-        agent_cli=byok_cli, agent_env=byok_env,
-    )
+        model_id=req.model_id, user_id=user_id,
+        agent_cli=byok_cli, agent_env=byok_env)
     return {"status": "started", "model_id": req.model_id, "run_key": run_key}
 
 
@@ -456,17 +490,29 @@ def service_stop_spec(
 ):
     """Stop a signed-in user's in-flight run, rebuilding the per-user run_key
     from the JWT (mirrors the core /stop-spec for the anonymous path).
-    Review/fix jobs use `record_id`; generate/refine use `model_id`."""
+    Review/fix/repair jobs use `record_id`; generate/refine use `model_id`.
+
+    A repair is a campaign, so stopping it means stopping the campaign AND
+    whichever run it is in: its rounds run under the fix and review keys,
+    and killing only the campaign would leave the live agent running with
+    nothing reading it."""
     user_id = user.get("sub")
-    if req.kind in ("review", "fix"):
+    if req.kind in ("review", "fix", "repair"):
         if not req.record_id:
             raise HTTPException(status_code=422, detail="record_id required to stop a review or fix")
-        run_key = (review_run_key(user_id, req.record_id) if req.kind == "review"
-                   else fix_run_key(user_id, req.record_id))
-    else:
-        run_key = preflight.job_run_key(
-            req.model_id, kind=req.kind,
-            user_id=user_id if (_peruser_active() and user_id) else "")
+        keys = {
+            "review": [review_run_key(user_id, req.record_id)],
+            "fix": [fix_run_key(user_id, req.record_id)],
+            "repair": [RecordJob.REPAIR.run_key(user_id, req.record_id),
+                       fix_run_key(user_id, req.record_id),
+                       review_run_key(user_id, req.record_id)],
+        }[req.kind]
+        killed = [spec_worker.stop(key) for key in keys]
+        return {"success": any(killed),
+                "message": "Stopped" if any(killed) else "No running task found"}
+    run_key = preflight.job_run_key(
+        req.model_id, kind=req.kind,
+        user_id=user_id if (_peruser_active() and user_id) else "")
     killed = spec_worker.stop(run_key)
     return {"success": killed,
             "message": "Stopped" if killed else "No running task found"}
@@ -478,6 +524,35 @@ def _busy_or(started: dict) -> dict:
     if started.get("status") == "overloaded":
         raise HTTPException(status_code=503, detail=started["message"])
     return started
+
+
+def _allowance(actor_id: str,
+               role: str) -> Optional[run_claim.Allowance]:
+    """This actor's allowance of agent runs, as the two halves a launcher
+    needs of it (`run_claim.Allowance`): spend one — answering with this
+    deployment's own sentence when there is none left — and give one back if
+    the run it was spent on could not be launched at all.
+
+    Handed down rather than spent here, because the place that knows a run
+    is really starting is the place that holds its key
+    (`run_claim.take_claim`). One rule for every way of starting a run: the
+    Review button, the Agent Fix button, each run a repair campaign's rounds
+    start, and a generate / refine / describe keyed by model
+    (`preflight.claim`).
+    The routes used to charge ABOVE the launcher and give the spend back
+    when it refused, which meant every new way of refusing had to remember
+    the give-back, and an hour's allowance that is quietly shorter
+    than it says is invisible — the next click is simply refused sooner.
+
+    `None` for an admin: nothing counts their runs (they may also fall back
+    to host creds), and `take_claim` makes a caller say so rather than
+    leaving it to a default."""
+    if role != "user":
+        return None
+    return run_claim.Allowance(
+        spend=lambda: "" if _quota_ok(actor_id) else _no_runs_left(),
+        give_back=lambda: _quota_refund(actor_id),
+    )
 
 
 def launch_review(record: dict, *, reviewer_id: str, reviewer_role: str,
@@ -494,18 +569,30 @@ def launch_review(record: dict, *, reviewer_id: str, reviewer_role: str,
 
     # A review is a full agent run — same window as generate/refine so a user
     # can't parallel-fill the agent slots across different records or spam.
-    # Admins are exempt (they may also fall back to host creds).
-    if reviewer_role == "user" and not _quota_ok(reviewer_id):
-        return {"status": "quota_exceeded",
-                "message": f"Review limit reached ({_QUOTA_MAX}/hour). Try again later."}
-
-    # A PASS starts the record's admission. It never changes the verdict:
-    # the review row is already written, and the admission only writes its
-    # own column on it.
     return _busy_or(record_jobs.launch_review(
         record, reviewer_id=reviewer_id, reviewer_role=reviewer_role,
         agent_cli=agent_cli, agent_env=agent_env,
-        on_pass=lambda row: launch_admission(record, review_id=row["id"])))
+        allowance=_allowance(reviewer_id, reviewer_role),
+        on_pass=on_record_pass()))
+
+
+def on_record_pass():
+    """What a PASS means in this deployment: the dry-run admission starts
+    (ADMIT §4.1). It never changes the verdict — the review row is already
+    written, and the admission only writes its own column on it.
+
+    One definition, taken by every launcher that can produce a PASS: the
+    Review button's and a repair campaign's. When this was a lambda inside
+    `launch_review`, the campaign's review silently skipped the admission —
+    the review itself was shared, but what a PASS means was being carried by
+    hand, and the second carrier forgot it.
+
+    The record comes from the run that produced the PASS, not from here: a
+    campaign's round reviews what its own fix stored, and an admission of
+    the text the campaign started from would measure a spec that no longer
+    exists and then write that measurement onto the review row of the one
+    that does."""
+    return lambda row, record: launch_admission(record, review_id=row["id"])
 
 
 def mark_engine_changed(records: list) -> None:
@@ -534,16 +621,12 @@ def launch_recheck(record: dict, *, actor_id: str) -> dict:
         return {"status": "not_pending", "message": (
             "Only an engine-blocked record or one that needs repair can be "
             "re-checked.")}
-    run_key = recheck_run_key(actor_id, record["id"])
-    status = spec_worker.acquire(run_key)
-    if status == "duplicate":
-        return {"status": "already_running", "run_key": run_key}
-    if status == "overloaded":
-        raise HTTPException(status_code=503,
-                            detail="Server busy — try the re-check again shortly.")
+    held, refused = _claim(RecordJob.RECHECK, recheck_run_key(actor_id, record["id"]),
+                           agent=False)   # a re-check runs no agent at all
+    if refused:
+        return _busy_or(refused)
     job = RecordRecheck(record["id"], actor_id=actor_id)
-    _record_job(run_key, {**record, "user_id": actor_id}, job.run)
-    return {"status": "started", "run_key": run_key}
+    return _run_record_job(held, {**record, "user_id": actor_id}, job.run)
 
 
 @app.get("/api/spec/recheck-status")
@@ -576,35 +659,53 @@ def pr_run_key(record: dict) -> str:
     return RecordJob.PR.run_key(record.get("user_id") or "", record["id"])
 
 
-def _record_job(run_key: str, record: dict, body) -> None:
-    """Run `body()` (a generator of events) as a record job holding
-    `run_key`, and release it when the job ends."""
+def _claim(job: RecordJob, run_key: str, *, agent: bool = True):
+    """Claim one of this layer's own record jobs — the re-check, the dry-run
+    admission, the pull request — through the one place a run starts
+    (`run_claim.take_claim`): the key, then the undo if it does not start.
+
+    Nothing counts these (`allowance=None`): they are not agent runs the
+    person asked for one at a time, they follow from one (a PASS starts its
+    admission). Their two refusals are the job's own
+    (`RecordJob.already_running` / `server_busy`), so they read like every
+    other refusal about a run on this record."""
+    return run_claim.take_claim(
+        run_key, kind=job.value, allowance=None, agent=agent,
+        running=job.already_running(), busy=job.server_busy())
+
+
+def _run_record_job(held: run_claim.Claim, record: dict, body) -> dict:
+    """Run `body()` (a generator of events) under a claim this layer holds,
+    and release the claim when the job ends — or give it back if the job
+    cannot be started at all (`Claim.launch`).
+
+    `kind` comes off the claim, which was given it where the key was taken:
+    read back out of the key string, it was a second derivation of a fact
+    the caller had already declared."""
     def _run_fn():
         try:
             yield from body()
         finally:
-            spec_worker.release(run_key)
+            spec_worker.release(held.run_key)
 
-    spec_worker.start_job(run_key, _run_fn, model_id=record["model_id"],
-                          user_id=record.get("user_id"),
-                          kind=run_key.split("|", 1)[0])
+    return held.launch(_run_fn, model_id=record["model_id"],
+                       user_id=record.get("user_id"))
 
 
 def launch_admission(record: dict, *, review_id: str) -> dict:
     """Start the dry-run admission of `record` for its PASS review
     `review_id` (ADMIT §4.1). The report lands on that review row."""
-    run_key = admission_run_key(record)
-    status = spec_worker.acquire(run_key)
-    if status != "ok":
-        if status == "overloaded":
+    held, refused = _claim(RecordJob.ADMISSION, admission_run_key(record))
+    if refused:
+        if refused["status"] == "overloaded":
+            # The review row is where a person looks for the admission, so
+            # a server that had no room for it says so there too.
             _reviews.set_admission(review_id, _adm.envelope(
                 "failed", mode=_adm.DRY_RUN,
                 error="the server was busy; run the admission again"))
-        return {"status": "already_running" if status == "duplicate" else "overloaded",
-                "run_key": run_key}
-    job = DryRunAdmission(record, review_id, run_key=run_key)
-    _record_job(run_key, record, job.run)
-    return {"status": "started", "run_key": run_key}
+        return refused
+    job = DryRunAdmission(record, review_id, run_key=held.run_key)
+    return _run_record_job(held, record, job.run)
 
 
 def launch_spec_pr(record: dict, review: dict, *, update: bool,
@@ -612,17 +713,13 @@ def launch_spec_pr(record: dict, review: dict, *, update: bool,
                    note: str = "") -> dict:
     """Start Open PR (or update-pr) for `record` on its PASS review `review`
     (ADMIT §4.3). Poll `/api/account/generations/{id}/pr-status`."""
-    run_key = pr_run_key(record)
-    status = spec_worker.acquire(run_key)
-    if status == "duplicate":
-        return {"status": "already_running", "run_key": run_key}
-    if status == "overloaded":
-        raise HTTPException(status_code=503, detail="Server busy — try again shortly.")
+    held, refused = _claim(RecordJob.PR, pr_run_key(record))
+    if refused:
+        return _busy_or(refused)
     job = SpecPRJob(record, review, owner_id=record.get("user_id") or "", update=update,
                     admin_override=admin_override, contributor=contributor, note=note,
-                    run_key=run_key)
-    _record_job(run_key, record, job.run)
-    return {"status": "started", "run_key": run_key}
+                    run_key=held.run_key)
+    return _run_record_job(held, record, job.run)
 
 
 @app.get("/api/spec/review-status")
@@ -639,25 +736,82 @@ def service_review_status(
 
 
 def launch_fix(record: dict, *, fixer_id: str, fixer_role: str,
-               review_report: str, agent_cli=None, agent_env=None) -> dict:
-    """Start an async agent FIX of a generation record: the agent repairs the
-    defects named in `review_report` (the latest NO_PASS review; empty when
-    the caller opened Fix on a record's load refusals), editing only this
-    record's own draft, then the fixed bundle is written back to the record.
-    Shared by the user (account) and admin routes.
+               order: WorkOrder, seed=None,
+               agent_cli=None, agent_env=None) -> dict:
+    """Start an async agent FIX of a generation record: the agent repairs what
+    `order` names (`work_order.WorkOrder`), editing only this record's own
+    draft, then the fixed bundle is written back to the record. Shared by the
+    user (account) and admin routes.
 
     The orchestration is `record_jobs.launch_fix`, shared with a local run;
-    this adds the per-user hourly quota and the 503."""
-    if record.get("status") == GenerationStatus.BLOCKED_BY_ENGINE:
-        return pending_refusal(record, "Agent Fix")
+    this adds the per-user hourly quota and the 503.
 
-    if fixer_role == "user" and not _quota_ok(fixer_id):
-        return {"status": "quota_exceeded",
-                "message": f"Fix limit reached ({_QUOTA_MAX}/hour). Try again later."}
+    Whether this record takes a repair at all is `repair_offer_for` and
+    nowhere else: this function used to carry its own copy of the status
+    rule, which is how a fourth caller would have been written — reading one
+    of the two rules and missing the fact only this layer knows (a library
+    spec may have replaced the record)."""
+    offer = repair_offer_for(record, seed=seed)
+    if offer["kind"] == "":
+        return offer_refusal(record, offer["why"], "Agent Fix")
 
     return _busy_or(record_jobs.launch_fix(
-        record, fixer_id=fixer_id, fixer_role=fixer_role,
-        review_report=review_report, agent_cli=agent_cli, agent_env=agent_env))
+        record, fixer_id=fixer_id, fixer_role=fixer_role, order=order,
+        allowance=_allowance(fixer_id, fixer_role), seed=seed,
+        agent_cli=agent_cli, agent_env=agent_env))
+
+
+def launch_repair(record: dict, *, actor_id: str, actor_role: str = "user",
+                  standing, seed=None, agent_cli=None,
+                  agent_env=None) -> dict:
+    """Start a repair CAMPAIGN on a record: fix what its work order names,
+    re-verify, and go again while that is still making progress
+    (`record_jobs.launch_repair`, whose loop is `spec_worker.campaign`).
+
+    What this layer adds is the per-user allowance. The unit is one agent
+    run, so one is spent per run a round actually starts — and spent by the
+    step that starts it, once it holds that run's key, so a round the loop
+    decides not to run costs nothing. The campaign stops when the user runs
+    out (`campaign.Stop.ALLOWANCE`), and a round costs exactly what the two
+    clicks it replaces would have cost. The check before it starts only looks for room
+    (`_quota_room`, which records nothing, and asks for the same
+    `_ROUND_RUNS` a round spends — a caller with room for one would
+    otherwise start a campaign, take the record's key and stop on its
+    allowance in the first round), so the first round is not paid for
+    twice.
+
+    Which records take a campaign at all is `repair_offer_for`, the same
+    answer the page's button and every round read."""
+    offer = repair_offer_for(record, seed=seed)
+    if offer["kind"] != "campaign":
+        # Asked here as well as in core's own launcher, because this is the
+        # only layer that knows about library specs — not a second rule: the
+        # same `repair_offer_for` the page's button read.
+        return offer_refusal(record, offer["why"], "Repair")
+    if actor_role == "user" and not _quota_room(actor_id, runs=_ROUND_RUNS):
+        return {"status": "quota_exceeded",
+                "message": _no_runs_left(_ROUND_RUNS)}
+    return _busy_or(record_jobs.launch_repair(
+        record, actor_id=actor_id, actor_role=actor_role, standing=standing,
+        allowance=_allowance(actor_id, actor_role), seed=seed,
+        on_pass=on_record_pass(),
+        agent_cli=agent_cli, agent_env=agent_env))
+
+
+@app.get("/api/spec/repair-status")
+def service_repair_status(
+    record_id: str,
+    cursor: int = 0,
+    user: dict = Depends(_auth.require_user),
+):
+    """Poll a repair campaign started by this caller. The run_key is rebuilt
+    from the caller's JWT `sub` + record_id. Same response shape as
+    /api/spec/status; the campaign's own events are `round` (one per round),
+    `campaign` (the whole thing, last) and `step` (a round's fix or review
+    finishing — a round's end is not the job's)."""
+    user_id = _auth.uid(user, detail="No user_id in token")
+    return spec_worker.job_status(
+        RecordJob.REPAIR.run_key(user_id, record_id), cursor)
 
 
 @app.get("/api/spec/fix-status")
@@ -723,6 +877,33 @@ def superseded_by(record: dict) -> str | None:
     Analyze never serves a record whose model has a library spec, so the
     record is archived: listed apart, with no Review / Fix / regenerate."""
     return library_standing(record)["superseded_by"]
+
+
+def repair_offer_for(record: dict, *, seed=None) -> dict:
+    """What repairing this record means in THIS deployment:
+
+        {"kind": "campaign" | "fix" | "", "why": "..."}
+
+    The status rule is core's (`record_jobs.repair_offer` — a
+    database-less deployment has no service layer), and this adds the one
+    fact only this layer knows: a library spec may have replaced the record,
+    in which case nothing about it is repaired at all.
+
+    Every reader goes through here — the `/repair` and `/fix` endpoints, the
+    account page's button, and a campaign's every round (`_record_standing`)
+    — so none of them can decide for itself what a record's status means.
+    The page used to: it offered a campaign on a `needs_repair` record whose
+    launcher refused one, and the record's only repair became a button that
+    answered "run Agent Fix on them first"."""
+    library_spec = superseded_by(record)
+    if library_spec:
+        return {"kind": "", "why": (
+            f"The library spec {library_spec} has replaced this record; the "
+            "Inspector serves that spec for this model.")}
+    # Called through the module, not imported into this one's namespace:
+    # the core rule on its own is half the answer here, and a name in this
+    # module's namespace is a name the next caller can reach for.
+    return record_jobs.repair_offer(record, seed=seed)
 
 
 def superseded_refusal(model_id: str, library_spec: str, action: str) -> dict:

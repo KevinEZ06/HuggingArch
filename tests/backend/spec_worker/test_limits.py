@@ -13,7 +13,9 @@ from backend.spec_worker.limits import (
     ROUND_BUDGET_SEC,
     VALIDATE_SEC,
     default_lock_ttl_sec,
+    campaign_hold_sec,
     lock_hold_budget_sec,
+    max_campaign_rounds,
     max_repair_rounds,
     resolve_lock_ttl_sec,
     review_budget_sec,
@@ -39,12 +41,48 @@ def test_lock_ttl_covers_the_longest_holder_not_generate_alone():
     assert default_lock_ttl_sec(
         generate=3600, fix=7200, review=1200, op_continue=3600,
         validate=600, grace=900, round_budget=600, repair_rounds=2,
+        campaign_rounds=0,
     ) == 7200 + 600 + 900
     assert default_lock_ttl_sec() == (
         max(GENERATE_AGENT_SEC, FIX_AGENT_SEC, REVIEW_AGENT_MAX_SEC, OP_CONTINUE_SEC,
-            ROUND_BUDGET_SEC * (1 + max_repair_rounds()))
+            ROUND_BUDGET_SEC * (1 + max_repair_rounds()),
+            campaign_hold_sec(FIX_AGENT_SEC, REVIEW_AGENT_MAX_SEC,
+                              max_campaign_rounds()))
         + VALIDATE_SEC + LOCK_GRACE_SEC
     )
+
+
+def test_the_longest_holder_is_a_repair_campaign():
+    """A campaign holds its record's key across every round — two fix runs at
+    their hard cap plus the reviews that check them — so the TTL is sized by
+    it, not by a single run. Reclaiming a key while a campaign still ran
+    would let a second campaign write the same record."""
+    assert campaign_hold_sec(7200, 1200, 2) == 2 * (7200 + 1200)
+    assert campaign_hold_sec(7200, 1200, 0) == 0
+    assert lock_hold_budget_sec(3600, 7200, 1200, 3600, campaign_rounds=2) \
+        == 2 * (7200 + 1200)
+    assert default_lock_ttl_sec() == (
+        campaign_hold_sec(FIX_AGENT_SEC, REVIEW_AGENT_MAX_SEC,
+                          max_campaign_rounds()) + VALIDATE_SEC + LOCK_GRACE_SEC)
+
+
+def test_campaign_rounds_knob_sizes_the_lock(monkeypatch):
+    monkeypatch.setenv("HA_SPEC_CAMPAIGN_ROUNDS", "3")
+    assert max_campaign_rounds() == 3
+    assert default_lock_ttl_sec() == (
+        3 * (FIX_AGENT_SEC + REVIEW_AGENT_MAX_SEC) + VALIDATE_SEC
+        + LOCK_GRACE_SEC)
+
+
+def test_a_campaign_runs_at_least_one_round():
+    """Zero rounds would be a repair that repairs nothing while reporting
+    that it ran; the way to turn the feature off is not to offer it."""
+    import os
+    os.environ["HA_SPEC_CAMPAIGN_ROUNDS"] = "0"
+    try:
+        assert max_campaign_rounds() == 1
+    finally:
+        del os.environ["HA_SPEC_CAMPAIGN_ROUNDS"]
 
 
 def test_lock_ttl_outlives_every_round_at_its_full_budget():
@@ -56,15 +94,16 @@ def test_lock_ttl_outlives_every_round_at_its_full_budget():
     assert default_lock_ttl_sec(
         generate=7200, fix=7200, review=1200, op_continue=7200,
         validate=600, grace=900, round_budget=3600, repair_rounds=2,
+        campaign_rounds=0,
     ) == 3 * 3600 + 600 + 900
-    assert default_lock_ttl_sec(repair_rounds=0) == (
+    assert default_lock_ttl_sec(repair_rounds=0, campaign_rounds=0) == (
         GENERATE_AGENT_SEC + VALIDATE_SEC + LOCK_GRACE_SEC)
 
 
 def test_repair_rounds_knob_sizes_the_lock(monkeypatch):
     monkeypatch.setenv("HA_SPEC_REPAIR_ROUNDS", "4")
     assert max_repair_rounds() == 4
-    assert default_lock_ttl_sec() == (
+    assert default_lock_ttl_sec(campaign_rounds=0) == (
         5 * ROUND_BUDGET_SEC + VALIDATE_SEC + LOCK_GRACE_SEC)
 
 

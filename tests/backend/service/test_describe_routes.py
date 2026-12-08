@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from backend.spec_worker import run_claim
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _SOURCE = "meta-llama__Llama-3.2-1B"
 MODEL = "custom:tiny"
@@ -144,8 +146,13 @@ def _started(monkeypatch):
                         lambda uid, admin, verb: (None, None))
     monkeypatch.setattr("backend.service.routes.describe._preflight",
                         lambda uid, admin, verb: (None, None))
-    monkeypatch.setattr("backend.service.routes.describe._claim_run",
-                        lambda *a: None)
+    # The claim this turn would hold: the key, the run's name and nothing to
+    # pay for (`run_claim.Claim`). `launch` is what the route calls with it,
+    # and `start_job` below is what that reaches.
+    monkeypatch.setattr(
+        "backend.api._spec_preflight.claim",
+        lambda run_key, model_id, *, kind, allowance: (
+            run_claim.Claim(run_key, kind, None), None))
     monkeypatch.setattr("backend.spec_worker.get_agent_cli", lambda: "claude")
     monkeypatch.setattr(
         "backend.spec_worker.generation_job",

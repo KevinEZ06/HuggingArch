@@ -63,7 +63,7 @@ def _fresh_quota():
 def jobs(monkeypatch):
     """Capture started jobs; the agent never runs."""
     started = []
-    monkeypatch.setattr(_sw, "acquire", lambda k: "ok")
+    monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: "ok")
     monkeypatch.setattr(_sw, "release", lambda k: None)
     monkeypatch.setattr(_sw, "start_job", lambda k, fn, **kw: started.append(k))
     monkeypatch.setattr(_creds, "resolve_env",
@@ -242,9 +242,10 @@ def test_review_starts_when_not_superseded(client, user_token, monkeypatch, jobs
 def test_fix_without_review_keeps_its_answer(client, user_token, monkeypatch, jobs):
     monkeypatch.setattr(_gens, "get", lambda rid: _rec("g-private", PRIVATE_ID))
     monkeypatch.setattr(_reviews, "list_for_record_owner", lambda rid, uid: [])
-    monkeypatch.setattr(_account, "_opens_on_refusals", lambda rec: False)
+    # loads fine, so no refusal names a defect either
+    monkeypatch.setattr(_account, "fix_seed_bundle", lambda rec: None)
     r = client.post("/api/account/generations/g-private/fix", headers=_auth(user_token))
-    assert r.json()["status"] == "no_review"
+    assert r.json()["status"] == "no_work_order"
 
 
 # ---------------------------------------------------------------------------

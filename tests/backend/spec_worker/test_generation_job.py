@@ -39,21 +39,33 @@ def test_the_stamp_reaches_the_agent(monkeypatch):
 @pytest.mark.parametrize("status", ["duplicate", "overloaded"])
 def test_a_refused_click_spends_no_quota(monkeypatch, status):
     from backend.service.routes import spec as routes
-    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key: status)
+    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key, **_kw: status)
     monkeypatch.setattr(routes, "_quota_hits", {})
-    refused = routes._claim_run("u|org/m", "org/m", "u", is_admin=False)
-    assert refused["status"] == status
+    held, refused = routes.preflight.claim(
+        "u|org/m", "org/m", kind="generate",
+        allowance=routes._allowance("u", "user"))
+    assert held is None
+    assert refused["status"] == ("duplicate" if status == "duplicate"
+                                else status)
     assert not routes._quota_hits.get("u")
 
 
 def test_over_quota_gives_the_lock_back(monkeypatch):
     from backend.service.routes import spec as routes
     released = []
-    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(routes.spec_worker, "release", released.append)
     monkeypatch.setattr(routes, "_quota_ok", lambda user_id: False)
-    refused = routes._claim_run("u|org/m", "org/m", "u", is_admin=False)
+    held, refused = routes.preflight.claim(
+        "u|org/m", "org/m", kind="generate",
+        allowance=routes._allowance("u", "user"))
+    assert held is None
     assert refused["status"] == "quota_exceeded"
+    # The deployment's own sentence, and it names the allowance rather than
+    # the action asked for: one counter counts them all, so there is no
+    # "generate limit" to report.
+    assert refused["message"] == routes._no_runs_left()
+    assert f"({routes._QUOTA_MAX}/hour)" in refused["message"]
     assert released == ["u|org/m"]
 
 
@@ -65,7 +77,7 @@ def test_a_refused_generate_leaves_the_running_overlay_alone(monkeypatch):
     monkeypatch.setattr(routes, "_peruser_active", lambda: True)
     monkeypatch.setattr(routes._overlay, "allocate_run_overlay",
                         lambda *a, **k: touched.append(a) or "/tmp/x")
-    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key: "duplicate")
+    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key, **_kw: "duplicate")
     monkeypatch.setattr(routes, "_quota_room", lambda user_id: True)
     monkeypatch.setattr(routes._creds, "resolve_env",
                         lambda uid, **kw: {"agent_cli": "claude", "env": {}})

@@ -18,11 +18,13 @@ export function fmtElapsed(ms: number): string {
   return m ? `${m}m ${String(sec % 60).padStart(2, "0")}s` : `${sec}s`;
 }
 
-export type AgentJobKind = "review" | "fix" | "pr" | "recheck";
+export type AgentJobKind = "review" | "fix" | "pr" | "recheck" | "repair";
 
 const JOB_TITLE: Record<AgentJobKind, string> = {
   review: "Agent review in progress",
   fix: "Agent fix in progress",
+  // a campaign: fix → review → … until nothing names a defect any more
+  repair: "Repair in progress — fixing, then verifying",
   pr: "Pull request in progress",
   recheck: "Re-check in progress",
 };
@@ -50,7 +52,7 @@ export function AgentJobCard({ kind, startedAt, steps, now, onStop }: {
       )}
       <div className="mt-1.5 flex items-center justify-between gap-2">
         <div className="text-11 text-gray-500">
-          {kind === "fix" ? "Re-reviews automatically when done. " : ""}
+          {kind === "repair" ? "Fixes, then reviews what it fixed, and goes again while that keeps helping. " : ""}
           {kind === "pr"
             ? "Measuring the corpus rows against main, then writing the PR. A few minutes; it keeps running if you close this panel."
             : kind === "recheck"

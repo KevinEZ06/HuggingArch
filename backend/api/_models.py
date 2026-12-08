@@ -916,9 +916,11 @@ class GenerateSpecRequest(BaseModel):
 class StopSpecRequest(BaseModel):
     """POST /api/spec/stop (and the body shape the frontend sends). `kind`
     is a closed vocabulary so a refine stop cannot be silently treated as
-    generate. Review/fix jobs are keyed by `record_id`, not model_id."""
+    generate. Review/fix/repair jobs are keyed by `record_id`, not
+    model_id; stopping a `repair` stops the campaign and whichever run it
+    is in."""
     model_id: str = ""
-    kind: Literal["generate", "refine", "review", "fix"] = "generate"
+    kind: Literal["generate", "refine", "review", "fix", "repair"] = "generate"
     record_id: Optional[str] = None
 
 

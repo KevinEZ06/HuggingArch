@@ -321,7 +321,7 @@ def test_service_resume_without_a_draft_refuses_and_refunds(tmp_path, monkeypatc
     monkeypatch.setenv("HA_SPEC_RUNS_ROOT", str(tmp_path / "runs"))
     released, refunded, started = [], [], []
     monkeypatch.setattr(routes, "_peruser_active", lambda: True)
-    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(routes.spec_worker, "release", released.append)
     monkeypatch.setattr(routes.spec_worker, "start_job",
                         lambda *a, **k: started.append(a))
@@ -346,7 +346,7 @@ def test_service_resume_runs_the_continuation_prep(tmp_path, monkeypatch):
     # The leaf belongs to the signed-in user "user-a".
     captured = {}
     monkeypatch.setattr(routes, "_peruser_active", lambda: True)
-    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(routes.spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(routes, "_quota_room", lambda user_id: True)
     monkeypatch.setattr(routes, "_quota_ok", lambda user_id: True)
     monkeypatch.setattr(routes._creds, "resolve_env",
@@ -393,7 +393,7 @@ def test_core_resume_without_a_draft_refuses_and_releases(host_credentials, tmp_
     monkeypatch.setattr(core.supabase_env, "jwt_verification_available", lambda: False)
     monkeypatch.setattr(core.preflight, "agent_cli_refusal", lambda: None)
     monkeypatch.setattr(core.preflight, "probe_repo", lambda mid: (None, None))
-    monkeypatch.setattr(core.spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(core.spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(core.spec_worker, "release", released.append)
     monkeypatch.setattr(core.spec_worker, "start_job",
                         lambda *a, **k: started.append(a))
@@ -448,7 +448,7 @@ def test_core_new_generate_over_a_kept_draft_needs_start_over(host_credentials, 
     monkeypatch.setattr(core.supabase_env, "jwt_verification_available", lambda: False)
     monkeypatch.setattr(core.preflight, "agent_cli_refusal", lambda: None)
     monkeypatch.setattr(core.preflight, "probe_repo", lambda mid: (None, None))
-    monkeypatch.setattr(core.spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(core.spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(core.spec_worker, "release", released.append)
     monkeypatch.setattr(core.spec_worker, "start_job",
                         lambda *a, **k: started.append(a))

@@ -103,7 +103,9 @@ async def generate_spec(req: GenerateSpecRequest):
         if cached:
             return cached
 
-    refused = preflight.claim(req.model_id, req.model_id)
+    # Nothing counts a self-hosted run: there is one user (`allowance`).
+    held, refused = preflight.claim(req.model_id, req.model_id,
+                                    kind="generate", allowance=None)
     if refused:
         return refused
 
@@ -113,10 +115,13 @@ async def generate_spec(req: GenerateSpecRequest):
             req.model_id, kind="generate", resume=req.resume,
             discard_draft=req.discard_draft)
     except _overlay.RunLeafRefusal as exc:
-        spec_worker.release(run_key)
+        # Claimed, and now it is not going to run: the claim goes back whole
+        # (`run_claim.Claim.give_back` — here that is just the key; a
+        # counted deployment's spend goes with it).
+        held.give_back()
         return JSONResponse(status_code=409, content=exc.refusal())
     except BaseException:
-        spec_worker.release(run_key)
+        held.give_back()
         raise
 
     if is_custom:
@@ -131,13 +136,12 @@ async def generate_spec(req: GenerateSpecRequest):
         prep_fn = lambda: spec_worker.prepare_resume(
             req.model_id, target_root=target_root,
             agent_cli=spec_worker.get_agent_cli(), base_prep=task_prep)
-    spec_worker.start_job(
-        run_key, spec_worker.generation_job(
+    held.launch(
+        spec_worker.generation_job(
             req.model_id, prep_fn, run_key=run_key, target_root=target_root,
             failover=spec_worker.Failover(
                 req.model_id, target_root=target_root, task_prep=task_prep)),
-        model_id=req.model_id, kind="generate",
-    )
+        model_id=req.model_id, user_id=None)
     return {"status": "started", "model_id": req.model_id}
 
 
@@ -187,7 +191,8 @@ async def refine_spec(req: RefineSpecRequest):
         )
 
     run_key = preflight.job_run_key(req.model_id, kind="refine")
-    refused = preflight.claim(run_key, req.model_id)
+    held, refused = preflight.claim(run_key, req.model_id, kind="refine",
+                                    allowance=None)
     if refused:
         return refused
 
@@ -195,7 +200,7 @@ async def refine_spec(req: RefineSpecRequest):
         target_root = _overlay.allocate_run_overlay(
             req.model_id, kind="refine", seed_bundle=seed_bundle)
     except BaseException:
-        spec_worker.release(run_key)
+        held.give_back()
         raise
 
     prep_fn = lambda: spec_worker.prepare_refine_prompt(
@@ -206,11 +211,10 @@ async def refine_spec(req: RefineSpecRequest):
         target_root=target_root,
         seed_bundle=seed_bundle,
     )
-    spec_worker.start_job(
-        run_key, spec_worker.generation_job(
+    held.launch(
+        spec_worker.generation_job(
             req.model_id, prep_fn, run_key=run_key, target_root=target_root),
-        model_id=req.model_id, kind="refine",
-    )
+        model_id=req.model_id, user_id=None)
     return {"status": "started", "model_id": req.model_id, "run_key": run_key}
 
 

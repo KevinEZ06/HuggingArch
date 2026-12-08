@@ -35,7 +35,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "host-key")
     monkeypatch.setattr(spec_worker, "get_agent_binary", lambda: "claude")
     monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
-    monkeypatch.setattr(spec_worker, "acquire", lambda key: "ok")
+    monkeypatch.setattr(spec_worker, "acquire", lambda key, **_kw: "ok")
     monkeypatch.setattr(spec_worker, "release", lambda key: None)
     monkeypatch.setattr(spec_worker, "start_job", lambda key, fn, **kw: started.append(key))
     monkeypatch.setattr("huggingface_hub.hf_hub_download",
@@ -109,7 +109,7 @@ def test_agent_cli_not_installed(world, monkeypatch, route):
 @pytest.mark.parametrize("route", ROUTES)
 def test_lock_duplicate(world, monkeypatch, route):
     from backend import spec_worker
-    monkeypatch.setattr(spec_worker, "acquire", lambda key: "duplicate")
+    monkeypatch.setattr(spec_worker, "acquire", lambda key, **_kw: "duplicate")
     assert _call(route, monkeypatch) == {
         "success": False, "status": "duplicate",
         "message": f"Already analyzing {MODEL}"}
@@ -119,7 +119,7 @@ def test_lock_duplicate(world, monkeypatch, route):
 @pytest.mark.parametrize("route", ROUTES)
 def test_lock_overloaded(world, monkeypatch, route):
     from backend import spec_worker
-    monkeypatch.setattr(spec_worker, "acquire", lambda key: "overloaded")
+    monkeypatch.setattr(spec_worker, "acquire", lambda key, **_kw: "overloaded")
     assert _call(route, monkeypatch) == {
         "success": False, "status": "overloaded",
         "message": "Too many concurrent tasks, please retry later"}
@@ -276,10 +276,46 @@ def test_quota_exceeded_before_the_lock(world, monkeypatch, route):
     monkeypatch.setattr(service, "_quota_room", lambda uid: False)
     monkeypatch.setattr(spec_worker, "acquire",
                         lambda key: pytest.fail("lock taken over quota"))
+    # One counter counts every kind of agent run, so the sentence it
+    # refuses with names the allowance and not the route that was asked
+    # (`_no_runs_left`, the one place it is written).
     assert _call(route, monkeypatch) == {
         "success": False, "status": "quota_exceeded",
-        "message": f"Generation limit reached ({service._QUOTA_MAX}/hour). Try again later."}
+        "message": service._no_runs_left()}
+    assert f"({service._QUOTA_MAX}/hour)" in service._no_runs_left()
     assert world == []
+
+
+@pytest.mark.parametrize("route", ["service_generate", "service_refine",
+                                   "core_generate", "core_refine"])
+def test_a_run_that_could_not_be_launched_costs_nothing(world, monkeypatch,
+                                                        route):
+    """A run whose key is held and whose allowance is spent, and that then
+    fails to start at all: both halves go back together
+    (`run_claim.Claim.give_back`), so the key is free for the next click and
+    the hour the person paid for is still theirs.
+
+    Every earlier refusal is answered by the claim, which is why this is the
+    one case a give-back exists for — and it is the case these four routes
+    used to be missing, each of them calling `start_job` outside the undo it
+    had written for its own overlay. The service routes go first: they are
+    the ones with an allowance to lose, and a silently shorter hour is
+    invisible (the next click is simply refused sooner)."""
+    from backend import spec_worker
+    from backend.service.routes import spec as service
+    freed: list = []
+    monkeypatch.setattr(spec_worker, "release", freed.append)
+
+    def cannot_start(key, fn, **kw):
+        raise RuntimeError("no thread for this run")
+    monkeypatch.setattr(spec_worker, "start_job", cannot_start)
+    with pytest.raises(RuntimeError):
+        _call(route, monkeypatch)
+    want = f"refine|{MODEL}" if "refine" in route else MODEL
+    assert freed == [want]
+    # Nothing counts a core (self-hosted) run; a service run is counted, and
+    # what it spent is back.
+    assert not service._quota_hits.get("u")
 
 
 @pytest.mark.parametrize("route", ["core_generate", "service_generate"])

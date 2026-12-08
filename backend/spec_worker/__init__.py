@@ -32,6 +32,8 @@ Internal layout:
 from .runtime import (
     VALID_AGENT_CLIS,
     acquire,
+    nested_run_row,
+    owns,
     release,
     stop,
     start_job,
@@ -70,6 +72,8 @@ __all__ = [
     "get_agent_cli",
     "get_agent_display_name",
     "job_status",
+    "nested_run_row",
+    "owns",
     "prepare_custom_generate_prompt",
     "prepare_describe_prompt",
     "prepare_fix",

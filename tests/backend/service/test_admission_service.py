@@ -161,7 +161,7 @@ def _review_job(monkeypatch, verdict):
     launched = []
     monkeypatch.setattr(routes, "launch_admission",
                         lambda rec, review_id: launched.append((rec["id"], review_id)))
-    monkeypatch.setattr(sw, "acquire", lambda k: "ok")
+    monkeypatch.setattr(sw, "acquire", lambda k, **_kw: "ok")
     jobs = []
     monkeypatch.setattr(sw, "start_job", lambda k, fn, **kw: jobs.append(fn))
     routes.launch_review(record, reviewer_id="user-uuid-1", reviewer_role="user")
