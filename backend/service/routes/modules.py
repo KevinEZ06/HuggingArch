@@ -1,11 +1,23 @@
-"""Account module-variant routes — "my modules".
+"""Account module routes — "my modules".
 
-A variant is a named, user-saved parameterization of a library component:
-the Playground saves an edited column (`component` + the column's resolved
-own dims, tuned under `base_model_id`) here, and later uses it as a compare
-entry — dims come from this row, never guessed. Login required; every query
-pins the caller’s user_id (service role bypasses RLS, so ownership is
-enforced in code, mirroring the other account routes).
+Two kinds of thing are mine, read from their own owners and neither derived
+from the other:
+
+* A **variant**: a named, user-saved parameterization of a library
+  component — the Playground saves an edited column (`component` + the
+  column's resolved own dims, tuned under `base_model_id`) here, and later
+  uses it as a compare entry; dims come from this row, never guessed.
+* An **own-graph module**: one of my spec records whose bundle declares the
+  component it offers (`offers_component`, migration 0029). Its graph is a
+  component yaml in that record, and its dims are its host's.
+
+They answer under separate keys and every row says its `kind`, so no
+consumer has to guess from which fields are present. `?component=` names a
+library component, so it selects variants only.
+
+Login required; every query pins the caller's user_id (service role
+bypasses RLS, so ownership is enforced in code, mirroring the other account
+routes).
 """
 
 from __future__ import annotations
@@ -19,6 +31,8 @@ from backend.api._app import app
 from backend.playground.module_bench import _is_contract_dim, list_library_components
 from backend.service import auth as _auth
 from backend.service import module_variants as _mv
+from backend.service import spec_generations as _gens
+from backend.spec_worker import records as _records
 
 
 class ModuleVariantCreate(BaseModel):
@@ -52,13 +66,43 @@ class ModuleVariantPatch(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+#: What each row of "my modules" is. A variant's dims are its own; an
+#: own-graph module's are its host's.
+KIND_LIBRARY_DIMS = "library_dims"
+KIND_OWN_GRAPH = "own_graph"
+
+
 @app.get("/api/account/modules")
 def list_module_variants(component: Optional[str] = None,
                          user: dict = Depends(_auth.require_user)):
-    rows = _mv.list_for_user(_auth.uid(user), component=component)
+    """My modules: saved dims over a library component, and the modules
+    whose graph is mine."""
+    user_id = _auth.uid(user)
+    rows = _mv.list_for_user(user_id, component=component)
     if rows is None:
         raise HTTPException(status_code=502, detail="could not load the variants")
-    return {"success": True, "variants": rows}
+    return {"success": True,
+            "variants": [{**r, "kind": KIND_LIBRARY_DIMS} for r in rows],
+            "own": [] if component else _own_graph_modules(user_id)}
+
+
+def _own_graph_modules(user_id: str) -> list[dict]:
+    """The caller's records that offer a component of their own, newest
+    first — read from the records, which is where that is declared.
+
+    A read that failed is said, not drawn as "you have none": this list is
+    half of an answer whose other half already refuses to fake an empty
+    (the 502 above), and the two halves cannot disagree about what a
+    database outage looks like."""
+    try:
+        rows = _records.list_for_owner(user_id, strict=True)
+    except _gens.SpecGenerationsUnavailable as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"could not load your modules ({exc})") from exc
+    return [{"kind": KIND_OWN_GRAPH, "component": row["offers_component"],
+             "name": row["offers_component"], "host_model_id": row.get("model_id"),
+             "status": row.get("status"), "updated_at": row.get("created_at")}
+            for row in rows if row.get("offers_component")]
 
 
 @app.post("/api/account/modules")

@@ -14,6 +14,7 @@ import pytest
 
 from backend.spec_worker import overlay, records, worker
 from backend.spec_worker.outcome import GenerationStatus, RecordOutcome
+from tests import offers_component as oc
 
 MODEL = "stepfun-ai/Step-5-Preview"
 SPEC = "match: {model_id: stepfun-ai/Step-5-Preview}\nn_layers: 61\n"
@@ -152,6 +153,38 @@ def test_the_local_store_keeps_no_pending_record(offline):
         engine_version="v1")["outcome"] == RecordOutcome.NONE.value
     assert records.promote_pending(
         "rec-1", expected_revision=0)["outcome"] == RecordOutcome.NONE.value
+
+
+@pytest.mark.parametrize("case", oc.CASES, ids=[c.name for c in oc.CASES])
+def test_what_a_record_offers_survives_the_writes_that_do_not_name_it(case, offline):
+    """The local half of the sticky rule, from the one table the hosted half
+    is driven through too (`tests/offers_component.py`). The local store
+    answers the pending writes with "no record" — it has one slot per
+    (owner, model) and nothing there is ever pending — and that answer is
+    asserted here rather than the row being skipped, or this tier of the
+    rule would go unguarded."""
+    for write, offers in case.writes:
+        if write == oc.RECORD:
+            _record(offers_component=offers)
+        elif write == oc.RECORD_PENDING:
+            assert records.record_pending(
+                model_id=MODEL, user_id="", spec_yaml=SPEC, engine_gaps=[],
+                engine_version="v1", offers_component=offers,
+            )["outcome"] == RecordOutcome.NONE.value
+        elif write == oc.PROMOTE:
+            standing = records.serving_generation("", MODEL)
+            assert records.promote_pending(
+                (standing or {}).get("id", "rec-1"), expected_revision=0,
+            )["outcome"] == RecordOutcome.NONE.value
+        elif write == oc.UPDATE_SPEC:
+            rid = records.serving_generation("", MODEL)["id"]
+            assert records.update_spec(rid, spec_yaml=SPEC2,
+                                       new_component_yamls=[]) is True
+        else:
+            raise AssertionError(f"unknown write {write}")
+
+    row = records.serving_generation("", MODEL)
+    assert (oc.NO_RECORD if row is None else row.get("offers_component")) == case.local
 
 
 def test_the_record_root_is_not_inside_a_run_overlay(monkeypatch):

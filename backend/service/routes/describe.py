@@ -451,12 +451,19 @@ def _restore(req: RestoreVersionRequest, user: dict):
 @app.get("/api/spec/describe/mine")
 @_answers_refusals
 def my_described_models(user: dict = Depends(_auth.require_user)):
-    """The caller's custom models, newest first."""
+    """The caller's custom models, newest first.
+
+    A record that offers a module of its own is not one of them: what it
+    holds is a component plus a host that exercises it, and it is listed
+    under "my modules" (`/api/account/modules`). The record says which it is
+    (`offers_component`, migration 0029) — nothing here reads it off the
+    spec, where a host looks like any other model."""
     rows = records.list_for_owner(_caller(user))
     return {"models": [
         {"model_id": r.get("model_id"), "status": r.get("status"),
          "updated_at": r.get("updated_at") or r.get("created_at")}
-        for r in rows if str(r.get("model_id") or "").startswith("custom:")]}
+        for r in rows if str(r.get("model_id") or "").startswith("custom:")
+        and not r.get("offers_component")]}
 
 
 # ---------------------------------------------------------------------------

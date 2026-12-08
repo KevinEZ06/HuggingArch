@@ -142,8 +142,9 @@ not applied there yet.
   (`init.sql:2807`). `init.sql` itself is not touched: it is the dump as of
   before 0028 and the migrations layer onto it, which is how the supabase
   suite builds a database (`tests/supabase/test_generation_rpcs.py:119`).
-- `backend/spec_worker/records.py`: `record()` takes `offers_component`;
-  `_write_leaf` implements the same sticky rule; `versions()` carries it.
+- `backend/spec_worker/records.py`: `record()` takes `offers_component` and
+  `_write_leaf` implements the same sticky rule. `versions()` does not carry
+  it, for the reason the version table does not get the column.
 - `backend/service/spec_generations.py`: `_RECORD_COLUMNS` reads it, `record`
   passes it, and `list_for_user`'s own inline select
   (`spec_generations.py:285`) stops being a second hand-written column list.
@@ -177,6 +178,18 @@ not applied there yet.
   reaches `records.record` as its **own** `prep_result` key (`target`), not
   through `prep_result["snapshot_fields"]` (`describe.py:255`) — that is the
   snapshot bag this plan keeps it out of.
+- **B2 owes restore the same thing.** `/describe/restore` puts an older
+  bundle back through `update_spec`, and the version it restores does not
+  carry this field (by the decision above), so restoring to a version from
+  before the module existed would leave a record claiming to offer a
+  component its bundle no longer holds — the same failure as a follow-up
+  turn that forgot the target, through a different door.
+- **B2 owes the follow-up turn.** The sticky rule means a turn that writes
+  the bundle and declares nothing leaves the field standing, so a follow-up
+  that forgot the module target would leave the record claiming to offer a
+  component its host no longer calls — which is exactly why refine is
+  refused. So the turn that rebuilds the target from the record and the turn
+  that writes a module are the same batch, not two.
 - `backend/service/routes/describe.py`: the turn takes the module's name and
   the slot it fills. Everything else — claim, overlay, failover, versions,
   attachments, stop — is the path that already exists.
@@ -217,6 +230,14 @@ not applied there yet.
 ### B4 — it shows up as a comparison column
 - With B3's plumbing in place this batch is the column itself: the account
   route passes the caller's overlay, and the answer is keyed as below.
+- Two things to settle here, not in B1, because B1 has no reader for them:
+  "my modules" answers a backend outage two ways today (502 for the
+  variants, `[]` for the records, `spec_generations.py:306`), and an empty
+  `own` means both "no modules of mine" and "this filter does not select
+  them". A column drawn from `[]` would read as "you have none".
+- `_own_graph_modules` (`routes/modules.py`) is this answer's producer. The
+  comparison column needs the same answer, so it reads that rather than
+  deriving "which modules are mine, and at which host" a second time.
 - The host of an own module's column is **its own record's model, always** —
   there is no row pointing somewhere else, so the component is in the host's
   `all_block_names()` when the spec is lowered and the existing path serves
@@ -245,6 +266,17 @@ not applied there yet.
 
 ## Follow-ups this plan creates (not in it)
 
+- `/api/spec/describe/mine` reads the records non-strict, so an outage
+  there draws "you have no models" — the same disagreement this batch
+  removed between the two halves of "my modules". The browser's own
+  `useMyModels` swallows it to `[]` too, so it is a fix on both sides.
+- Refine's refusal sits after the credential preflight, so a caller with no
+  BYOK key hears about the key first; the superseded refusal next to it is
+  deliberately before that, "so the answer names the real reason".
+- A PASS review of a module record leaves no admission record, so the
+  account page lights Open PR and the refusal only arrives on the click.
+  The page should read `offers_component` and not offer it.
+
 - Agent Fix and refine on a module of your own: their prompt builders would
   have to carry the same target descriptor. Until then they are refused.
 - Comparing an own component inside another model is B5; before B5 it is
@@ -263,6 +295,60 @@ repo) — the model a component is evaluated inside is its **host**.
 
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
+
+### B1 — the record says what it offers (landed)
+Both reviewers signed. Design review signed on the first read with no
+blocking items. Implementation review returned NO_PASS on the first read
+with two blocking items, both real and both reproducible on their own — I
+had first filed them under "suite pollution" without running the affected
+file alone, which is the cheap check that tells the two apart:
+
+1. The pinned `record_generation` RPC body in
+   `tests/backend/service/test_service_role_requests.py` asserts the whole
+   dict, so a writer that declares a new parameter must move it too.
+2. `/api/account/modules` without `?component=` now reads the records, and
+   the existing test had no mock for that read.
+
+The second one was not fixed by adding a mock. That same test file already
+asserts `test_list_failure_is_502_not_a_fake_empty` for the variants half,
+while the own-graph half was drawing `[]` from a database it could not
+read — the two halves of one answer disagreeing about what an outage looks
+like. `spec_generations.list_for_user` gained `strict` (the idiom `get` and
+`get_for_user` already use), `records.list_for_owner` passes it through, the
+route answers 502, and a symmetric test pins it.
+
+The review's sharpest non-blocking find was a real fork: the two SQL bundle
+writers answered one question in opposite directions. `record_generation`'s
+UPDATE keeps the standing value when a write names none, while promote
+assigned `v_row.offers_component` outright, so a pending bundle declaring
+none would have CLEARED the target's module mark. Nothing pinned it,
+because the shared table only had the other direction. Promote now uses the
+same rule, and the table pins both directions plus the `ON CONFLICT`
+carrier (10 cases, green on real Postgres).
+
+Also applied from that review: the PATCH-keys test moved to the service
+tests and uses that file's `httpx_mock` idiom; the refusal tests are one per
+door, because only a parametrize's first case is in the default set, so a
+second case would be a door the push and deploy gates never check; and a
+self-contradicting comment on `_SUMMARY_COLUMNS` went away.
+
+Where the batch differs from the plan:
+
+* Agent Fix is refused in `repair_offer_for`, not in `account.py` as the
+  plan said. That function's own docstring is "every reader goes through
+  here", which makes it the single door; a route-level copy would have been
+  the fifth hand-carried copy of a status rule.
+* "The follow-up turn reads the field" moved to B2. B1 has no turn that
+  writes a module and no target descriptor, so reading it here would be
+  dead code.
+
+Tests at the merge: `tests/backend/spec_worker/test_records.py` green with
+`-m regression` (25); the supabase suite 46/46 on real Postgres;
+`tests/backend/service/` 11 failed / 19 errors — **identical to the same run
+on the batch's own baseline** (the `test_shared_spec_cache.py` /
+`test_sweep_cache.py` / `TestRpc[sweep_cache]` files, which pass when run
+alone): pre-existing cross-test pollution in that directory, on the list to
+raise with the user, not this batch's.
 
 ### Plan — SIGNED (round 5)
 Design review signed the plan after five rounds. What the rounds bought, in

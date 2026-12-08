@@ -414,6 +414,9 @@ def service_refine_spec(
             row = spec_generations.serving_generation(user_id, req.model_id)
         except spec_generations.SpecGenerationsUnavailable:
             return _records_unavailable()
+        module = module_refusal_why(row or {})
+        if module:
+            return offer_refusal(row, module, "Refine")
         if row and row.get("spec_yaml") and row.get("status") in spec_generations.SERVED:
             seed_yaml, seed_comps = row["spec_yaml"], row.get("new_component_yamls")
         else:
@@ -695,6 +698,9 @@ def _run_record_job(held: run_claim.Claim, record: dict, body) -> dict:
 def launch_admission(record: dict, *, review_id: str) -> dict:
     """Start the dry-run admission of `record` for its PASS review
     `review_id` (ADMIT §4.1). The report lands on that review row."""
+    module = module_refusal_why(record)
+    if module:
+        return offer_refusal(record, module, "The admission")
     held, refused = _claim(RecordJob.ADMISSION, admission_run_key(record))
     if refused:
         if refused["status"] == "overloaded":
@@ -713,6 +719,9 @@ def launch_spec_pr(record: dict, review: dict, *, update: bool,
                    note: str = "") -> dict:
     """Start Open PR (or update-pr) for `record` on its PASS review `review`
     (ADMIT §4.3). Poll `/api/account/generations/{id}/pr-status`."""
+    module = module_refusal_why(record)
+    if module:
+        return offer_refusal(record, module, "Open PR")
     held, refused = _claim(RecordJob.PR, pr_run_key(record))
     if refused:
         return _busy_or(refused)
@@ -900,10 +909,42 @@ def repair_offer_for(record: dict, *, seed=None) -> dict:
         return {"kind": "", "why": (
             f"The library spec {library_spec} has replaced this record; the "
             "Inspector serves that spec for this model.")}
+    module = module_refusal_why(record)
+    if module:
+        return {"kind": "", "why": module}
     # Called through the module, not imported into this one's namespace:
     # the core rule on its own is half the answer here, and a name in this
     # module's namespace is a name the next caller can reach for.
     return record_jobs.repair_offer(record, seed=seed)
+
+
+def module_refusal_why(record: dict) -> str:
+    """Why a record that offers a module of its own does not take what a
+    model's record takes — `""` when it offers a plain model.
+
+    What such a record holds is a component yaml plus a small host model
+    that calls it at one slot (migration 0029). Two things would be wrong
+    about it rather than merely unsupported:
+
+    * Opening a PR, or running the corpus admission, would put a synthetic
+      probe host up for the library — a model nobody asked for, measured
+      against main's tree.
+    * Agent Fix and Refine rewrite a record as a model. Their prompts are
+      built where this is not known, so the host would come back without the
+      component, and the record would still claim to offer it.
+
+    The condition lives here and the sentence is written here; each path
+    refuses at its own door with it (`repair_offer_for` for every repair,
+    `/api/spec/refine`, `launch_spec_pr`, `launch_admission`). Lifting any
+    of them means teaching that path to carry the component through first —
+    for Agent Fix, that is `spec_generations.update_spec`, the one bundle
+    writer that does not carry `offers_component`."""
+    component = (record or {}).get("offers_component")
+    if not component:
+        return ""
+    return (f"this record offers the module {component}, not a model. A "
+            "module of your own is changed by asking the agent for it again, "
+            "and it is yours rather than the library's.")
 
 
 def superseded_refusal(model_id: str, library_spec: str, action: str) -> dict:

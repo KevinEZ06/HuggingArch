@@ -270,3 +270,66 @@ def test_inference_prices_the_callers_own_model_and_refuses_it_to_others(
     # and the overlay is the server's answer, never a request field
     assert client.post("/inference/estimate", headers=_auth(user_token),
                        json={**body, "serving_overlay": "/etc"}).status_code == 422
+
+
+def test_a_module_of_your_own_is_not_one_of_your_models(
+        client, user_token, described, monkeypatch):
+    """A record that offers a component holds a module, not a model: "my
+    models" leaves it out and "my modules" lists it, each reading the record
+    where that is declared. Nothing reads it off the spec — a host model
+    looks like any other model."""
+    module = {**_row(), "id": "rec-2", "model_id": "custom:gate-probe",
+              "offers_component": "sliding_window_gate"}
+    monkeypatch.setattr(
+        "backend.spec_worker.records.list_for_owner",
+        lambda uid, strict=False: [module, {**_row(), "model_id": "custom:tiny"}])
+    monkeypatch.setattr("backend.service.module_variants.list_for_user",
+                        lambda uid, component=None: [])
+
+    mine = client.get("/api/spec/describe/mine", headers=_auth(user_token)).json()
+    assert [m["model_id"] for m in mine["models"]] == ["custom:tiny"]
+
+    modules = client.get("/api/account/modules", headers=_auth(user_token)).json()
+    assert [m["component"] for m in modules["own"]] == ["sliding_window_gate"]
+    assert modules["own"][0]["host_model_id"] == "custom:gate-probe"
+    assert modules["own"][0]["kind"] == "own_graph"
+
+
+def _module_record() -> dict:
+    return {"id": "rec-2", "user_id": "u", "model_id": "custom:gate-probe",
+            "status": "generated", "offers_component": "sliding_window_gate"}
+
+
+def test_a_module_record_takes_no_repair(client):
+    """Agent Fix and a repair campaign would rewrite the host as a plain
+    model and drop the component, so the one rule that owns "does this
+    record take a repair at all" refuses it — and every repair reader comes
+    through there. A record offering nothing passes untouched."""
+    from backend.service.routes import spec as _spec_routes
+    module = _module_record()
+    assert _spec_routes.repair_offer_for(module)["kind"] == ""
+    assert "sliding_window_gate" in _spec_routes.repair_offer_for(module)["why"]
+    assert _spec_routes.repair_offer_for(
+        {**module, "offers_component": None})["kind"] != ""
+
+
+# One test per launcher, not one parametrized over both: only the first case
+# of a parametrize is in the default set (`tests/conftest.py`), so a second
+# case would be a door the push and deploy gates never check.
+def test_a_module_record_is_not_admitted_to_the_corpus(client):
+    """The corpus admission would measure a synthetic probe host against
+    main's tree and leave a maintainer-facing report on a review row. It
+    starts here whichever review asked for it — including a PASS, which
+    starts it itself — so it refuses here."""
+    from backend.service.routes import spec as _spec_routes
+    refused = _spec_routes.launch_admission(_module_record(), review_id="rev-1")
+    assert "not a model" in refused["message"]
+
+
+def test_a_module_record_is_not_offered_as_a_pull_request(client):
+    """Open PR and update-pr both start here, so the host of a module of
+    one's own is never put up for the library."""
+    from backend.service.routes import spec as _spec_routes
+    refused = _spec_routes.launch_spec_pr(_module_record(), {"id": "rev-1"},
+                                          update=False)
+    assert "not a model" in refused["message"]

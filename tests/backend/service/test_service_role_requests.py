@@ -111,7 +111,28 @@ class TestTableCallers:
         assert _body(req) == {"p_user_id": "u", "p_model_id": "o/m", "p_spec_yaml": "y",
                               "p_snapshot_json": {}, "p_new_component_yamls": [],
                               "p_agent_cli": None, "p_agent_model": None,
-                              "p_run_started_at": "2026-10-01T00:00:00+00:00"}
+                              "p_run_started_at": "2026-10-01T00:00:00+00:00",
+                              # a turn that writes a model declares no module
+                              "p_offers_component": None}
+
+    def test_a_fixs_patch_names_the_bundle_and_nothing_else(self, httpx_mock):
+        """What makes the sticky `offers_component` rule safe for Agent Fix:
+        its PATCH writes the bundle and names no other column, so the field
+        stands (migration 0029). The rule is sound only while that holds AND
+        fix is refused for a record that offers a module
+        (`routes/spec.py` `module_refusal_why`) — if this body ever grows a
+        column without the field, a module would quietly change kind."""
+        from backend.service import spec_generations
+        httpx_mock.add_response(method="PATCH", json=[{"id": "r1"}])
+        assert spec_generations.update_spec(
+            "r1", spec_yaml="y", new_component_yamls=[]) is True
+        # (it sends `Prefer: return=representation` on purpose, so a
+        # wrong-owner no-op is distinguishable from a real update)
+        assert set(_body(_only_request(httpx_mock))) == {
+            "spec_yaml", "new_component_yamls"}
+        # and the one declared column set carries the field both lists read
+        assert "offers_component" in spec_generations._SUMMARY_COLUMNS
+        assert "offers_component" in spec_generations._RECORD_COLUMNS
 
     def test_spec_generations_list(self, httpx_mock):
         from backend.service import spec_generations

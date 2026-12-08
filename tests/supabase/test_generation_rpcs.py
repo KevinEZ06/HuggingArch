@@ -34,6 +34,8 @@ import pytest
 
 pg = pytest.importorskip("pg8000.native")
 
+from tests import offers_component as _oc
+
 ROOT = Path(__file__).resolve().parents[2]
 SUPABASE = ROOT / "supabase"
 
@@ -142,16 +144,17 @@ U = str(uuid.uuid4())
 M = "org/model"
 
 
-def rec_gen(c, at, yaml="ok", user=U):
+def rec_gen(c, at, yaml="ok", user=U, offers_component=None):
     return json.loads(json.dumps(c.run(
-        "SELECT public.record_generation(CAST(:u AS uuid), :m, :y, '{}'::jsonb, '[]'::jsonb, 'claude', NULL, :at)",
-        u=user, m=M, y=yaml, at=at)[0][0]))
+        "SELECT public.record_generation(CAST(:u AS uuid), :m, :y, '{}'::jsonb, '[]'::jsonb, 'claude', NULL, :at, :oc)",
+        u=user, m=M, y=yaml, at=at, oc=offers_component)[0][0]))
 
 
-def rec_pending(c, at, yaml="blocked", gaps=None, user=U):
+def rec_pending(c, at, yaml="blocked", gaps=None, user=U, offers_component=None):
     return c.run(
-        "SELECT public.record_pending_generation(CAST(:u AS uuid), :m, :y, '{}'::jsonb, '[]'::jsonb, 'claude', NULL, CAST(:g AS jsonb), 'ev1', :at)",
-        u=user, m=M, y=yaml, g=json.dumps(gaps or [{"capability": "cap"}]), at=at)[0][0]
+        "SELECT public.record_pending_generation(CAST(:u AS uuid), :m, :y, '{}'::jsonb, '[]'::jsonb, 'claude', NULL, CAST(:g AS jsonb), 'ev1', :at, :oc)",
+        u=user, m=M, y=yaml, g=json.dumps(gaps or [{"capability": "cap"}]), at=at,
+        oc=offers_component)[0][0]
 
 
 def transition(c, rid, rev, to, **kw):
@@ -453,12 +456,45 @@ def test_non_admin_reads_refused(c):
 
 def test_writes_are_service_role_only(c):
     for role in ("authenticated", "anon"):
-        for fn in ("record_generation(uuid, text, text, jsonb, jsonb, text, text, timestamp with time zone)",
-                   "record_pending_generation(uuid, text, text, jsonb, jsonb, text, text, jsonb, text, timestamp with time zone)",
+        for fn in ("record_generation(uuid, text, text, jsonb, jsonb, text, text, timestamp with time zone, text)",
+                   "record_pending_generation(uuid, text, text, jsonb, jsonb, text, text, jsonb, text, timestamp with time zone, text)",
                    "transition_pending_generation(uuid, bigint, text, jsonb, jsonb, text, text, jsonb, text, text, timestamp with time zone)"):
             assert c.run(f"SELECT has_function_privilege('{role}', 'public.{fn}', 'EXECUTE')")[0][0] is False
         assert c.run(f"SELECT has_function_privilege('{role}', 'public.get_spec_generation_runs(integer, integer, text)', 'EXECUTE')")[0][0] is (role == "authenticated")
-    assert c.run("SELECT has_function_privilege('service_role', 'public.record_generation(uuid, text, text, jsonb, jsonb, text, text, timestamp with time zone)', 'EXECUTE')")[0][0] is True
+    assert c.run("SELECT has_function_privilege('service_role', 'public.record_generation(uuid, text, text, jsonb, jsonb, text, text, timestamp with time zone, text)', 'EXECUTE')")[0][0] is True
+
+
+@pytest.mark.parametrize("case", _oc.CASES, ids=[c.name for c in _oc.CASES])
+def test_what_a_record_offers_survives_the_writes_that_do_not_name_it(case, c):
+    """The hosted half of the sticky rule, from the one table the local
+    store is driven through too (`tests/offers_component.py`): the field
+    describes a record's bundle, so every write of the bundle carries it and
+    every write that leaves the bundle alone leaves it standing."""
+    for n, (write, offers) in enumerate(case.writes):
+        if write == _oc.RECORD:
+            rec_gen(c, t(n), offers_component=offers)
+        elif write == _oc.RECORD_PENDING:
+            rec_pending(c, t(n), offers_component=offers)
+        elif write == _oc.PROMOTE:
+            pending = next(r for r in rows(c) if r["status"] == "blocked_by_engine")
+            transition(c, pending["id"], pending["revision"], "promote")
+        elif write == _oc.UPDATE_SPEC:
+            # Agent Fix's PATCH: a bundle write that names no component.
+            c.run("UPDATE public.spec_generations SET spec_yaml = 'fixed', "
+                  "new_component_yamls = '[]'::jsonb WHERE status = 'generated'")
+        else:
+            raise AssertionError(f"unknown write {write}")
+
+    offered = c.run("SELECT offers_component FROM public.spec_generations "
+                    "ORDER BY created_at DESC LIMIT 1")[0][0]
+    assert offered == case.hosted
+    # A status change is a hosted-only lifecycle (the local store has no
+    # status write at all, which is why it is not in the shared table), and
+    # it touches no bundle, so it leaves the field exactly as it stands.
+    c.run("UPDATE public.spec_generations SET status = 'closed' "
+          "WHERE status = 'generated'")
+    assert c.run("SELECT offers_component FROM public.spec_generations "
+                 "ORDER BY created_at DESC LIMIT 1")[0][0] == case.hosted
 
 
 def test_old_backend_writes_still_work(c):

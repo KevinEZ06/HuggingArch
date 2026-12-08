@@ -138,12 +138,21 @@ def _write_leaf(leaf: Path, row: dict) -> None:
     write there keep one. What wrote the content travels in as the
     snapshot's `change` and is taken out of it here: it is a fact about this
     write, so a write that names none has none rather than inheriting the
-    last one's, and it never reaches what the snapshot is published as."""
+    last one's, and it never reaches what the snapshot is published as.
+
+    `offers_component` is the opposite kind of fact and so the opposite
+    rule: it describes the bundle this record holds, not one write, so a
+    write that names none LEAVES THE STANDING VALUE — what the hosted tier
+    gets from migration 0029's sticky parameter. Without it a status change,
+    a promotion, a hand save or a restore would quietly turn a module of
+    one's own back into a plain model."""
     leaf.mkdir(parents=True, exist_ok=True, mode=0o700)
     leaf.chmod(0o700)
     snapshot = dict(row.get("snapshot_json") or {})
     row = {**row, "change": snapshot.pop("change", None), "snapshot_json": snapshot}
     standing = _read_leaf(leaf)
+    if row.get("offers_component") is None and standing is not None:
+        row["offers_component"] = standing.get("offers_component")
     _atomic_write_text(leaf / _RECORD_FILE,
                        json.dumps(row, indent=2, ensure_ascii=False) + "\n")
     if standing is None or any(standing.get(k) != row.get(k) for k in _CONTENT):
@@ -198,6 +207,7 @@ def record(
     agent_cli: Optional[str] = None,
     agent_model: Optional[str] = None,
     run_started_at: Optional[str] = None,
+    offers_component: Optional[str] = None,
 ) -> dict:
     """Record a successful run's spec as this (owner, model)'s working
     candidate, and return the record outcome (`done.record`).
@@ -206,6 +216,9 @@ def record(
     run that carries no user. Local: the one record of (owner, model) is
     overwritten in place as `generated`, the same rule `record_generation`
     applies to the newest MUTABLE row.
+
+    `offers_component` names what this bundle offers as a module of its own,
+    when it does, and is sticky in both tiers (see `_write_leaf`).
     """
     hosted = _hosted()
     if hosted is not None:
@@ -214,7 +227,8 @@ def record(
             snapshot_json=snapshot_json,
             new_component_yamls=new_component_yamls,
             agent_cli=agent_cli, agent_model=agent_model,
-            run_started_at=run_started_at)
+            run_started_at=run_started_at,
+            offers_component=offers_component)
     owner = run_overlay_owner(user_id)
     try:
         with _store_lock:
@@ -243,6 +257,7 @@ def record(
                 "created_at": _now(),
                 "run_started_at": run_started_at or _now(),
                 "revision": _next_revision(standing),
+                "offers_component": offers_component,
                 "engine_gaps": None,
                 "repairable_errors": None,
                 "blocked_engine_version": None,
@@ -275,12 +290,15 @@ def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
     return _read_leaf(_leaf(run_overlay_owner(user_id), model_id))
 
 
-def list_for_owner(user_id: str) -> list[dict]:
+def list_for_owner(user_id: str, *, strict: bool = False) -> list[dict]:
     """The (owner)'s records, newest first, without their bundles. Hosted:
-    `spec_generations.list_for_user`; local: the owner's record files."""
+    `spec_generations.list_for_user`; local: the owner's record files.
+
+    `strict` is the hosted tier's "tell an outage from an empty list"; the
+    local store reads a directory, where empty is empty."""
     hosted = _hosted()
     if hosted is not None:
-        return hosted.list_for_user(user_id)
+        return hosted.list_for_user(user_id, strict=strict)
     owner = run_overlay_owner(user_id)
     rows = [{k: v for k, v in row.items()
              if k not in ("spec_yaml", "new_component_yamls", "snapshot_json")}

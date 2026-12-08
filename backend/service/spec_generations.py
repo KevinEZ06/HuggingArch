@@ -53,10 +53,18 @@ class SpecGenerationsUnavailable(Exception):
 
 #: The record fields every full read returns: the bundle, where the record
 #: stands, and — for a pending record — why (0003 `pending_detail`).
-_RECORD_COLUMNS = ("id,user_id,model_id,spec_yaml,snapshot_json,"
-                   "new_component_yamls,agent_cli,status,pr_url,created_at,"
-                   "revision,run_started_at,pending_detail,"
-                   "blocked_engine_version")
+#: What the account and "my models" lists are drawn from: a record without
+#: its bundle, and without the fields only a whole read needs. One
+#: declaration, because the lists are two readers of it.
+_SUMMARY_COLUMNS = ("id,model_id,agent_cli,status,pr_url,created_at,"
+                    "pending_detail,blocked_engine_version,offers_component")
+
+#: A whole record: the summary, the bundle a version keeps, and the fields a
+#: writer needs. Derived from the summary so a column that belongs to both —
+#: `offers_component` is one — is declared once; the two are not one set
+#: because the lists deliberately leave the heavy columns behind.
+_RECORD_COLUMNS = (f"{_SUMMARY_COLUMNS},user_id,revision,run_started_at,"
+                   "spec_yaml,snapshot_json,new_component_yamls")
 
 
 def _project_pending(row: dict) -> dict:
@@ -117,6 +125,7 @@ def record(
     agent_cli: Optional[str] = None,
     agent_model: Optional[str] = None,
     run_started_at: Optional[str] = None,
+    offers_component: Optional[str] = None,
 ) -> dict:
     """Record a successful run's spec as the (user, model)'s working
     candidate (`record_generation`): the newest `MUTABLE` row is overwritten
@@ -128,7 +137,12 @@ def record(
 
     Called from the spec-worker post-success hook with `user_id` = the
     triggering user's auth.users.id (JWT `sub`). Anonymous / single-user
-    runs pass no user."""
+    runs pass no user.
+
+    `offers_component` names the component this bundle offers as a module of
+    its own, when it does. It is sticky: a write that names none leaves the
+    standing value alone (migration 0029), so only a turn that writes a
+    module declares it, and no later write has to remember to."""
     if not supabase_env.configured() or not user_id:
         return {"outcome": RecordOutcome.NONE.value}
     return _write_rpc("record_generation", {
@@ -140,6 +154,7 @@ def record(
         "p_agent_cli": agent_cli,
         "p_agent_model": agent_model,
         "p_run_started_at": run_started_at or _now(),
+        "p_offers_component": offers_component,
     })
 
 
@@ -155,12 +170,17 @@ def record_pending(
     agent_cli: Optional[str] = None,
     agent_model: Optional[str] = None,
     run_started_at: Optional[str] = None,
+    offers_component: Optional[str] = None,
 ) -> dict:
     """Record an engine-blocked run's spec as the (user, model)'s pending
     record (`record_pending_generation`), beside — never over — its valid
     records. `stale` when a record of this (user, model) holds a bundle from
     a run that began later; else the pending record is inserted or
-    overwritten. Same outcome shape as `record`."""
+    overwritten. Same outcome shape as `record`.
+
+    It carries `offers_component` for the same reason `record` does, and it
+    is the write that gives a module blocked on its first turn its kind: a
+    record born without it would be read as a plain model by the next turn."""
     if not supabase_env.configured() or not user_id:
         return {"outcome": RecordOutcome.NONE.value}
     return _write_rpc("record_pending_generation", {
@@ -174,6 +194,7 @@ def record_pending(
         "p_engine_gaps": engine_gaps,
         "p_engine_version": engine_version,
         "p_run_started_at": run_started_at or _now(),
+        "p_offers_component": offers_component,
     })
 
 
@@ -271,9 +292,13 @@ def _svc() -> tuple[str, dict]:
     return f"{url}/rest/v1/spec_generations", supabase_rest.service_headers(key)
 
 
-def list_for_user(user_id: str) -> list[dict]:
+def list_for_user(user_id: str, *, strict: bool = False) -> list[dict]:
     """Summary of a user's own generation records (newest first) for the
-    account 'My spec generations' view. Omits the heavy spec_yaml payload."""
+    account 'My spec generations' view. Omits the heavy spec_yaml payload.
+
+    `strict` tells an outage from an empty list, as it does on `get` and
+    `get_for_user`: a caller that would otherwise draw "you have none" from
+    a database that could not be read asks for it (`SpecGenerationsUnavailable`)."""
     if not supabase_env.configured():
         return []
     base, headers = _svc()
@@ -282,14 +307,17 @@ def list_for_user(user_id: str) -> list[dict]:
             r = _get(client, base, {
                 "user_id": f"eq.{user_id}",
                 "order": "created_at.desc",
-            }, headers, "id,model_id,agent_cli,status,pr_url,created_at,"
-                        "pending_detail,blocked_engine_version")
+            }, headers, _SUMMARY_COLUMNS)
         if r.status_code >= 400:
             logger.warning(f"spec_generations list failed: {r.status_code} {r.text[:200]}")
+            if strict:
+                raise SpecGenerationsUnavailable(f"spec_generations list {r.status_code}")
             return []
         return [_project_pending(row) for row in (r.json() or [])]
     except httpx.RequestError as e:
         logger.warning(f"spec_generations list errored: {e}")
+        if strict:
+            raise SpecGenerationsUnavailable(f"spec_generations list: {e}") from e
         return []
 
 

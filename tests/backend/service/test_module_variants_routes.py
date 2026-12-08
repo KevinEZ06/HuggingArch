@@ -9,6 +9,8 @@ import uuid
 from .conftest import TEST_SUPABASE_URL
 
 _MV_RE = re.compile(re.escape(f"{TEST_SUPABASE_URL}/rest/v1/user_module_variants") + r"(\?.*)?")
+#: The other half of "my modules": records that offer a module of their own.
+_REC_RE = re.compile(re.escape(f"{TEST_SUPABASE_URL}/rest/v1/spec_generations") + r"(\?.*)?")
 _OWNER = "user-uuid-1"  # the sub minted into user_token (service conftest)
 _V1 = str(uuid.uuid4())
 
@@ -30,16 +32,41 @@ def test_requires_login_on_all_verbs(client):
 
 
 def test_list_returns_own_rows_and_pins_owner(client, user_token, httpx_mock):
+    """Both kinds of "my module", each read from its own owner and saying
+    which kind it is: saved dims over a library component, and a record
+    whose bundle declares the component it offers."""
     httpx_mock.add_response(url=_MV_RE, method="GET", json=[_ROW])
+    httpx_mock.add_response(url=_REC_RE, method="GET", json=[
+        {"id": "rec-2", "model_id": "custom:gate-probe", "status": "generated",
+         "created_at": "2026-12-08T00:00:00Z",
+         "offers_component": "sliding_window_gate"},
+        {"id": "rec-1", "model_id": "custom:tiny", "status": "generated",
+         "created_at": "2026-12-07T00:00:00Z", "offers_component": None}])
     r = client.get("/api/account/modules", headers=_auth(user_token))
     assert r.status_code == 200
     assert [v["name"] for v in r.json()["variants"]] == ["big-kv"]
+    assert [v["kind"] for v in r.json()["variants"]] == ["library_dims"]
+    # the record offering nothing is a model of mine, not a module
+    assert [(m["component"], m["host_model_id"], m["kind"])
+            for m in r.json()["own"]] == [
+        ("sliding_window_gate", "custom:gate-probe", "own_graph")]
     req = httpx_mock.get_request(method="GET", url=_MV_RE)
     assert f"user_id=eq.{_OWNER}" in str(req.url)
 
 
 def test_list_failure_is_502_not_a_fake_empty(client, user_token, httpx_mock):
     httpx_mock.add_response(url=_MV_RE, method="GET", status_code=500, json={})
+    r = client.get("/api/account/modules", headers=_auth(user_token))
+    assert r.status_code == 502
+
+
+def test_a_records_outage_is_said_not_drawn_as_having_no_modules(
+        client, user_token, httpx_mock):
+    """The same rule for the other half of the list: an answer whose
+    variants half refuses to fake an empty cannot have its own-graph half
+    quietly report "you have none" when the records could not be read."""
+    httpx_mock.add_response(url=_MV_RE, method="GET", json=[_ROW])
+    httpx_mock.add_response(url=_REC_RE, method="GET", status_code=500, json={})
     r = client.get("/api/account/modules", headers=_auth(user_token))
     assert r.status_code == 502
 
