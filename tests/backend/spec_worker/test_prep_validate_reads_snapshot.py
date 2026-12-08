@@ -41,7 +41,7 @@ def test_prep_validates_after_the_snapshot_is_staged(
     monkeypatch.setattr(mod, body, lambda *a, **k: "")
     seen = []
     monkeypatch.setattr(
-        mod, "_invoke_validate",
+        mod, "validate_report",
         lambda *a, **k: seen.append(sorted(
             p.name for p in (Path(tmp_path) / "snapshots").glob("*.json"))) or {})
 

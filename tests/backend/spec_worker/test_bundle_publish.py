@@ -9,6 +9,11 @@ from unittest.mock import patch
 
 import pytest
 
+from backend.arch.validate._analysable import (
+    ENGINE_KIND,
+    SPEC_KIND,
+    engine_gap_entries,
+)
 from backend.spec_worker import fixer, worker
 from backend.spec_worker.bundle import BundleFile, FormalSource, normalize_bundle
 from backend.spec_worker.describe_target import DescribeTarget
@@ -35,7 +40,7 @@ def _publish(tmp_path: Path, model_id: str):
         val_result=_VALID,
         seeded=False,
         code_revision="pinned",
-    )
+        offers_component=None)
 
 
 def test_publish_flattens_agent_base_and_inherited_draft(tmp_path, monkeypatch):
@@ -114,7 +119,8 @@ def test_mimo_r3_regenerate_that_only_edits_base_is_no_output(tmp_path):
          patch("backend.arch.validate.validate") as validate:
         downgrade, result = worker._verify_spec_output(
             model_id, io.StringIO(), started_at=old_mtime + 100,
-            root=str(tmp_path), seeded=False)
+            root=str(tmp_path), seeded=False,
+            offers_component=None)
 
     assert downgrade is not None
     assert downgrade.kind == "no_output"
@@ -148,7 +154,8 @@ def test_publish_missing_draft_is_validation_failure_with_no_writes(tmp_path, mo
          patch("backend.arch.validate.validate") as validate:
         verdict, result = worker._verify_spec_output(
             model_id, io.StringIO(), started_at=0.0,
-            root=str(tmp_path), seeded=False)
+            root=str(tmp_path), seeded=False,
+            offers_component=None)
     assert verdict is not None
     assert verdict.error_kind == "spec_bundle_incomplete"
     assert result is None
@@ -273,7 +280,8 @@ def test_refine_no_edit_publish_round_trips_formal_proposal(
         "acme/Fork", io.StringIO(), started_at=time.time() - 1,
         user_id="user-1", agent_cli="claude", target_root=target_root,
         val_result=_VALID, seeded=True, seed_bundle=seed,
-        code_revision="pinned")
+        code_revision="pinned",
+        offers_component=None)
 
     assert downgrade is None
     assert len(records) == 1
@@ -316,7 +324,8 @@ def test_selfhost_shared_tree_publish_collects_fresh_provenance(
     downgrade = worker._publish_to_cache(
         model_id, io.StringIO(), started_at=started_at,
         user_id=None, agent_cli="claude", target_root=None,
-        val_result=_VALID, seeded=False, code_revision="pinned")
+        val_result=_VALID, seeded=False, code_revision="pinned",
+        offers_component=None)
 
     assert downgrade is None
     assert len(caches) == 1
@@ -365,7 +374,8 @@ def test_selfhost_formal_namesake_conflict_is_validation_before_cache(
     downgrade = worker._publish_to_cache(
         model_id, io.StringIO(), started_at=started_at,
         user_id=None, agent_cli="claude", target_root=None,
-        val_result=_VALID, seeded=False, code_revision="pinned")
+        val_result=_VALID, seeded=False, code_revision="pinned",
+        offers_component=None)
 
     assert downgrade is not None
     assert downgrade.kind == "validation"
@@ -395,7 +405,8 @@ def test_selfhost_malformed_draft_is_validation_before_validate(tmp_path, monkey
          patch("backend.arch.validate.validate") as validate:
         verdict, result = worker._verify_spec_output(
             model_id, io.StringIO(), started_at=started_at,
-            root=None, seeded=False)
+            root=None, seeded=False,
+            offers_component=None)
 
     assert verdict is not None
     assert verdict.kind == "validation"
@@ -411,13 +422,14 @@ def test_publish_fallback_validate_gates_the_publish(tmp_path, monkeypatch):
            f"match: {{model_id: [{model_id}]}}\n")
     seen = []
     monkeypatch.setattr(
-        worker, "_invoke_validate",
+        worker, "validate_report",
         lambda *a, **k: seen.append(a) or {"valid": False, "errors": ["x"]})
     log = io.StringIO()
     worker._publish_to_cache(
         model_id, log, started_at=0.0, user_id="user-1",
         agent_cli="claude", target_root=str(tmp_path),
-        val_result=None, seeded=False)
+        val_result=None, seeded=False,
+        offers_component=None)
     assert seen
     assert "SKIP — spec failed validate" in log.getvalue()
 
@@ -461,3 +473,62 @@ def test_both_record_writes_say_what_the_turn_offers(tmp_path, monkeypatch):
 
     assert [k["offers_component"] for k in kept] == ["sliding_window_gate"]
     assert [p["offers_component"] for p in pending] == ["sliding_window_gate"]
+
+
+def test_a_module_is_kept_only_if_it_benches(tmp_path, monkeypatch):
+    """The keep-gate is inside the verdict, not beside it. Four places keep a
+    bundle (this run's verdict gate, the publish fallback, a hand save or
+    restore, and a pending record's re-check) and each asks `invoke_verdict`,
+    so none of them can keep a module no sane host calls — validate alone
+    would pass this spec, because a draft nobody calls is not a spec error.
+    """
+    from tests.own_module import MODEL_ID, MODULE, own_module_overlay
+
+    monkeypatch.setattr(worker, "validate_report",
+                        lambda *a, **k: dict(_VALID))
+    overlay = own_module_overlay(tmp_path, monkeypatch, in_its_slot=False)
+
+    verdict = worker.invoke_verdict(MODEL_ID, None, overlay,
+                                    offers_component=MODULE)
+    assert verdict["valid"] is False
+    assert any(MODULE in error for error in verdict["errors"])
+    # Whose fix it is travels with the refusal: this one is the spec's, so
+    # the repair loop gets it with a declaration and a fix, and the run is
+    # NOT reported as blocked by the engine.
+    (refusal,) = verdict["analysis_refusals"]
+    assert refusal["kind"] == SPEC_KIND
+    assert refusal["fix"] and refusal["declaration"]
+    assert verdict["blocked_by_engine"] is False
+    # A record that offers no module is not asked the question at all: the
+    # same spec, kept.
+    assert worker.invoke_verdict(MODEL_ID, None, overlay,
+                                 offers_component=None)["errors"] == []
+
+
+def test_a_module_the_engine_cannot_evaluate_blocks_instead_of_failing(
+        tmp_path, monkeypatch):
+    """An engine gap met in the bench must land as an engine refusal, not as
+    a crash. The walk raises `NotImplementedError` for a construct it does
+    not do yet (`layout/propagation.py`, `attention_plan.py`, …) — and
+    validate never meets those, because it does not isolate a component. If
+    that escaped, `_on_success` would read it as a crash and the pending
+    record this gate argues for would be the thing thrown away.
+    """
+    from tests.own_module import MODEL_ID, MODULE, own_module_overlay
+
+    monkeypatch.setattr(worker, "validate_report",
+                        lambda *a, **k: dict(_VALID))
+    monkeypatch.setattr(
+        worker, "bench_in_host",
+        lambda *a, **k: (_ for _ in ()).throw(
+            NotImplementedError("sliding window decode on this cache")))
+    overlay = own_module_overlay(tmp_path, monkeypatch)
+
+    verdict = worker.invoke_verdict(MODEL_ID, None, overlay,
+                                    offers_component=MODULE)
+    assert verdict["blocked_by_engine"] is True
+    (refusal,) = verdict["analysis_refusals"]
+    assert refusal["kind"] == ENGINE_KIND
+    # What a blocked record stores and shows, read off the finding itself.
+    (gap,) = engine_gap_entries(verdict)
+    assert "sliding window decode" in gap["capability"]

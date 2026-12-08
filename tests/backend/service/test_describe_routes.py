@@ -45,8 +45,11 @@ def _broken_spec() -> str:
 
 
 def _row() -> dict:
+    # Every column the record store declares, `offers_component` included:
+    # a row that cannot say what it offers is a row the keep-gate would
+    # have to guess about (`records._read_leaf`, `_SUMMARY_COLUMNS`).
     return {"id": "rec-1", "model_id": MODEL, "status": "generated",
-            "revision": 3,
+            "revision": 3, "offers_component": None,
             "spec_yaml": _spec(), "new_component_yamls": [],
             "snapshot_json": {"model_id": MODEL, "config": _config(),
                               "description": "Llama-3.2-1B, kept"}}
@@ -495,6 +498,27 @@ def test_a_hand_edit_that_stops_listing_the_module_is_refused(
                           "config": _config()})
     assert r.status_code == 409, r.json()
     assert r.json()["status"] == "drops_module"
+    assert recorded == []
+
+
+def test_a_hand_edit_that_takes_the_module_out_of_its_slot_is_refused(
+        client, user_token, described, monkeypatch):
+    """The keep-gate, at the door a hand edit comes through: only `spec_yaml`
+    is editable, so a save can point the slot back at a library component
+    while the record goes on offering the draft — and the draft, still
+    carried and still listed, would have no call site. A module is kept only
+    if it benches in its host (`module_bench.bench_in_host`, asked through
+    `worker.invoke_verdict`), which is taken at a call."""
+    rows, recorded = described
+    _as_module(rows, monkeypatch)
+    unbound = _module_spec().replace(f"  attention: {_MODULE}\n",
+                                     "  attention: gqa_attention\n")
+    r = client.post("/api/spec/describe/save", headers=_auth(user_token),
+                    json={"name": "tiny", "spec_yaml": unbound,
+                          "config": _config()})
+    body = r.json()
+    assert body["success"] is False, body
+    assert any(_MODULE in e for e in body["errors"]), body
     assert recorded == []
 
 

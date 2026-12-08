@@ -39,7 +39,7 @@ from backend.spec_worker.outcome import (
     RecheckOutcome,
     RecordOutcome,
 )
-from backend.spec_worker.worker import _invoke_validate
+from backend.spec_worker.worker import invoke_verdict
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,14 @@ class RecordRecheck:
             root = _overlay.seed_recheck_overlay(
                 self.actor_id, self.record_id, model_id, bundle,
                 rec.get("snapshot_json"))
-            result = _invoke_validate(model_id, None, root)
+            # A re-check that passes PROMOTES this record (`_write`), so
+            # it is a keep point and asks for a verdict, not for validate.
+            # "The engine cannot evaluate this yet" is exactly what expires
+            # here: validate passing means it can, so this is the first
+            # moment the module's bench can run at all.
+            result = invoke_verdict(
+                model_id, None, root,
+                offers_component=rec["offers_component"])
         except Exception as exc:  # infrastructure: nothing is judged
             logger.warning("recheck validate failed for %s", self.record_id,
                            exc_info=True)

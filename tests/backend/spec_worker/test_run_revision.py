@@ -8,7 +8,7 @@ and the run is stamped with both revisions.
 
 `subprocess.run` is the only seam faked: `git` calls read a mutable HEAD,
 the validate CLI returns a fixed JSON result. `_code_revision` and
-`_invoke_validate` run for real.
+`validate_report` run for real.
 """
 from __future__ import annotations
 
@@ -120,7 +120,8 @@ def test_fix_gate_survives_a_commit_mid_run(monkeypatch, tmp_path, checkout):
     log = io.StringIO()
     downgrade, val_result = W._verify_spec_output(
         "org/m", log, started_at=0.0, root=root, seeded=True,
-        code_revision=_SHA_A)
+        code_revision=_SHA_A,
+        offers_component=None)
     assert downgrade is None
     assert val_result == {"valid": True, "errors": []}
     assert _SHA_A[:12] in log.getvalue() and _SHA_B[:12] in log.getvalue()
@@ -136,7 +137,8 @@ def test_new_validator_errors_after_a_commit_stay_repairable(
     checkout.validate = {"valid": False, "errors": ["new rule"]}
     downgrade, _ = W._verify_spec_output(
         "org/m", io.StringIO(), started_at=0.0, root=root, seeded=True,
-        code_revision=_SHA_A)
+        code_revision=_SHA_A,
+        offers_component=None)
     assert downgrade.kind == "validation"
     assert W._repair_prompt_fn("org/m")(
         downgrade.reason, {"downgrade": downgrade})

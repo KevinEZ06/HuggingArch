@@ -269,10 +269,11 @@ class TestVerifySpecOutput(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self._overlay_with_spec(tmp, model_id)
             with patch("backend.spec_worker._op_chain.find_fresh_gap", return_value=None), \
-                 patch("backend.spec_worker.worker._invoke_validate",
+                 patch("backend.spec_worker.worker.validate_report",
                        return_value={"valid": True, "errors": []}) as v:
                 downgrade, result = worker._verify_spec_output(
-                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=True)
+                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=True,
+                    offers_component=None)
             self.assertIsNone(downgrade)                 # success, not a downgrade
             self.assertEqual(result, {"valid": True, "errors": []})
             v.assert_called_once()
@@ -285,10 +286,11 @@ class TestVerifySpecOutput(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self._overlay_with_spec(tmp, model_id)
             with patch("backend.spec_worker._op_chain.find_fresh_gap", return_value=None), \
-                 patch("backend.spec_worker.worker._invoke_validate",
+                 patch("backend.spec_worker.worker.validate_report",
                        return_value={"valid": False, "errors": ["-30GB unmatched"]}):
                 downgrade, result = worker._verify_spec_output(
-                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=True)
+                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=True,
+                    offers_component=None)
             self.assertIsNotNone(downgrade)
             self.assertEqual(downgrade.kind, "validation")
             self.assertIn("-30GB unmatched", downgrade.reason)
@@ -302,7 +304,8 @@ class TestVerifySpecOutput(unittest.TestCase):
             (Path(tmp) / "models").mkdir()            # empty: a fresh generate wrote nothing
             with patch("backend.spec_worker._op_chain.find_fresh_gap", return_value=None):
                 downgrade, result = worker._verify_spec_output(
-                    "org/Model-X", io.StringIO(), started_at=1e18, root=tmp, seeded=False)
+                    "org/Model-X", io.StringIO(), started_at=1e18, root=tmp, seeded=False,
+                    offers_component=None)
             self.assertIsNotNone(downgrade)
             self.assertEqual(downgrade.kind, "no_output")
             self.assertIsNone(result)
@@ -319,10 +322,11 @@ class TestVerifySpecOutput(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self._overlay_with_spec(tmp, model_id)   # stale valid yaml in the leaf
             with patch("backend.spec_worker._op_chain.find_fresh_gap", return_value=None), \
-                 patch("backend.spec_worker.worker._invoke_validate",
+                 patch("backend.spec_worker.worker.validate_report",
                        return_value={"valid": True, "errors": []}) as v:
                 downgrade, result = worker._verify_spec_output(
-                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=False)
+                    model_id, io.StringIO(), started_at=1e18, root=tmp, seeded=False,
+                    offers_component=None)
             self.assertIsNotNone(downgrade)
             self.assertEqual(downgrade.kind, "no_output")
             self.assertIsNone(result)
@@ -383,7 +387,8 @@ class TestPublishRecordsStampedSpec(unittest.TestCase):
                     model_id, io.StringIO(), started_at=0.0,
                     user_id="user-1", agent_cli="claude", target_root=tmp,
                     val_result={"valid": True, "errors": []}, seeded=True,
-                    code_revision="pinned")
+                    code_revision="pinned",
+                    offers_component=None)
 
         self.assertTrue(seen, "spec_generations.record was never called")
         match = _yaml.safe_load(seen["spec_yaml"])["match"]

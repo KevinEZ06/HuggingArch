@@ -36,6 +36,7 @@ from backend._agent_runner.runner import sse as _sse
 from backend.agents.base import AgentEnd
 from backend.custom_id import is_custom_id
 from backend.hf.metadata import stored_without_checkpoint
+from backend.playground.module_bench import bench_in_host
 from backend.spec_worker.overlay import (
     has_resumable_draft,
     is_anonymous_overlay,
@@ -46,10 +47,13 @@ from backend.spec_worker.overlay import (
 
 from backend.arch.loader import SpecLoadError
 from backend.fingerprint import engine_version
+from backend.arch.validate import INFRASTRUCTURE
 from backend.arch.validate._analysable import (
     ENGINE_KIND,
+    Refusal,
     engine_gap_entries,
     only_unattributed,
+    refusal_finding,
 )
 
 from .limits import (
@@ -644,16 +648,24 @@ def _record_blocked(model_id: str, log_file: IO, started_at: float,
     return outcome
 
 
-def _invoke_validate(model_id: str, spec_stem: Optional[str],
-                     overlay_dir: Optional[str]) -> dict:
-    """The same CLI entry the agent is allowed to run.
+def validate_report(model_id: str, spec_stem: Optional[str],
+                    overlay_dir: Optional[str]) -> dict:
+    """What is wrong with this spec, for a reader that KEEPS NOTHING: the
+    report Agent Fix's work order and the review prompt are built from
+    (`fixer`, `reviewer`).
 
-    The sandboxed agent does `python -m backend.inference.validate` against the
-    checkout on disk (`PYTHONPATH` = repo root). The long-lived backend
-    process keeps whatever it imported at boot. A fresh interpreter for
-    the verdict gate is the same package the agent runs, without a
-    second validate implementation. Callers stamp the result with a
-    `RunRevision`.
+    The door for a reader that keeps something is `invoke_verdict`, which
+    answers a different question — validate alone does not say whether a
+    record offers what it claims. Two named doors, because the one caller
+    that reached past them for plain validate (a pending record's re-check)
+    is exactly the keep point the gate was missed at.
+
+    This is the same CLI entry the agent is allowed to run. The sandboxed
+    agent does `python -m backend.inference.validate` against the checkout
+    on disk (`PYTHONPATH` = repo root). The long-lived backend process keeps
+    whatever it imported at boot. A fresh interpreter for the verdict gate
+    is the same package the agent runs, without a second validate
+    implementation. Callers stamp the result with a `RunRevision`.
     """
     root = str(Path(__file__).resolve().parents[2])
     cmd = [sys.executable, "-m", "backend.inference.validate", model_id]
@@ -677,9 +689,66 @@ def _invoke_validate(model_id: str, spec_stem: Optional[str],
     return json.loads(stdout)
 
 
+def invoke_verdict(model_id: str, spec_stem: Optional[str],
+                   overlay_dir: Optional[str], *,
+                   offers_component: Optional[str]) -> dict:
+    """Whether this spec may be KEPT: validate's verdict, plus the gate a
+    record that offers a module owes on top of it — the module has to bench
+    inside its host (`module_bench.bench_in_host`).
+
+    One door, because four places keep a bundle (this run's verdict gate,
+    the publish fallback, a hand save or restore in
+    `routes/describe._store_validated`, and a pending record's re-check in
+    `service/record_recheck`) and a gate each of them had to *remember* to
+    call is missed by one of them — it was. They ask for a verdict; the
+    bench is inside it. `offers_component` has no default for the same
+    reason: a keeper that does not say what it is keeping cannot be
+    written, so the fifth keep point cannot be silent. A reader that keeps
+    nothing asks `validate_report` instead.
+
+    The answer has validate's own shape, including `analysis_refusals` and
+    `blocked_by_engine`, because a refused bench is one of the refusals
+    those fields already classify: a spec refusal goes to the repair loop
+    with its declaration and fix, an engine gap blocks the run and keeps
+    the record for when the engine catches up. Flattening it to a sentence
+    would have thrown that away — and an engine gap raised as
+    `NotImplementedError` would have escaped as a crash, discarding the
+    pending record this very gate argues for.
+
+    The two halves run in different interpreters, on purpose and not
+    symmetrically: validate goes out to a fresh one because that is the
+    package the agent itself runs (see `validate_report`), while the bench
+    runs HERE, in the long-lived process, because the fact it has to hand
+    back is a typed exception and a typed exception does not cross a
+    subprocess boundary — it would arrive as text, and `Refusal.of` would
+    have nothing to classify. The cost is that the bench half judges with
+    whatever this process imported at boot, so a deployment mid-upgrade
+    could bench on older engine code than it validates on; a deploy
+    restarts the process (`ha restart`), which closes that window.
+    """
+    result = validate_report(model_id, spec_stem, overlay_dir)
+    if result.get("errors") or not offers_component:
+        return result
+    try:
+        bench_in_host(offers_component, model_id, overlay_dir=overlay_dir)
+    except INFRASTRUCTURE:
+        # Nothing was judged: a hub timeout is not a verdict on the spec.
+        raise
+    except Exception as exc:
+        finding = refusal_finding([Refusal.of(
+            exc, deployment="one rank", stage="module bench")])
+        refusals = [*(result.get("analysis_refusals") or []),
+                    finding.as_dict()]
+        return {**result, "valid": False, "errors": [finding.detail],
+                "analysis_refusals": refusals,
+                "blocked_by_engine": finding.kind == ENGINE_KIND}
+    return result
+
+
 def _verify_spec_output(model_id: str, log_file: IO, started_at: float,
                         root: Optional[str] = None, *, seeded: bool = False,
-                        code_revision: Optional[str] = None
+                        code_revision: Optional[str] = None,
+                        offers_component: Optional[str]
                         ) -> tuple[Optional[Downgrade], Optional[dict]]:
     """Verdict gate for a clean agent exit. The agent CLI reports success on a
     plain exit-0 — but a run that wrote NO fresh model yaml did not actually
@@ -747,7 +816,8 @@ def _verify_spec_output(model_id: str, log_file: IO, started_at: float,
         revision = RunRevision.since(code_revision)
         log_file.write(f"[verdict] {revision.stamp()}\n")
         log_file.flush()
-        result = _invoke_validate(model_id, model_yaml.stem, root)
+        result = invoke_verdict(model_id, model_yaml.stem, root,
+                                offers_component=offers_component)
         errors = tuple(str(error) for error in (result.get("errors") or []))
         if not errors:
             return None, result
@@ -795,7 +865,12 @@ def _publish_to_cache(
     run_started_at: Optional[str] = None,
     record_result: Optional[dict] = None,
     snapshot_fields: Optional[dict] = None,
-    offers_component: Optional[str] = None,
+    *,
+    #: No default, like `invoke_verdict`'s: this is a keep point (it writes
+    #: `cached_specs` and the user's record, and calls the gate itself when
+    #: `val_result is None`), so a caller that does not say what it is
+    #: keeping must not be writable.
+    offers_component: Optional[str],
     still_owned: Callable[[], bool] = lambda: True,
 ) -> Optional[Downgrade]:
     """Write-through to Supabase `cached_specs` so other VMs can skip
@@ -882,8 +957,9 @@ def _publish_to_cache(
                 f"{RunRevision.since(code_revision).stamp()}\n")
             log_file.flush()
             try:
-                val_result = _invoke_validate(
-                    model_id, model_yaml_path.stem, target_root)
+                val_result = invoke_verdict(
+                    model_id, model_yaml_path.stem, target_root,
+                    offers_component=offers_component)
             except Exception as e:
                 log_file.write(
                     f"[cache-publish] SKIP — validate raised "
@@ -1125,6 +1201,7 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
     downgrade, val_result = _verify_spec_output(
         model_id, log_file, started_at, root=target_root, seeded=seeded,
         code_revision=prep_result.get("code_revision"),
+        offers_component=_offers_component(prep_result),
     )
     if downgrade:
         # The runner's contract is a reason string; the typed verdict rides
@@ -1170,15 +1247,19 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
 
 
 def _offers_component(prep_result: dict) -> Optional[str]:
-    """What the record this run writes offers, from the turn's target
-    (`describe_target.DescribeTarget`, put on `prep_result` by the route
-    that started the turn). A run with no target — every generate and
-    refine — writes a model, which offers nothing.
+    """What the record this run writes offers, from the run's target
+    (`describe_target.DescribeTarget`). Two producers put one on
+    `prep_result`, and both read it off the same authority: a describe turn
+    is built from the request and, for a follow-up, from the record it
+    continues (`routes/describe`); a fix re-walks an existing record, so
+    `record_jobs` builds it from that record's own `offers_component`. A run
+    with neither — every generate and refine — writes a model, which offers
+    nothing.
 
-    Read in one place and handed to both writes, the successful one and the
-    engine-blocked one: a module blocked on its first turn is still a
-    module, and a record born without this would be read as a plain model
-    by the next turn."""
+    Read in one place and handed to every write and every verdict: a module
+    blocked on its first turn is still a module, a record born without this
+    would be read as a plain model by the next turn, and a keep point that
+    asked a laxer question would be the gate's hole."""
     target = prep_result.get("target")
     return target.offers_component if target is not None else None
 

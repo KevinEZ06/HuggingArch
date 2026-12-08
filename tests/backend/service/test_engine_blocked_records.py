@@ -15,6 +15,7 @@ from backend.service import record_recheck as RC
 from backend.service import spec_generations as _gens
 from backend.service.routes import spec as _spec
 from backend.spec_worker import runtime
+from backend.spec_worker import worker as _worker
 from backend.spec_worker.outcome import GenerationStatus, RecheckOutcome
 from .conftest import mock_admins_yes
 
@@ -34,6 +35,11 @@ def _pending(status="blocked_by_engine", **kw):
             "spec_yaml": "match: {model_id: [acme/Foo]}\n",
             "new_component_yamls": [], "snapshot_json": {"config": {}},
             "status": status, "revision": 4, "engine_gaps": [GAP],
+            # Declared by the record row (`_SUMMARY_COLUMNS`), so a real
+            # record always answers it; the re-check reads it, not `.get`,
+            # because a row that cannot say what it offers must not be the
+            # row that silently skips the gate.
+            "offers_component": None,
             "blocked_engine_version": "ev-old", **kw}
 
 
@@ -54,7 +60,11 @@ def recheck(monkeypatch):
         if isinstance(answer, Exception):
             raise answer
         return answer
-    monkeypatch.setattr(RC, "_invoke_validate", validate)
+    # The stub goes on plain validate, inside the worker — NOT on the door the
+    # re-check asks (`invoke_verdict`), which also runs the gate a record
+    # offering a module owes. Stubbing the door would short that gate out at
+    # the very keep point it was once missed at.
+    monkeypatch.setattr(_worker, "validate_report", validate)
 
     def transition(rid, **kw):
         state["writes"].append(("transition", kw))

@@ -205,14 +205,32 @@ not applied there yet.
   the record back afterwards has nothing to undo it with.
 - **The plumbing lands here, not in B4, because this gate is its first
   consumer.** `module_bench` asks the library loader for its host today
-  (`module_bench.py:3506` `get_default_loader()` then `_match_model`, and
-  five more sites: `:473`, `:566`, `:2770`, `:2819`, `:2931`), and a
-  `custom:<name>` host exists only inside a user's overlay, where the
-  default loader cannot see it. So B3 takes `overlay_dir` and routes through
+  (`get_default_loader()` then `_match_model`), and a `custom:<name>` host
+  exists only inside a user's overlay, where the default loader cannot see
+  it. So B3 takes `overlay_dir` and routes through
   `arch.loader.serving_loader`. Keeping that in B4 would leave B3's
   implementer with a gate that cannot see its host, and the cheapest way out
   is a second path that loads a draft component by hand — the shape this
   whole plan exists to avoid.
+- **Correction to this plan, made while implementing it** (and stated for
+  the design reviewer): the six `get_default_loader()` sites this section
+  originally listed are not one class, and only **one** of them takes the
+  overlay. `module_bench`'s own loader is the entry every benched row flows
+  through (`_match_model`, `component_calls`, `_call_site`,
+  `inject_component` all receive it), and `loader.overlay_for(model_id)`
+  then answers with the overlay for the caller's own model, so that one
+  construction is the whole change. The other four — `snapshot_specs`,
+  `_encoder_only_components`, `list_library_components`, `component_bindings` —
+  answer about the **shared library** ("which components exist", "which
+  shipped models bind this one") and each fills a **process-global cache**
+  with no owner in the key (`_snapshot_specs_cache`, `_encoder_only_cache`,
+  `_bindings_cache`): handing them one caller's overlay would answer every
+  later caller with it. None of them is on the bench path, so the gate does
+  not need them. `component_dims_from_model` (the fifth) seeds the editable
+  dims table for the UI and has no consumer until B4, which is where it
+  gets the parameter. Standing rule this leaves: **an overlay-derived
+  answer may not enter a cache that is not keyed by its owner** — the same
+  rule B4's "key the column by the record's revision" states one layer up.
 - The gate runs `module_bench` on the record's component at its host and
   keeps the bundle only when that evaluates, under the same run lock, at a
   named revision. Each door hands it the overlay it already has: the worker
@@ -298,6 +316,19 @@ not applied there yet.
   the design reviewer before anyone builds it.
 - Comparing an own component inside another model is B5; before B5 it is
   refused rather than silently bound to the wrong host.
+- **A write still takes `offers_component` as an optional argument.** B3
+  put the keep-gate inside one verdict and gave `invoke_verdict` and
+  `_publish_to_cache` a required `offers_component`, so no keeper can be
+  written without saying what it keeps. The *writes* underneath
+  (`spec_generations.record` / `record_pending`, `records.record`) still
+  default it to `None`, and the column is sticky — so a future keep point
+  that wrote a record WITHOUT asking for a verdict would inherit the
+  module declaration and never meet the gate. Today every write site sits
+  right after a verdict, which is exactly the "constructively safe" that
+  §1.5's own precedent says is a to-fix rather than an observation. The
+  shape §1.5 asks for is a write that takes a value only a verdict can
+  mint (a `Verdict` object carrying both the result and what was judged),
+  instead of a bare optional string. Raised by B3's design review.
 
 ## Not in scope
 
@@ -312,6 +343,90 @@ repo) — the model a component is evaluated inside is its **host**.
 
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
+
+### B3 — keep it only if it benches (landed)
+Both reviewers signed on the third read; both returned NO_PASS on the first
+two. Every blocking item was about the shape of the answer or about who owns
+a fact, not about the gate itself — which is the right outcome for a batch
+whose whole content is "one door instead of three remembered checks".
+
+Round 1 (design). The gate answered with a `str` (`why_unbenchable`, `""` for
+pass), which meant it had thrown away the one fact a keeper needs: whose fix
+it is. Worse, an engine gap raised as `NotImplementedError` escaped it
+entirely, reached `_on_success` as `Downgrade("crash")`, and discarded the
+pending record this gate's own argument says to keep. It now hands back the
+exception the walk raised (`module_bench.bench_in_host`) and `invoke_verdict`
+folds it through `Refusal.of` / `refusal_finding` into `analysis_refusals`
+and `blocked_by_engine` — the classification validate already publishes — so
+a spec refusal travels with its declaration and fix into the repair loop
+while an engine gap blocks and keeps the record. Infrastructure failures are
+re-raised (`validate.INFRASTRUCTURE`, exported for the same reason: every
+reader that turns a raise into a finding owes that distinction).
+
+Round 1 (implementation), four items. (1) A fourth keep point existed —
+a pending record's re-check (`service/record_recheck`) — and it bypassed the
+gate; it asks the door now. (2) The door's `offers_component` had a default,
+so a keeper could be silent; it has none, on both keepers (`invoke_verdict`
+and `_publish_to_cache`). (3) Plain validate was reachable, which is *how*
+the fourth keep point was written without the gate: it is now one of two
+named doors, `validate_report` for a reader that keeps nothing and
+`invoke_verdict` for one that keeps something. (4) The gate was stricter than
+the Playground, demanding a single call; "which call" is the comparison
+column's question, so any call of the component will do and only a host that
+calls it nowhere is refused. Also: the shared fixture leaked `os.environ`,
+and it restated the host's `components:` map by hand — it takes `monkeypatch`
+and derives the map from `llama.yaml` now, so renaming a slot in the library
+cannot leave it benching a different graph and still green.
+
+Round 2 (both). The required keyword broke 20 existing calls of
+`_verify_spec_output`, which the subset I had run deselected — a reminder
+that a `-k` filter chosen to show the new tests is not a gate. Three
+`monkeypatch` targets pointed at the renamed symbol and would have errored,
+not skipped, in the default set; one of them had to go on plain validate
+rather than on the door, because stubbing the door short-circuits the gate
+at the very keep point it was once missed at. Taken from the same read:
+`validate_report` was a zero-behaviour forwarder, so the private name was
+deleted rather than kept beside it (§1.4 — what stops a fifth keeper is the
+required argument, not an underscore).
+
+Round 2 also produced the one correction worth recording. The implementation
+review read Agent Fix as an ungated fifth keep point whose answer was
+structurally `None`. The path does not exist: `routes/spec.module_refusal_why`
+refuses a fix (and refine, and a PR, and admission) on a module record, and
+every door into Agent Fix reads it through `repair_offer_for`. But the shape
+of the objection held — the fix path was *correct by coincidence*, which
+§1.5's own precedent calls a to-fix rather than an observation — so
+`record_jobs` now builds the run's target from the record's own
+`offers_component`, using the existing descriptor rather than a second key.
+`worker._offers_component` still reads one producer, and the gate is already
+right if that refusal is ever lifted.
+
+Round 3 observations, both taken: the record read sat outside the `try` that
+releases the run key, so a row too old to answer its own column would have
+held the fix lock until epoch recovery; and `records._read_leaf` now
+normalises that column, so a row answers every column its store declares
+(the hosted tier already did, by naming it in the select) instead of each
+consumer choosing `.get` or `[...]` for itself. `routes/describe` was the
+last keep point still reading it with `.get`.
+
+Differences from the plan. This section listed six `get_default_loader()`
+sites; only one may take an overlay, and the reason is now a standing rule in
+that section — an overlay-derived answer may not enter a cache that is not
+keyed by its owner. The other four answer about the shared library and each
+fills a process-global cache with no owner in its key; both reviewers
+confirmed the judgement and that the bench path uses none of them.
+`component_dims_from_model` is the fifth and gets the parameter in B4.
+
+Left as noted, not done. The writes underneath the gate
+(`spec_generations.record` / `record_pending`, `records.record`) still take
+`offers_component` as an optional argument, and the column is sticky, so a
+future keep point that wrote a record without asking for a verdict would
+inherit the declaration and never meet the gate. Today every write sits right
+after a verdict; the §1.5 shape — a write that takes a value only a verdict
+can mint — is in Follow-ups. Also noted: the re-check keep point has no
+module test case of its own (it is covered only by sharing the door's
+implementation), and `/api/spec/describe/mine` still reads that column with
+`.get`, which is a read rather than a keep.
 
 ### B2 — a describe turn writes a module of its own (landed)
 Both reviewers signed. Design review signed on the first read. Implementation

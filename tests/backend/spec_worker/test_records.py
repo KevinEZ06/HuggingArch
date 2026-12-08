@@ -217,7 +217,8 @@ def test_the_post_success_hook_of_an_offline_generate_leaves_a_record(
         MODEL, log, started_at=0.0, user_id=None, agent_cli="claude",
         target_root=str(overlay_root), val_result={"valid": True, "errors": []},
         seeded=False, code_revision="pinned",
-        run_started_at="2026-10-17T00:00:00+00:00")
+        run_started_at="2026-10-17T00:00:00+00:00",
+        offers_component=None)
 
     assert downgrade is None
     assert "[spec-record] recorded" in log.getvalue()
@@ -240,7 +241,8 @@ def test_a_run_stopped_while_it_was_judged_writes_no_record(
         MODEL, io.StringIO(), started_at=0.0, user_id=None, agent_cli="claude",
         target_root=str(overlay_root), val_result={"valid": True, "errors": []},
         seeded=False, code_revision="pinned",
-        run_started_at="2026-10-17T00:00:00+00:00", still_owned=lambda: False)
+        run_started_at="2026-10-17T00:00:00+00:00", still_owned=lambda: False,
+        offers_component=None)
     assert downgrade is not None and downgrade.kind == "stopped"
     assert records.serving_generation("", MODEL) is None
 

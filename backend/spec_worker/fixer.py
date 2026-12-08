@@ -40,10 +40,11 @@ from .review_evidence import SnapshotFacts
 from .work_order import Answers, WorkOrder
 from .outcome import PENDING, RecordOutcome
 from .worker import (
+    _offers_component,
     Downgrade,
     _bundle_failure,
     _code_revision,
-    _invoke_validate,
+    validate_report,
     _load_failure,
     _normalize_overlay_bundle,
     _max_repair_rounds,
@@ -95,7 +96,7 @@ def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
     _stage_snapshot(model_id, meta.get("_snapshot_data"), target_root, None)
     validate_result = None
     try:
-        validate_result = _invoke_validate(model_id, None, target_root)
+        validate_result = validate_report(model_id, None, target_root)
     except Exception as e:  # deterministic validator is best-effort evidence
         logger.warning(f"fix: validate CLI failed for {model_id}: {e}")
     facts = SnapshotFacts.from_run(meta.get("_snapshot_data"), source_files)
@@ -229,7 +230,8 @@ def stream_fix(model_id: str, prep_result: dict, *,
         pr.pop("terminal", None)
         downgrade, _vr = _verify_spec_output(
             model_id, log_file, started_at, root=target_root, seeded=True,
-            code_revision=pr.get("code_revision") or prep_result.get("code_revision"))
+            code_revision=pr.get("code_revision") or prep_result.get("code_revision"),
+            offers_component=_offers_component(prep_result))
         if downgrade:
             note_downgrade(pr, downgrade)  # `downgrade` read by _repair_prompt_fn
             return downgrade.reason

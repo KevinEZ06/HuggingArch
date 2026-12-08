@@ -61,7 +61,9 @@ from backend.hf.metadata import fetch_config, fetch_metadata
 from backend.arch import dims as dims_mod
 from backend.arch.dim_resolution import _DIM_EXPR_FUNCTIONS
 from backend.arch.law_text import read_law
-from backend.arch.loader import get_default_loader
+from backend.arch.eval.refusal import SpecRefusal
+from backend.arch.loader import get_default_loader, serving_loader
+from backend.arch.precision_profile import AS_SHIPPED
 from backend.playground import entry_key
 from backend.arch.ops import binding_dims
 from backend.arch.snapshots import iter_snapshot_ids, load_config
@@ -2830,8 +2832,7 @@ def _call_site(resolved: Any, component: str, call: Optional[str],
     one, so the first. Calls that differ are still refused until one is
     named."""
     if call is None:
-        sites = [site for site in _compared_calls(resolved)
-                 if binding_of(resolved.spec, site.component, component)]
+        sites = _calls_of(resolved, component)
         if len(sites) > 1:
             rows = _model_bindings(resolved, model_id, component, loader,
                                    sites)
@@ -2853,6 +2854,17 @@ def _compared_calls(resolved: Any) -> List[CallSite]:
     call is sized by its media, which a module compare does not give
     (`_encoder_only_components`)."""
     return [site for site in CallSite.calls(resolved) if site.encoder is None]
+
+
+def _calls_of(resolved: Any, component: str) -> List[CallSite]:
+    """The compared calls of `resolved` that run `component`.
+
+    Named because four readers ask it — picking the call to bench at, the
+    call list the compare shows, the dims a binding model gives it, and the
+    keep-gate — and each of them had written the filter out. One of them
+    adding a condition is the drift this prevents."""
+    return [site for site in _compared_calls(resolved)
+            if binding_of(resolved.spec, site.component, component)]
 
 
 def _dims_at(resolved: Any, component: str, loader: Any,
@@ -2877,8 +2889,7 @@ def component_calls(resolved: Any, component: str,
     move to another of the model's blocks. What each hands over is shown, so the user can tell the
     calls apart."""
     calls = _compared_calls(resolved)
-    own = [site for site in calls
-           if binding_of(resolved.spec, site.component, component)]
+    own = _calls_of(resolved, component)
     # A component whose slots only its caller fills takes no other
     # component's place: that call fills none of them
     # (`BlockGraph.open_slots`, refused by `isolate_resolved`).
@@ -2934,8 +2945,7 @@ def component_bindings(component: str) -> Dict[str, Any]:
     for mid in _component_to_models().get(component, []):
         try:
             resolved = _match_model(mid, loader)
-            sites = [site for site in _compared_calls(resolved)
-                     if binding_of(resolved.spec, site.component, component)]
+            sites = _calls_of(resolved, component)
         except CONTRACT_ERRORS as exc:
             logger.info("binding dims %s from %s failed: %s", component, mid, exc)
             failed[mid] = str(exc)
@@ -3458,6 +3468,7 @@ def resolve_entry(entry: Dict[str, Any], *, base: Any, host_id: Optional[str],
 def module_bench(
     *,
     base_model_id: Optional[str] = None,
+    overlay_dir: Optional[str] = None,
     components: Optional[List[str]] = None,
     batch: int,
     input_tokens: int,
@@ -3491,6 +3502,18 @@ def module_bench(
     edited model is the editor's) gives each entry its model's whole cache
     of the component under the dims the entry ran with (`whole_model_kv`);
     without it the entries carry no whole-model KV.
+
+    `overlay_dir` is a caller's own serving overlay — a model they keep,
+    which no shared loader can see: a `custom:<name>` host and the draft
+    component it calls exist only there (`arch.loader.serving_loader`, the
+    same door analyze and the Inspector pick their loader at). None serves
+    from the shared tree, as every page does. The overlay layers over that
+    tree rather than replacing it, so an entry may still name a shipped
+    model. It reaches only the entries: the library catalogues
+    (`list_library_components`, `component_bindings`, `snapshot_specs`) answer
+    about the shared library and cache their answers for the process, with
+    no owner in the key — handing them one caller's overlay would answer
+    the next caller with it.
     """
     if not entries:
         entries = [
@@ -3503,8 +3526,13 @@ def module_bench(
         ]
     if not entries:
         raise ValueError("entries or components must be a non-empty list")
-    loader = get_default_loader()
     host_id = (base_model_id or "").strip() or None
+    # Only the loader: `serving_loader`'s second answer is the overlay ONE
+    # model's config and checkpoint record come from, and a compare has
+    # several entries (often no host at all), so there is no one model to
+    # ask it about. Asking the one door anyway keeps the loader's
+    # construction in a single place.
+    loader, _ = serving_loader(host_id or "", overlay_dir)
     base = _match_model(host_id, loader) if host_id else None
 
     overrides: Dict[str, Any] = dict(dim_overrides or {})
@@ -3605,3 +3633,44 @@ def module_bench(
     if len(entries) >= 2:
         out["graph_diff"] = graph_diff(base, results, errors, loader)
     return out
+
+
+def bench_in_host(component: str, model_id: str, *,
+                  overlay_dir: Optional[str]) -> Dict[str, Any]:
+    """One bench row for `component` inside its host `model_id`, as
+    `overlay_dir` serves them: the question a record that offers a module
+    has to answer before it is kept, answered by the same bench the
+    comparison column draws.
+
+    Its refusal comes out as the exception the walk raised, NOT as a row of
+    the comparison's `errors[]` — that DTO is written for the UI, and
+    flattening a refusal to one sentence throws away the one fact a keeper
+    needs: whose fix it is (`validate._analysable.Refusal.of` — a spec
+    refusal names its declaration and fix, an engine gap blocks instead of
+    repairing, and `NotImplementedError` is the engine's own statement that
+    a capability is missing).
+
+    Which of several calls is a question for the comparison column, not for
+    this reader: it asks whether the component evaluates at all, so any call
+    of it will do. A host that calls it nowhere is the hole this gate
+    exists for, and is refused as the spec refusal it is — only `spec_yaml`
+    is editable in a hand save, so a save can point the slot back at a
+    library component while the record goes on offering the draft.
+
+    One representative point (one request, one token): whether it evaluates,
+    not what it costs.
+    """
+    loader, _ = serving_loader(model_id, overlay_dir)
+    resolved = _match_model(model_id, loader)
+    calls = _calls_of(resolved, component)
+    if not calls:
+        raise SpecRefusal(
+            f"{model_id} does not call {component}, so there is no call to "
+            f"bench it at",
+            declaration=f"components: of the spec for {model_id}",
+            fix=(f"point one slot at {component} (a module of your own is "
+                 f"the component its host calls), or write a host that "
+                 f"does"))
+    return bench_component(
+        resolved, component, batch=1, input_tokens=1, dim_overrides={},
+        loader=loader, precision=AS_SHIPPED, site=calls[0], bound=True)

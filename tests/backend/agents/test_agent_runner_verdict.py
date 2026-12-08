@@ -119,7 +119,8 @@ def test_verify_spec_output_flags_missing_yaml(monkeypatch, tmp_path):
     monkeypatch.setattr("backend.spec_worker._op_chain.find_fresh_gap",
                         lambda model_id, started_at: None)
     downgrade, val_result = W._verify_spec_output(
-        "meta/x", log, started_at=0.0, root=str(empty))
+        "meta/x", log, started_at=0.0, root=str(empty),
+        offers_component=None)
     assert downgrade.kind == "no_output" and "no model spec" in downgrade.reason
     assert val_result is None
 
@@ -127,21 +128,21 @@ def test_verify_spec_output_flags_missing_yaml(monkeypatch, tmp_path):
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
     monkeypatch.setattr(
-        W, "_invoke_validate",
+        W, "validate_report",
         lambda model_id, spec_name, overlay_dir=None, **kw: {"errors": []},
     )
-    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root)
+    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root, offers_component=None)
     assert downgrade is None
     assert val_result == {"errors": []}
 
     # Any hard validator error downgrades the terminal SSE verdict.
     monkeypatch.setattr(
-        W, "_invoke_validate",
+        W, "validate_report",
         lambda model_id, spec_name, overlay_dir=None, **kw: {
             "errors": ["dim_map_mismatch in [block] delta_rule"],
         },
     )
-    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root)
+    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root, offers_component=None)
     assert downgrade.kind == "validation" and "failed validation" in downgrade.reason
     assert downgrade.errors == ("dim_map_mismatch in [block] delta_rule",)
     assert val_result is None
@@ -158,8 +159,8 @@ def test_verify_spec_output_downgrades_when_validate_crashes(monkeypatch, tmp_pa
     def _boom(model_id, spec_name, overlay_dir=None, **kw):
         raise OSError("hub down")
 
-    monkeypatch.setattr(W, "_invoke_validate", _boom)
-    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root)
+    monkeypatch.setattr(W, "validate_report", _boom)
+    downgrade, val_result = W._verify_spec_output("meta/x", log, started_at=0.0, root=root, offers_component=None)
     assert downgrade.kind == "crash" and "validation crashed" in downgrade.reason
     assert "OSError" in downgrade.reason
     assert val_result is None
@@ -172,7 +173,7 @@ def test_a_spec_eval_exception_is_a_repairable_validation_finding(monkeypatch, t
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
     monkeypatch.setattr(
-        W, "_invoke_validate",
+        W, "validate_report",
         lambda model_id, spec_name, overlay_dir=None, **kw: {
             "valid": False,
             "errors": [
@@ -182,7 +183,8 @@ def test_a_spec_eval_exception_is_a_repairable_validation_finding(monkeypatch, t
         },
     )
     downgrade, val_result = W._verify_spec_output(
-        "meta/x", log, started_at=0.0, root=root)
+        "meta/x", log, started_at=0.0, root=root,
+        offers_component=None)
     assert downgrade.kind == "validation"
     assert any("broadcast" in e for e in downgrade.errors)
     assert val_result is None
@@ -218,16 +220,16 @@ def test_a_spec_that_fails_to_load_is_a_validation_finding_not_a_crash(monkeypat
     log = io.StringIO()
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(W, "_invoke_validate",
+    monkeypatch.setattr(W, "validate_report",
                         lambda model_id, spec_name, overlay_dir=None, **kw: report)
-    downgrade, _ = W._verify_spec_output("meta/x", log, started_at=0.0, root=root)
+    downgrade, _ = W._verify_spec_output("meta/x", log, started_at=0.0, root=root, offers_component=None)
     assert downgrade.kind == "validation"
     assert any("frobnicate" in e for e in downgrade.errors)
     prompt = W._repair_prompt_fn("meta/x")(downgrade.reason, {"downgrade": downgrade})
     assert prompt and "frobnicate" in prompt
 
 
-def test_invoke_validate_uses_the_validate_cli(monkeypatch):
+def test_validate_report_is_the_validate_cli(monkeypatch):
     seen = {}
 
     def fake_run(cmd, **kw):
@@ -241,7 +243,7 @@ def test_invoke_validate_uses_the_validate_cli(monkeypatch):
         return P()
 
     monkeypatch.setattr(W.subprocess, "run", fake_run)
-    out = W._invoke_validate("org/m", "org__m", "/tmp/ov")
+    out = W.validate_report("org/m", "org__m", "/tmp/ov")
     assert out == {"errors": [], "valid": True}
     assert seen["cmd"][1:4] == ["-m", "backend.inference.validate", "org/m"]
     assert "--spec" in seen["cmd"] and "org__m" in seen["cmd"]
@@ -259,7 +261,8 @@ def test_verify_spec_output_migrate_blocker_is_validation(monkeypatch, tmp_path)
         lambda *a, **k: (_ for _ in ()).throw(
             SpecLoadError("cannot be migrated automatically: retired kv")))
     downgrade, val_result = W._verify_spec_output(
-        "meta/x", log, started_at=0.0, root=root)
+        "meta/x", log, started_at=0.0, root=root,
+        offers_component=None)
     assert downgrade.kind == "validation"
     assert downgrade.error_kind == "spec_invalid"
     assert val_result is None
@@ -297,10 +300,11 @@ def test_config_unavailable_does_not_generate_a_repair_prompt(monkeypatch, tmp_p
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
     monkeypatch.setattr(
-        W, "_invoke_validate",
+        W, "validate_report",
         lambda *a, **k: (_ for _ in ()).throw(raised))
     downgrade, val_result = W._verify_spec_output(
-        "meta/x", log, started_at=0.0, root=root)
+        "meta/x", log, started_at=0.0, root=root,
+        offers_component=None)
     assert downgrade.kind == "crash"
     assert val_result is None
     prompt = W._repair_prompt_fn("meta/x")(
@@ -330,9 +334,9 @@ def test_empty_checkpoint_metadata_is_not_a_writer_keyerror(monkeypatch, tmp_pat
     root = _overlay_with_identity(tmp_path, "org/m")
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
     monkeypatch.setattr(
-        W, "_invoke_validate",
+        W, "validate_report",
         lambda *a, **k: (_ for _ in ()).throw(infra))
-    downgrade, _ = W._verify_spec_output("org/m", log, started_at=0.0, root=root)
+    downgrade, _ = W._verify_spec_output("org/m", log, started_at=0.0, root=root, offers_component=None)
     assert downgrade.kind != "validation"
     prompt = W._repair_prompt_fn("org/m")(
         downgrade.reason, {"downgrade": downgrade})
@@ -740,8 +744,8 @@ def _analysis_report(errors, blocked):
 def _verdict(monkeypatch, tmp_path, report):
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(W, "_invoke_validate", lambda *a, **k: report)
-    downgrade, _ = W._verify_spec_output("meta/x", io.StringIO(), started_at=0.0, root=root)
+    monkeypatch.setattr(W, "validate_report", lambda *a, **k: report)
+    downgrade, _ = W._verify_spec_output("meta/x", io.StringIO(), started_at=0.0, root=root, offers_component=None)
     return downgrade
 
 
@@ -798,7 +802,7 @@ def _run_generation(monkeypatch, tmp_path, reports, prep=None):
     root = _overlay_with_identity(tmp_path)
     monkeypatch.setattr(W, "_normalize_overlay_bundle", lambda *a, **k: None)
     answers = iter(reports)
-    monkeypatch.setattr(W, "_invoke_validate", lambda *a, **k: next(answers))
+    monkeypatch.setattr(W, "validate_report", lambda *a, **k: next(answers))
     backend = _WorkspaceBackend(events=[{"type": "done", "success": True}],
                                 stdout_lines=['{"raw": 1}\n'])
     monkeypatch.setattr(R, "get_backend", lambda cli: backend)

@@ -79,7 +79,10 @@ class SpecEvalError(Exception):
 
 # Config / checkpoint / Hub / import / resource failures are deployment
 # problems. They must not become `errors[]` the spec writer is asked to fix.
-_INFRASTRUCTURE = (
+# Named here and exported (`validate.INFRASTRUCTURE`) because every reader
+# that turns a raise into a finding owes the same distinction, and a second
+# hand-written tuple of exception types is how the two come to disagree.
+INFRASTRUCTURE = (
     ConfigUnavailable, CheckpointUnavailable, OSError, ImportError, MemoryError,
 )
 
@@ -113,7 +116,7 @@ def _run_stage(stage: str, spec: str, fn):
     a `SpecEvalError` naming this spec and stage."""
     try:
         return fn()
-    except _INFRASTRUCTURE:
+    except INFRASTRUCTURE:
         raise
     except SpecEvalError:
         raise
@@ -222,7 +225,7 @@ def _guarded(label, fn, *args, **kwargs):
     so it cannot be filed as a spec finding."""
     try:
         return fn(*args, **kwargs)
-    except _INFRASTRUCTURE:
+    except INFRASTRUCTURE:
         raise
     except Exception as exc:
         print(f"(warning: {label} failed: {exc})", file=sys.stderr)
@@ -968,7 +971,7 @@ def _evaluate_spec(model_id, spec_name, config, overlay_dir, hf_data, _off,
         }
     except SpecEvalError as exc:
         return {"valid": False, "errors": [str(exc)]}
-    except _INFRASTRUCTURE:
+    except INFRASTRUCTURE:
         raise
     except Exception as exc:
         return {"valid": False, "errors": [

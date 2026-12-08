@@ -13,11 +13,14 @@ from dataclasses import replace
 
 import pytest
 
+from backend.arch.eval.refusal import SpecRefusal
 from backend.arch.loader import SpecLoader
 from backend.arch.eval.projection import project_block
 from backend.arch.eval.transforms import DECODE, PREFILL
 from backend.playground import module_bench as mb
+from backend.playground.module_bench import CONTRACT_ERRORS
 from backend.arch.eval.precision import AS_SHIPPED
+from tests.own_module import MODEL_ID, MODULE, own_module_overlay
 from tests.snapshots import bench_call, resolve_snapshot
 
 
@@ -2574,3 +2577,33 @@ def test_a_walk_without_a_binding_has_no_env():
     an empty env, read off the field, not a crash and not a probe."""
     from types import SimpleNamespace
     assert mb._walk_env(SimpleNamespace(binding=None)) == {}
+
+
+# -- the keep-gate: a module of one's own, benched in its own host ----------
+
+
+def test_a_module_of_ones_own_benches_in_its_host(tmp_path, monkeypatch):
+    """The gate a record offering a module must pass before it is kept. The
+    host and the component exist only in the caller's overlay, so this also
+    pins that the bench takes one (`serving_loader`) — on the shared loader
+    the model does not resolve at all."""
+    overlay = own_module_overlay(tmp_path, monkeypatch)
+    row = mb.bench_in_host(MODULE, MODEL_ID, overlay_dir=overlay)
+    assert row["component"] == MODULE
+    with pytest.raises(CONTRACT_ERRORS):
+        mb.bench_in_host(MODULE, MODEL_ID, overlay_dir=None)
+
+
+def test_a_module_its_host_no_longer_calls_is_refused(tmp_path, monkeypatch):
+    """The hole this gate closes: a hand save may edit only `spec_yaml`, so
+    it can point the slot back at a library component while the record goes
+    on offering the draft. The draft still travels and is still listed under
+    `drafts:` — what it no longer has is a call site, and a bench is taken at
+    one."""
+    overlay = own_module_overlay(tmp_path, monkeypatch, in_its_slot=False)
+    # A spec refusal, not a sentence: whose fix it is travels with it, so the
+    # keeper can tell it from an engine gap (which would block instead).
+    with pytest.raises(SpecRefusal) as refused:
+        mb.bench_in_host(MODULE, MODEL_ID, overlay_dir=overlay)
+    assert "does not call" in str(refused.value)
+    assert MODULE in refused.value.fix

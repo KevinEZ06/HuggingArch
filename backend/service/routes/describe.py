@@ -224,7 +224,7 @@ def describe_model(req: DescribeModelRequest,
         # What this record offers is the record's to say, not the request's:
         # a follow-up on a module writes a module again without being told,
         # and cannot turn one into a plain model by leaving a field out.
-        target = DescribeTarget(component=row.get("offers_component"))
+        target = DescribeTarget(component=row["offers_component"])
         if req.component and req.component != target.component:
             raise HTTPException(status_code=400, detail=(
                 f"{model_id} offers "
@@ -392,7 +392,7 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
     bundle's component yamls, given the record as it stands. Holds the
     model's run lock, so this and an agent turn never write the record over
     one another; a `revision` other than the record's is refused."""
-    from backend.spec_worker.worker import _invoke_validate
+    from backend.spec_worker.worker import invoke_verdict
 
     run_key = preflight.job_run_key(model_id, kind="generate", user_id=user_id)
     claimed = spec_worker.acquire(run_key)
@@ -417,7 +417,7 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
             bundle = _normalize_record_bundle(model_id, spec_yaml, new_components)
         except (SpecBundleError, SpecLoadError) as exc:
             return _bundle_failure(exc, model_id=model_id)
-        offered = row.get("offers_component")
+        offered = row["offers_component"]
         if offered and not _holds_component(bundle, offered):
             # The record says it offers this module and the field stands
             # through every write that does not name one (migration 0029),
@@ -438,7 +438,12 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
                     "config": config, "change": change}
         scratch = _overlay.scratch_user_spec(user_id, model_id, bundle, snapshot)
         try:
-            verdict = _invoke_validate(model_id, None, scratch)
+            # The verdict a kept bundle has to pass, which for a module
+            # includes benching it in its host (`worker.invoke_verdict`):
+            # this door and the worker's own keep the same gate, so a hand
+            # edit cannot leave a module the Playground then cannot draw.
+            verdict = invoke_verdict(model_id, None, scratch,
+                                     offers_component=offered)
         except Exception as exc:  # infrastructure: config / subprocess
             return {"success": False, "status": "validate_failed",
                     "message": f"Validation could not run: {exc}"}

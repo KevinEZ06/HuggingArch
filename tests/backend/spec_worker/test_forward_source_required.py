@@ -205,7 +205,7 @@ def test_review_and_fix_prep_raise_before_validating(monkeypatch, tmp_path,
     monkeypatch.setattr(mod, seed, lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(mod, "_build_prompt_context",
                         lambda model_id: ("sys", "gt", _meta()))
-    monkeypatch.setattr(mod, "_invoke_validate",
+    monkeypatch.setattr(mod, "validate_report",
                         lambda *a, **k: pytest.fail("validated"))
     with pytest.raises(ForwardSourceUnavailable):
         getattr(mod, prep)("org/m", record_id="r", **{

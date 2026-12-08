@@ -42,7 +42,7 @@ from .overlay import seed_review_overlay
 from .worker import (
     RunRevision,
     _code_revision,
-    _invoke_validate,
+    validate_report,
     _stage_snapshot,
     _upload_run_log,
 )
@@ -170,7 +170,7 @@ def prepare_review(model_id: str, *, record_id: str, reviewer_id: str,
     _stage_snapshot(model_id, meta.get("_snapshot_data"), target_root, None)
     validate_result = None
     try:
-        validate_result = _invoke_validate(model_id, None, target_root)
+        validate_result = validate_report(model_id, None, target_root)
     except Exception as e:  # deterministic validator is best-effort evidence
         logger.warning(f"review: validate CLI failed for {model_id}: {e}")
     facts = SnapshotFacts.from_run(meta.get("_snapshot_data"), source_files)
@@ -290,7 +290,7 @@ def stream_review(model_id: str, prep_result: dict, *,
         if judged_at.moved:
             logger.info("review %s: %s", model_id, judged_at.stamp())
         try:
-            validate_result = _invoke_validate(model_id, None, target_root)
+            validate_result = validate_report(model_id, None, target_root)
         except Exception as exc:
             logger.warning("review: final validate CLI failed for %s: %s",
                            model_id, exc)

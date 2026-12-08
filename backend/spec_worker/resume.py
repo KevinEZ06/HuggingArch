@@ -58,7 +58,12 @@ def _verdict(model_id: str, target_root: str) -> str:
                 "written yet. Complete the components you started and write "
                 "it, building on the files above.")
     downgrade, _ = _worker._verify_spec_output(
-        model_id, io.StringIO(), 0.0, root=target_root, seeded=True)
+        model_id, io.StringIO(), 0.0, root=target_root, seeded=True,
+        # This verdict is prompt text, not a keep: it tells the agent where
+        # the draft stands. A module's bench gate is asked where the record
+        # is written, and its refusal reaches the agent through the repair
+        # loop with the declaration and fix it carries.
+        offers_component=None)
     if downgrade is None:
         return ("The draft passes validation as it stands. Re-run the "
                 "validator to confirm it, then finish.")

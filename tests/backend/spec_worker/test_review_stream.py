@@ -29,7 +29,7 @@ def run(monkeypatch, tmp_path):
     monkeypatch.setattr(reviewer, "bind_job_log", lambda *a, **k: None)
     monkeypatch.setattr(reviewer, "_stage_snapshot", lambda *a, **k: None)
     monkeypatch.setattr(reviewer, "_LOG_DIR", str(tmp_path))
-    monkeypatch.setattr(reviewer, "_invoke_validate",
+    monkeypatch.setattr(reviewer, "validate_report",
                         lambda *a, **k: {"valid": False, "errors": ["boom"]})
 
     def _go(frames, *, budget=None):

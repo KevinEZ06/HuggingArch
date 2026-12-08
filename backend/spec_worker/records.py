@@ -118,6 +118,14 @@ def _read_leaf(leaf: Path) -> Optional[dict]:
     if not isinstance(row, dict) or not (row.get("spec_yaml") or "").strip():
         logger.warning(f"spec record {path} holds no spec")
         return None
+    # A row answers every column this store declares, including one added
+    # after it was written: a record written before migration 0029 offers no
+    # module, which is what "not declared" means here (`_write_leaf` keeps it
+    # sticky from then on). The hosted tier answers the same way because its
+    # read names the column (`spec_generations._SUMMARY_COLUMNS`). Without
+    # this, each consumer picks `.get` or `[...]` for itself and the ones
+    # that pick `.get` skip the gate the column exists for.
+    row.setdefault("offers_component", None)
     return row
 
 

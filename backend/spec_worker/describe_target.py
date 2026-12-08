@@ -12,7 +12,11 @@ Both are one record. Which one a record holds is declared on the record
 slot, so this descriptor is that same fact while the turn runs: the route
 builds it from the request, the prompt is written from it, and the record is
 written with `offers_component=target.offers_component`. A follow-up turn
-rebuilds it from the record rather than being told again.
+rebuilds it from the record rather than being told again, and so does a run
+that is not a describe turn at all: Agent Fix re-walks an existing record,
+so `record_jobs` builds one from that record's own column. Three builders,
+one authority — which is what lets the keep-gate read a single producer
+(`worker._offers_component`).
 
 The difference between the two lives here, in one object, rather than as a
 condition inside the task text: a prompt builder asks the target what to

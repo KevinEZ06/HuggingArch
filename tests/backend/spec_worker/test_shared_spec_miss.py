@@ -138,7 +138,7 @@ def test_offline_anonymous_run_writes_local_not_shared_tree(tmp_path, monkeypatc
         started_at=time.time(),
         target_root=str(root),
         val_result={"errors": []},
-    )
+        offers_component=None)
 
     assert result is None
     assert landed == []
@@ -164,7 +164,8 @@ def test_local_cache_failure_is_a_success_with_actionable_done_message(
     log = io.StringIO()
     result = worker._publish_to_cache(
         MODEL, log, started_at=time.time(), target_root=str(root),
-        val_result={"errors": []})
+        val_result={"errors": []},
+        offers_component=None)
     assert result is not None and result.kind == "cache_warning"
     assert "LOCAL-FAIL" in log.getvalue()
     assert "scratch run overlay" in result.reason

@@ -28,7 +28,7 @@ from ._matching import (
     bind_leaves_to_hf,
     spec_vs_tensors_check,
 )
-from ._orchestrator import validate
+from ._orchestrator import INFRASTRUCTURE, validate
 from ._type_contracts import (
     check_field_contracts,
     run_type_contract_checks,
@@ -36,6 +36,7 @@ from ._type_contracts import (
 from ._module_exec import run_module_exec_checks
 
 __all__ = [
+    "INFRASTRUCTURE",
     "BindResult",
     "HFBinding",
     "_flatten_block_nodes",

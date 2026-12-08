@@ -41,6 +41,7 @@ from backend.spec_worker.bundle import (
     review_fingerprint,
 )
 from backend.spec_worker import campaign as _campaign
+from backend.spec_worker.describe_target import DescribeTarget
 from backend.spec_worker.run_claim import Allowance, take_claim
 from backend.spec_worker.limits import max_campaign_rounds
 from backend.spec_worker.outcome import PENDING, GenerationStatus
@@ -420,6 +421,17 @@ def fix_run(record: dict, *, fixer_id: str, fixer_role: str,
         prep_result = _sw.prepare_fix(
             model_id, record_id=record_id, fixer_id=fixer_id,
             bundle=bundle, order=order)
+        # What this record OFFERS is the record's own fact
+        # (`offers_component`, migration 0029), carried as the same
+        # descriptor a describe turn carries, so the keep-gate inside the
+        # verdict reads one producer on every path into it
+        # (`worker._offers_component`). Today the service doors refuse a fix
+        # on a module record at all (`routes/spec.module_refusal_why`);
+        # reading the row instead of assuming that refusal is what keeps the
+        # gate right if it is lifted. Read in here, where a row too old to
+        # answer its own column still releases the run key.
+        prep_result["target"] = DescribeTarget(
+            component=record["offers_component"])
     except (SpecBundleError, SpecLoadError) as exc:
         _sw.release(run_key)
         failure = normalize_error_payload(exc, model_id=model_id)

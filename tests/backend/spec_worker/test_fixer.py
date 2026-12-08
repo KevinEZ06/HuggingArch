@@ -143,7 +143,7 @@ def test_prepare_fix_stages_a_blocked_record_as_saved_and_harvest_rechecks_it(
                         lambda model_id: ("sys", "gt", {"_snapshot_data": None}))
     monkeypatch.setattr(fixer, "_stage_source", lambda *a: [])
     monkeypatch.setattr(fixer, "_stage_snapshot", lambda *a, **k: None)
-    monkeypatch.setattr(fixer, "_invoke_validate", lambda *a, **k: {"valid": False})
+    monkeypatch.setattr(fixer, "validate_report", lambda *a, **k: {"valid": False})
     monkeypatch.setattr(fixer, "_code_revision", lambda: "sha")
 
     draft = _component("1", comment="# kept comment\n")
@@ -223,7 +223,8 @@ def test_renamed_namesake_draft_passes_the_fix_gate_with_the_old_file_left(
     def gate():
         downgrade, _ = _verify_spec_output(
             "acme/Foo", io.StringIO(), time.time() - 5, root=str(root),
-            seeded=True)
+            seeded=True,
+            offers_component=None)
         return downgrade
 
     refused = gate()
