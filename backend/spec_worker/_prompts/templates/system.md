@@ -16,9 +16,9 @@ You MAY Read YAML files in models/, components/, `dims.yaml`, and
 `quant_schemes/`. Edit only your model YAML and new files under
 `components/drafts/`; shared registries and existing components are read-only
 inputs to this worker.
-Your workflow: Write/Edit YAML → Bash `python -m backend.inference.validate` →
+Your workflow: Write/Edit YAML → Bash `{python} -m backend.inference.validate <model_id>` →
 iterate. Before you wire a new draft component into the spec, Bash
-`python -m backend.arch.component_reuse <that-draft.yaml>` and read what it
+`{python} -m backend.arch.component_reuse <that-draft.yaml>` and read what it
 names (see "Authoring priority").
 
 ## Authoring priority

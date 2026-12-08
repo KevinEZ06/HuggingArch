@@ -627,6 +627,7 @@ def _record_blocked(model_id: str, log_file: IO, started_at: float,
                 model_id, target_root, prep_result.get("snapshot_fields")),
             new_component_yamls=files, agent_cli=agent_cli,
             agent_model=_run_agent_model(prep_result, agent_cli),
+            offers_component=_offers_component(prep_result),
             engine_gaps=list(downgrade.engine_gaps),
             engine_version=engine_version(),
             run_started_at=prep_result.get("run_started_at"),
@@ -794,6 +795,7 @@ def _publish_to_cache(
     run_started_at: Optional[str] = None,
     record_result: Optional[dict] = None,
     snapshot_fields: Optional[dict] = None,
+    offers_component: Optional[str] = None,
     still_owned: Callable[[], bool] = lambda: True,
 ) -> Optional[Downgrade]:
     """Write-through to Supabase `cached_specs` so other VMs can skip
@@ -1012,6 +1014,7 @@ def _publish_to_cache(
             agent_cli=agent_cli,
             agent_model=agent_model,
             run_started_at=run_started_at,
+            offers_component=offers_component,
         )
         log_file.write(
             f"[spec-record] {recorded.get('outcome')}  "
@@ -1152,6 +1155,7 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
         run_started_at=prep_result.get("run_started_at"),
         record_result=record,
         snapshot_fields=prep_result.get("snapshot_fields"),
+        offers_component=_offers_component(prep_result),
         still_owned=still_owned,
     )
     if record:
@@ -1163,6 +1167,20 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
         note_downgrade(prep_result, publish_downgrade)
         return publish_downgrade.reason
     return None
+
+
+def _offers_component(prep_result: dict) -> Optional[str]:
+    """What the record this run writes offers, from the turn's target
+    (`describe_target.DescribeTarget`, put on `prep_result` by the route
+    that started the turn). A run with no target — every generate and
+    refine — writes a model, which offers nothing.
+
+    Read in one place and handed to both writes, the successful one and the
+    engine-blocked one: a module blocked on its first turn is still a
+    module, and a record born without this would be read as a plain model
+    by the next turn."""
+    target = prep_result.get("target")
+    return target.offers_component if target is not None else None
 
 
 def note_downgrade(prep_result: dict, downgrade: Downgrade) -> None:

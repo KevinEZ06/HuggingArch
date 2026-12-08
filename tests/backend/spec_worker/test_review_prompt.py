@@ -12,11 +12,16 @@ import re
 from backend.spec_worker._ground_truth import full_module_sources
 from backend.spec_worker._prompts.fix import build_fix_task_body
 from backend.spec_worker._prompts.review import build_review_task_body
-from backend.spec_worker._prompts.system import forward_alignment_doc
+from backend.spec_worker._prompts.system import (
+    build_system_prompt,
+    forward_alignment_doc,
+)
 from backend.spec_worker._prompts.tasks import (
+    build_describe_prompt,
     build_generate_task_body,
     build_refine_task_body,
 )
+from backend.spec_worker.describe_target import DescribeTarget
 from backend.spec_worker.overlay import stage_forward_source
 from backend.spec_worker.review_evidence import SnapshotFacts
 from backend.spec_worker.reviewer import _extract
@@ -105,15 +110,34 @@ def test_review_and_fix_commands_are_ones_the_agent_may_run(tmp_path):
     cmd = ClaudeBackend._isolated_command(Path(tmp_path))
     allowed = [a[len("Bash("):-1] for a in cmd if a.startswith("Bash(")]
     assert allowed
-    for body in (_review_body(), _fix_body()):
-        commands = re.findall(r"`([^`]*-m backend\.(?:arch|inference)\.[^`]*)`", body)
+    # Every prompt that tells an agent to run something, not only the two
+    # read-only ones: the generate body carries the same commands, and the
+    # system prompt (with the schema doc inside it) is where a bare `python`
+    # survived while this test watched the review and fix bodies alone.
+    bodies = (_review_body(), _fix_body(),
+              build_generate_task_body("org/model", {}),
+              build_describe_prompt("tiny", "two layers", target_root=".",
+                                    target=DescribeTarget(
+                                        component="my_gate", slot="attention")),
+              build_system_prompt())
+    def spelled(body):
+        # One command per line: a fenced block's delimiters are backticks too,
+        # so the capture must not cross a newline.
+        return [c.strip() for c in re.findall(
+            r"`+([^`\n]*-m backend\.(?:arch|inference)\.[^`\n]*)`+", body)]
+
+    for body in bodies:
+        commands = spelled(body)
         assert commands
         for c in commands:
             assert any(fnmatchcase(c, rule) for rule in allowed), c
-        # ... and every command the sandbox allows is one the prompt names,
-        # so a rule added there cannot go unsaid here.
-        for rule in allowed:
-            assert any(fnmatchcase(c, rule) for c in commands), rule
+    # ... and every command the sandbox allows is one some prompt names, so a
+    # rule added there cannot go unsaid. Across the prompts, not per prompt:
+    # one run reads the system prompt beside its task body, and a task that
+    # has no use for `structure` does not have to name it.
+    everywhere = [c for body in bodies for c in spelled(body)]
+    for rule in allowed:
+        assert any(fnmatchcase(c, rule) for c in everywhere), rule
 
 
 def test_prompt_shell_description_is_the_sandbox_policy(tmp_path):

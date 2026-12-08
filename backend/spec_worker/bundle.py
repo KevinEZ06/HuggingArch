@@ -228,6 +228,19 @@ class NormalizedBundle:
     proposal_files: tuple[BundleFile, ...]
     notes: tuple[str, ...]
     formal_source: FormalSource
+    #: The draft components this bundle actually serves — the `drafts:` list
+    #: normalization kept, which is not the same question as "which files
+    #: travel": a draft the spec stopped listing is dropped here, and one
+    #: that resolved to a same-signature component of the shared drafts tree
+    #: is served without a file of its own. Published because a consumer
+    #: asking "does this bundle still hold component X" otherwise has to
+    #: re-derive it from `serving_files` and gets that second case wrong
+    #: (`routes/describe._holds_component`). No default: a bundle built
+    #: without normalizing (`tools/check_stored_specs --no-migrate`) has its
+    #: own answer — the spec's own `drafts:`, since nothing resolved them —
+    #: and letting it answer "none" silently would be a bundle that serves a
+    #: draft while saying it does not.
+    served_drafts: tuple[str, ...]
 
     def record_files(self, *, include_proposals: bool = True) -> list[dict[str, str]]:
         files = [file.as_json() for file in self.serving_files]
@@ -597,4 +610,5 @@ def normalize_bundle(
         proposal_files=tuple(proposal_files),
         notes=tuple(dict.fromkeys(notes)),
         formal_source=formal_source,
+        served_drafts=tuple(kept_drafts),
     )

@@ -73,6 +73,7 @@ def check_overlay(root: str, *, model_id: str = "") -> tuple[str, str]:
 
 
 def _bundle_for_check(model_id: str, spec_yaml: str, comps, *, migrate: bool):
+    from backend.arch.yaml_load import load_yaml
     from backend.spec_worker.bundle import (
         BundleFile, FormalSource, NormalizedBundle, normalize_bundle,
     )
@@ -88,6 +89,9 @@ def _bundle_for_check(model_id: str, spec_yaml: str, comps, *, migrate: bool):
         body = comp.get("body")
         if path and isinstance(body, str) and body:
             serving.append(BundleFile(path=path, body=body))
+    # Unmigrated: nothing resolved this spec's drafts here, so the spec's own
+    # `drafts:` is what it serves.
+    listed = (load_yaml(spec_yaml) or {}).get("drafts") or ()
     return NormalizedBundle(
         model_id=model_id,
         spec_yaml=spec_yaml,
@@ -95,6 +99,7 @@ def _bundle_for_check(model_id: str, spec_yaml: str, comps, *, migrate: bool):
         proposal_files=(),
         notes=(),
         formal_source=FormalSource(models={}, components={}),
+        served_drafts=tuple(listed),
     )
 
 

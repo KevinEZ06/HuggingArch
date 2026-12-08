@@ -270,6 +270,12 @@ not applied there yet.
   there draws "you have no models" — the same disagreement this batch
   removed between the two halves of "my modules". The browser's own
   `useMyModels` swallows it to `[]` too, so it is a fix on both sides.
+- A module named after a primitive op (`rmsnorm`, `silu`) is not refused:
+  the door refuses a name `loader.component_names()` already has, because
+  "library wins" is written down for components. What a slot pointed at a
+  draft whose name is an op's does is not established, and the service
+  layer is the wrong place to ask (§2.7 keeps `OP_REGISTRY` out of it) — if
+  it resolves to the op, the question belongs to the loader or the schema.
 - Refine's refusal sits after the credential preflight, so a caller with no
   BYOK key hears about the key first; the superseded refusal next to it is
   deliberately before that, "so the answer names the real reason".
@@ -279,6 +285,17 @@ not applied there yet.
 
 - Agent Fix and refine on a module of your own: their prompt builders would
   have to carry the same target descriptor. Until then they are refused.
+- **The host could be derived instead of hand-copied.** A host spec is a
+  mechanical function of three facts the route already holds and checks
+  (`base`, `slot`, `component`), and B2 asks the agent to write it — which
+  made it the first spec in the repo to use `base:` *and* override
+  `components:`, and the first draft of that instruction produced a spec
+  that did not evaluate (see B2's disposition). If the host were generated
+  from those three facts, or seeded as a minimal template the agent only
+  adds to, it would have one producer and the base-merge rule would not
+  have to be restated in a prompt at all. Raised by B2's implementation
+  review; it is a design change to what a module turn writes, so it needs
+  the design reviewer before anyone builds it.
 - Comparing an own component inside another model is B5; before B5 it is
   refused rather than silently bound to the wrong host.
 
@@ -295,6 +312,73 @@ repo) — the model a component is evaluated inside is its **host**.
 
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
+
+### B2 — a describe turn writes a module of its own (landed)
+Both reviewers signed. Design review signed on the first read. Implementation
+review returned NO_PASS twice, and both rounds found the same shape of
+defect — a fact with more than one producer — rather than anything about the
+module feature itself. What changed after the design sign-off was all
+implementation, and the implementation reviewer read every round of it; the
+one structural addition a later design read should know about is
+`NormalizedBundle.served_drafts`, which publishes an answer normalization
+already computed rather than adding a concept.
+
+Round 1's three blocking items. (1) The task text restated the reuse question
+the system prompt already asks, spelled the interpreter bare (`python`) and
+told the agent to ask before writing the file it reads: deleted, so the rule
+lives in `system.md` alone. (2) The name door refused only what
+`component_names()` has, which left the 11 shared drafts: it now asks
+`component_reuse.reusable_components`, the same `draft_components()` ∪
+`component_names()` the reuse check asks, so "a name that already resolves"
+has one answer. (3) The restore test was not discriminating — the standing
+row it built held no draft either — so the module row is now really a module
+(file, `drafts:` entry, slot), with the reverse case beside it.
+
+Round 2's two. (1) `system.md` still spelled one command bare, and five more
+places did: the real fault was that "the interpreter an agent may run" had two
+producers, the sandbox allowlist from `sys.executable` and the prompt text by
+hand, so every prompt had to *remember* to agree with the sandbox. One
+declaration now, `agents.base.AGENT_PYTHON`, read by the allowlist and by
+every prompt builder. The test that catches it already existed and watched
+only the review and fix bodies; it now reads the generate, describe and system
+prompts, which is where the bare `python` was. (2) The name door's only test
+passed a library name, which the *old* narrower question also refuses — the
+test could not fail on the thing round 1 fixed. It passes a shared draft now.
+
+Two defects the work turned up on its own, both taken:
+
+* A host spec that named only its own slot dropped the base's other
+  components (`base:` is a shallow merge; a mapping is replaced wholesale,
+  `loader.merge_base_documents`) and the spec stopped evaluating — so B2's
+  first prompt would have pushed *every* module turn into a bad spec. Caught
+  by the restore test's positive case, which really runs validate. The prompt
+  now states the rule; a refusal inside normalization was considered and
+  rejected, because replacing a mapping wholesale is used on purpose
+  (MiMo-V2.6 rewrites `view:` to drop an inherited entry) and a spec that gets
+  it wrong is already refused loudly. The better form — derive the host from
+  the three facts the route already holds instead of asking the agent to copy
+  a map — is in Follow-ups, for the design reviewer.
+* "Does this bundle still hold the module" was being re-derived from the files
+  that travel, and normalization's own answer (`kept_drafts`) was never
+  published; the two disagree where a draft resolves to a same-signature
+  component of the shared tree. Normalization now publishes
+  `NormalizedBundle.served_drafts` and the consumer reads it.
+
+Differences from the plan: the refusal B3 was to own — a bundle that no longer
+serves its module — is here, because the sticky field made it reachable at
+both doors that judge a bundle (restore and hand save) as soon as the field
+existed. `_target` takes no `model_id`. Nothing else differs.
+
+Taken from the signing read, too: `served_drafts` has no default, so the one
+bundle built without normalizing (`tools/check_stored_specs --no-migrate`)
+answers with the spec's own `drafts:` instead of silently answering "none";
+and the name-door test takes its input from the loader
+(`draft_components() - component_names()`) rather than naming a draft file,
+so promoting that draft into `library/` cannot leave the test green and
+blind. Left as noted, not done: the reverse half of the sandbox-command test
+is now satisfied by the system prompt alone (a task body may omit a command
+it can run), and `_prompts/tasks.py`'s tool-allowance line still names the
+two modules without the interpreter.
 
 ### B1 — the record says what it offers (landed)
 Both reviewers signed. Design review signed on the first read with no

@@ -15,8 +15,9 @@ Why .md not Python:
 from __future__ import annotations
 
 import os
-import sys
 from functools import lru_cache
+
+from backend.agents.base import AGENT_PYTHON
 
 from .components import (
     read_formal_bases,
@@ -52,7 +53,10 @@ def schema_doc() -> str:
             raise ValueError(
                 f"templates/schema.md lost its {placeholder} placeholder")
         doc = doc.replace(placeholder, table)
-    return doc
+    # Same substitution the format-ed templates get: the interpreter an agent
+    # is allowed to run is one declaration (`agents.base.AGENT_PYTHON`), and a
+    # command spelled any other way is denied by the sandbox.
+    return doc.replace("{python}", AGENT_PYTHON)
 
 
 def forward_alignment_doc() -> str:
@@ -107,5 +111,5 @@ def build_system_prompt() -> str:
         components=read_all_components(),
         schema_doc=schema_doc(),
         examples=read_example_specs(),
-        python=sys.executable,
+        python=AGENT_PYTHON,
     )

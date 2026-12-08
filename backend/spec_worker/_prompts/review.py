@@ -160,8 +160,8 @@ def build_review_task_body(model_id: str, spec_yaml: str, new_component_yamls: A
                            source_files: Sequence[str] = ()) -> str:
     """The review task body. The spec under review is embedded inline and also
     seeded into the overlay (resolved via HA_SPEC_OVERLAY_DIR) so the agent MAY
-    re-run `python -m backend.inference.validate <model_id>` /
-    `python -m backend.arch.structure <model_id>` to check its own reasoning.
+    re-run validate / structure on it to check its own reasoning (the task
+    text below spells both commands with the allowed interpreter, `_PY`).
     `source_files` are the full source files staged into the run overlay
     (`overlay.stage_forward_source`), listed so citations can carry line numbers.
     `facts` is the snapshot the report's evidence tags are checked against."""

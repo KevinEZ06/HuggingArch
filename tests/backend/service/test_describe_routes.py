@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.arch.loader import get_default_loader
 from backend.spec_worker import run_claim
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -333,3 +334,181 @@ def test_a_module_record_is_not_offered_as_a_pull_request(client):
     refused = _spec_routes.launch_spec_pr(_module_record(), {"id": "rev-1"},
                                           update=False)
     assert "not a model" in refused["message"]
+
+
+def test_a_first_turn_can_ask_for_a_module_of_its_own(
+        client, user_token, described, monkeypatch):
+    """Asked for a module, the turn writes three files — the component, the
+    config, and the host that calls it at the named slot — and the record it
+    will write is the one that offers that component. The target is one
+    object: the prompt is written from it and the record is written with
+    it."""
+    started = _started(monkeypatch)
+    r = client.post("/api/spec/describe", headers=_auth(user_token), json={
+        "name": "gate-probe", "component": "sliding_window_gate",
+        "slot": "attention", "base_model_id": "meta-llama/Llama-3.2-1B",
+        "description": "attention that only looks 128 tokens back"})
+    assert r.json()["status"] == "started", r.json()
+    prep = started["prep_fn"]()
+    assert "Write these files, and no others" in prep["prompt"]
+    assert "drafts/sliding_window_gate.yaml" in prep["prompt"]
+    assert "the `attention` slot" in prep["prompt"]
+    # The host swaps one slot of a base, and a `components:` map replaces the
+    # base's wholesale, so the prompt has to ask for the whole map: a map
+    # holding only the swapped entry drops the base's other components and
+    # the spec stops evaluating (`loader.merge_base_documents`).
+    assert "WHOLE `components:` map" in prep["prompt"]
+    assert prep["target"].offers_component == "sliding_window_gate"
+
+
+def test_a_follow_up_on_a_module_writes_a_module_again(
+        client, user_token, described, monkeypatch):
+    """What a record offers is the record's to say: a follow-up is not told
+    again, and cannot turn a module into a plain model by leaving a field
+    out of the request."""
+    rows, _recorded = described
+    rows[MODEL] = {**_row(), "offers_component": "sliding_window_gate"}
+    started = _started(monkeypatch)
+    r = client.post("/api/spec/describe", headers=_auth(user_token), json={
+        "name": "tiny", "message": "look 256 tokens back"})
+    assert r.json()["status"] == "started", r.json()
+    assert started["prep_fn"]()["target"].offers_component == "sliding_window_gate"
+
+
+def _module_ask(**over) -> dict:
+    return {"name": "probe", "description": "x",
+            "component": "my_gate", "slot": "attention", **over}
+
+
+# One test per door: only a parametrize's first case is in the default set
+# (`tests/conftest.py`), so a second case would be a door the push and
+# deploy gates never check.
+def test_a_module_named_after_a_component_the_server_has_is_refused(
+        client, user_token, described, monkeypatch):
+    """A name that already resolves would not be theirs: a library component
+    of that name wins over a draft ("library wins"), and a shared draft of
+    that name collides with it. The input is a shared DRAFT on purpose — a
+    library name is refused by the narrower `component_names()` question
+    too, so only this half tells us the door asks `reusable_components` —
+    and it is taken from the loader rather than written down, so promoting
+    that draft into `library/` cannot leave the test green and blind."""
+    loader = get_default_loader()
+    (draft, *_) = sorted(set(loader.draft_components())
+                         - set(loader.component_names()))
+    _started(monkeypatch)
+    r = client.post("/api/spec/describe", headers=_auth(user_token),
+                    json=_module_ask(component=draft))
+    assert r.status_code == 409, r.json()
+
+
+def test_a_slot_that_is_not_a_role_is_refused(
+        client, user_token, described, monkeypatch):
+    """A slot is a role, and `roles.yaml` is the only place that says which
+    names are roles — the registry the loader's own slot check reads."""
+    _started(monkeypatch)
+    r = client.post("/api/spec/describe", headers=_auth(user_token),
+                    json=_module_ask(slot="not_a_slot"))
+    assert r.status_code == 400, r.json()
+    assert "roles.yaml" in r.json()["detail"]
+
+
+def test_a_module_asked_for_without_a_slot_is_refused(
+        client, user_token, described, monkeypatch):
+    """A component with nowhere to be called is not a module anyone could
+    compare; and a slot with no component names nothing."""
+    _started(monkeypatch)
+    assert client.post("/api/spec/describe", headers=_auth(user_token),
+                       json=_module_ask(slot=None)).status_code == 400
+    assert client.post("/api/spec/describe", headers=_auth(user_token),
+                       json=_module_ask(component=None)).status_code == 400
+
+
+_MODULE = "sliding_window_gate"
+
+
+def _draft_file() -> dict:
+    """The module's own component yaml, as a record carries it: a graph
+    under its own name in `components/drafts/`."""
+    return {"path": f"backend/arch/components/drafts/{_MODULE}.yaml",
+            "body": (PROJECT_ROOT / "backend/arch/components/library"
+                     / "gqa_attention.yaml").read_text()}
+
+
+def _module_spec() -> str:
+    """The host: a library model with the module in its attention slot.
+    The whole `components:` map, because `base:` replaces a mapping
+    wholesale — a map holding only the swapped entry drops the base's other
+    components (`loader.merge_base_documents`)."""
+    return (f"base: llama\nmatch:\n  model_id: [{MODEL}]\n"
+            f"drafts: [{_MODULE}]\ncomponents:\n"
+            f"  attention: {_MODULE}\n  ffn_dense: swiglu_ffn\n"
+            f"  norm: rmsnorm\n  block: pre_norm\n")
+
+
+def _module_version(vid: int, *, holds: bool) -> dict:
+    return {"id": vid, "created_at": f"2026-12-0{vid}T00:00:00Z",
+            "spec_yaml": _module_spec() if holds else _spec(),
+            "new_component_yamls": [_draft_file()] if holds else [],
+            "snapshot_json": _row()["snapshot_json"]}
+
+
+def _as_module(rows, monkeypatch, *versions) -> None:
+    """The record as a module of its own — its spec lists the draft and
+    points a slot at it, its bundle carries the file — with `versions` the
+    earlier versions a restore can name."""
+    rows[MODEL] = {**_row(), "offers_component": _MODULE,
+                   "spec_yaml": _module_spec(),
+                   "new_component_yamls": [_draft_file()]}
+    kept = {v["id"]: v for v in versions}
+    monkeypatch.setattr("backend.spec_worker.records.version",
+                        lambda uid, mid, vid: kept.get(vid))
+
+
+def test_restoring_a_version_from_before_the_module_is_refused(
+        client, user_token, described, monkeypatch):
+    """The live way a record could lose the module it offers: a restore
+    replaces the record's files with the version's, and a version from
+    before the module neither carries the draft nor lists it. The field
+    stands through every write that does not name a component, so without
+    this the record would go on claiming to offer it."""
+    rows, recorded = described
+    _as_module(rows, monkeypatch, _module_version(1, holds=False))
+    r = client.post("/api/spec/describe/restore", headers=_auth(user_token),
+                    json={"name": "tiny", "version_id": 1})
+    assert r.status_code == 409, r.json()
+    assert r.json()["status"] == "drops_module"
+    assert recorded == []
+
+
+def test_a_hand_edit_that_stops_listing_the_module_is_refused(
+        client, user_token, described, monkeypatch):
+    """The save door reaches the same refusal: a hand edit keeps the record's
+    own component files, so the way it drops the module is the spec — a draft
+    is served only while the spec lists it under `drafts:`, and normalization
+    drops one that is not listed. Carrying the file is not holding the
+    module."""
+    rows, recorded = described
+    _as_module(rows, monkeypatch)
+    unlisted = _module_spec().replace(f"drafts: [{_MODULE}]\n", "")
+    r = client.post("/api/spec/describe/save", headers=_auth(user_token),
+                    json={"name": "tiny", "spec_yaml": unlisted,
+                          "config": _config()})
+    assert r.status_code == 409, r.json()
+    assert r.json()["status"] == "drops_module"
+    assert recorded == []
+
+
+def test_restoring_a_version_that_still_holds_the_module_is_kept(
+        client, user_token, described, monkeypatch):
+    """The other side of the same door: the refusal is about the module
+    falling out of the bundle, not about the record offering one. A version
+    that still serves the draft restores like any other."""
+    rows, recorded = described
+    _as_module(rows, monkeypatch, _module_version(2, holds=True))
+    r = client.post("/api/spec/describe/restore", headers=_auth(user_token),
+                    json={"name": "tiny", "version_id": 2})
+    body = r.json()
+    assert body["success"] is True, body
+    (kept,) = recorded
+    assert [f["path"] for f in kept["new_component_yamls"]] == [
+        f"backend/arch/components/drafts/{_MODULE}.yaml"]

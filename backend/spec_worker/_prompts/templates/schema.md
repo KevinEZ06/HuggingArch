@@ -1212,7 +1212,7 @@ Rules for custom_ops:
 - `description` MUST explain why it can't decompose. Future humans decide
   whether to promote it to `ops.py::register_op`.
 
-Validation: after declaring, run `python -m backend.inference.validate`. The
+Validation: after declaring, run `{python} -m backend.inference.validate <model_id>`. The
 actual publish condition is its top-level `valid` field. Use
 `model_storage_bytes.diff`, per-tensor mismatches, and the structural diagnostics
 to locate a wrong `params:` formula; `total_params` is a secondary diagnostic

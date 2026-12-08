@@ -14,6 +14,8 @@ custom model, then refined turn by turn or edited by hand.
   • GET  /api/spec/describe/versions — the model's versions (`records.versions`);
                                      `?id=` one version, with its diff
                                      against the version before it.
+  • POST /api/spec/describe (`component` + `slot`) — ask the first turn for
+                             a MODULE of your own instead of a whole model
   • POST /api/spec/describe/restore — make an earlier version the model,
                                      validated like a hand edit.
 
@@ -47,6 +49,8 @@ from backend import spec_worker
 from backend.api import _spec_preflight as preflight
 from backend.api._app import app
 from backend.api._models import ComposeModelRequest
+from backend.arch import roles
+from backend.arch.component_reuse import reusable_components
 from backend.arch.loader import SpecLoadError, get_default_loader
 from backend.custom_id import registered_on_host
 from backend.service import auth as _auth
@@ -56,6 +60,7 @@ from backend.service import rate_limit as _rate_limit
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import records
 from backend.spec_worker.bundle import SpecBundleError
+from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 
 from .spec import (
     _allowance,
@@ -78,6 +83,12 @@ class DescribeModelRequest(BaseModel):
     # follow-up reads it from the stored record.
     description: Optional[str] = None
     base_model_id: Optional[str] = None
+    # Asking for a MODULE of one's own instead of a whole model: the
+    # component to write, and the host slot that calls it. A follow-up
+    # names neither — the record says what it offers, and the host spec
+    # holds the slot.
+    component: Optional[str] = None
+    slot: Optional[str] = None
     # A follow-up turn's change request; absent on the first turn.
     message: Optional[str] = None
     # What the user attached to this turn: uploaded files and links.
@@ -126,6 +137,44 @@ def _model_id(name: str) -> str:
     return f"custom:{name}"
 
 
+def _target(req: DescribeModelRequest) -> DescribeTarget:
+    """What this first turn is asked to write. A module is refused here
+    rather than written and then found wanting:
+
+    * A component name that already resolves would not be theirs: a
+      library component of that name wins over a draft ("library wins",
+      `arch/components/README.md`), and a shared draft of that name either
+      collides or quietly stands in for theirs. Which names those are is
+      already a question with an owner — `reusable_components`, the same
+      `draft_components()` ∪ `component_names()` the reuse check asks.
+    * A slot is a role, and `roles.yaml` is the one place that says which
+      names are roles — the same registry the loader's own slot check reads
+      (`loader._check_roles_registered`).
+    """
+    if not req.component:
+        if req.slot:
+            raise HTTPException(status_code=400, detail=(
+                "A slot belongs to a module; name the component it fills."))
+        return A_MODEL
+    component = (req.component or "").strip()
+    if not _NAME.fullmatch(component):
+        raise HTTPException(status_code=400, detail=(
+            "A module name is 1-64 letters, digits, '.', '_' or '-', "
+            "starting with a letter or digit."))
+    if component in reusable_components(get_default_loader()):
+        raise HTTPException(status_code=409, detail=(
+            f"{component} is a component this server already has: a library "
+            f"one of that name would win over yours, and a shared draft of "
+            f"that name collides with it. Pick another name."))
+    slot = (req.slot or "").strip()
+    if not roles.is_registered(slot):
+        raise HTTPException(status_code=400, detail=(
+            f"{slot or 'A slot'} is not a slot a model has. The slots are "
+            f"the roles in backend/arch/roles.yaml: "
+            f"{', '.join(sorted(roles.all_roles()))}."))
+    return DescribeTarget(component=component, slot=slot)
+
+
 def _caller(user: dict) -> str:
     """The caller, who owns the record, the run and its workspace."""
     if not _peruser_active():
@@ -172,6 +221,15 @@ def describe_model(req: DescribeModelRequest,
         kept = row.get("snapshot_json") or {}
         description = kept.get("description") or ""
         base_model_id = kept.get("base_model_id")
+        # What this record offers is the record's to say, not the request's:
+        # a follow-up on a module writes a module again without being told,
+        # and cannot turn one into a plain model by leaving a field out.
+        target = DescribeTarget(component=row.get("offers_component"))
+        if req.component and req.component != target.component:
+            raise HTTPException(status_code=400, detail=(
+                f"{model_id} offers "
+                f"{target.component or 'no module'}; a turn changes the "
+                f"module it has rather than naming another one."))
         try:
             bundle = _normalize_record_bundle(
                 model_id, row["spec_yaml"], row.get("new_component_yamls"))
@@ -187,6 +245,7 @@ def describe_model(req: DescribeModelRequest,
         if not description and not (req.files or req.urls):
             raise HTTPException(status_code=400, detail="Describe the model.")
         description = description or "The model in the attached files."
+        target = _target(req)
         base_model_id = req.base_model_id or None
         if base_model_id and get_default_loader().spec_for_model_id(
                 base_model_id) is None:
@@ -228,10 +287,10 @@ def describe_model(req: DescribeModelRequest,
     run_cli = byok_cli or spec_worker.get_agent_cli()
     first_turn_prep = lambda: spec_worker.prepare_describe_prompt(
         name, description, target_root=target_root,
-        base_model_id=base_model_id, attachments=staged)
+        base_model_id=base_model_id, attachments=staged, target=target)
     task_prep = lambda: spec_worker.prepare_describe_prompt(
         name, description, target_root=target_root,
-        base_model_id=base_model_id)
+        base_model_id=base_model_id, target=target)
     run_prep = failover_prep = first_turn_prep
     if follow_up:
         run_prep = lambda: spec_worker.prepare_resume(
@@ -252,6 +311,12 @@ def describe_model(req: DescribeModelRequest,
         prep = run_prep()
         prep["agent_fallbacks"] = _creds.fallback_envs(
             user_id, run_cli, task="generate", host_allowed=is_admin)
+        # The turn's target, in the one place that is set for every branch
+        # (a first turn, a follow-up that re-enters its session, one that
+        # cold-starts, and a failover): what the agent is asked to write is
+        # also what the record is written with, and it is not smuggled
+        # through the snapshot the way a per-write `change` is.
+        prep["target"] = target
         prep["snapshot_fields"] = {
             "description": description, "base_model_id": base_model_id,
             "change": {"kind": "ask" if follow_up else "describe",
@@ -309,6 +374,16 @@ def _save(req: SaveDescribedModelRequest, user: dict):
         components=lambda row: row.get("new_component_yamls"))
 
 
+def _holds_component(bundle, component: str) -> bool:
+    """Whether a normalized bundle still serves the component a record
+    offers. Asked of the bundle, after normalization, because that is where
+    the answer is made: `served_drafts` is the `drafts:` list normalization
+    kept, so a draft the spec stopped listing has already fallen out, and
+    one that resolved to a same-signature component of the shared tree
+    counts as served although no file of its own travels."""
+    return component in bundle.served_drafts
+
+
 def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
                      spec_yaml: str, config: dict, change: dict,
                      components) -> dict:
@@ -342,6 +417,23 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
             bundle = _normalize_record_bundle(model_id, spec_yaml, new_components)
         except (SpecBundleError, SpecLoadError) as exc:
             return _bundle_failure(exc, model_id=model_id)
+        offered = row.get("offers_component")
+        if offered and not _holds_component(bundle, offered):
+            # The record says it offers this module and the field stands
+            # through every write that does not name one (migration 0029),
+            # so a bundle that no longer serves the component would leave
+            # the record claiming to offer something it does not have. Both
+            # doors can reach it: a restore of a version from before the
+            # module (a version keeps content, and content is what this
+            # replaces), and a hand edit that drops the draft from the
+            # spec's `drafts:` list.
+            return JSONResponse(status_code=409, content={
+                "success": False, "status": "drops_module",
+                "message": (f"This is the module {offered}, and these files "
+                            f"no longer serve it. An edit has to keep "
+                            f"components/drafts/{offered}.yaml and keep it "
+                            f"listed under the spec's `drafts:`; a restore "
+                            f"has to name a version that still holds it.")})
         snapshot = {**(row.get("snapshot_json") or {}), "model_id": model_id,
                     "config": config, "change": change}
         scratch = _overlay.scratch_user_spec(user_id, model_id, bundle, snapshot)

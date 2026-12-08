@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import re
 import subprocess
-import sys
 from pathlib import Path
 from typing import List, Optional
 
-from .base import AgentBackend
+from .base import AGENT_PYTHON, AgentBackend
 from .usage import extract_usage_events
 
 
@@ -43,9 +42,10 @@ class ClaudeBackend(AgentBackend):
         drafts = workspace / "components" / "drafts"
         snapshots = workspace / "snapshots"
         references = workspace / "backend" / "arch"
-        # Match the exact interpreter path embedded in the generated prompt.
-        # Resolving a venv symlink here would make the allow rule miss it.
-        python = sys.executable
+        # The one declaration of the interpreter the prompts also spell
+        # (`base.AGENT_PYTHON`). Resolving a venv symlink here would make the
+        # allow rule miss it.
+        python = AGENT_PYTHON
         allowed = [
             f"Read({permission_path(models)}/**)",
             f"Read({permission_path(drafts)}/**)",

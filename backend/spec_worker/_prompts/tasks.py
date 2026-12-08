@@ -16,8 +16,8 @@ body differs:
 from __future__ import annotations
 
 import logging
-import sys
 
+from backend.agents.base import AGENT_PYTHON
 from backend.custom_id import is_custom_id, model_path as _custom_path, strip_prefix
 from backend.hf.metadata import format_header
 from backend.hf.vllm_source import VllmModelSource
@@ -31,6 +31,7 @@ from .._ground_truth import (
     assemble_task_prompt,
 )
 from .._metadata import build_config_section
+from ..describe_target import A_MODEL, DescribeTarget
 from .._stream import build_prefetch_logs
 
 logger = logging.getLogger(__name__)
@@ -38,7 +39,10 @@ logger = logging.getLogger(__name__)
 # Interpreter the agent should invoke for validate/structure commands.
 # Resolves to whatever venv runs the backend (e.g. .venv locally,
 # /opt/venv in the container) — never a hardcoded layout.
-_PY = sys.executable
+#: Local name for the one declaration of the interpreter the sandbox allows
+#: (`agents.base.AGENT_PYTHON`): every command this package writes into a
+#: prompt spells it, because a bare `python` is denied.
+_PY = AGENT_PYTHON
 
 
 def shell_rules(model_id: str) -> str:
@@ -100,8 +104,8 @@ def continuation_after_op_prompt(base_prompt: str, op_name: str) -> str:
         "The previous attempt stopped because this kernel could not be "
         "composed from the built-in table. The op-proposal worker has "
         f"registered `{op_name}` for THIS run's "
-        "`python -m backend.inference.validate` (do not write another "
-        f"`gap.json` for `{op_name}`). Compose the spec using it. Do not "
+        f"`{_PY} -m backend.inference.validate <model_id>` (do not write "
+        f"another `gap.json` for `{op_name}`). Compose the spec using it. Do not "
         "edit `ops.py` / `ops_registry.py`.\n"
     )
 
@@ -215,9 +219,9 @@ phases in the system prompt above.
   only your model YAML and new files under `{_COMPONENTS_DIR_REL}/drafts/`.
   Existing components and shared registries are read-only to this worker.
 - Tool allowance: Write (YAML), Edit (YAML), Bash (validate + structure +
-  reuse only — `python -m backend.inference.validate`,
-  `python -m backend.arch.structure` and
-  `python -m backend.arch.component_reuse <component.yaml>`).
+  reuse only — `{_PY} -m backend.inference.validate <model_id>`,
+  `{_PY} -m backend.arch.structure <model_id>` and
+  `{_PY} -m backend.arch.component_reuse <component.yaml>`).
 - Component graph keys (`router`, `expert`, `gate_proj`, ...) are
   component-INTERNAL names; the model spec just references a component by
   name. Do not try to rename component internals from the model spec.
@@ -812,13 +816,17 @@ def attachments_section(attachments: list[tuple[str, str]]) -> str:
 def build_describe_prompt(custom_name: str, description: str, *,
                           target_root: str,
                           base_model_id: str | None = None,
-                          attachments: list[tuple[str, str]] = ()) -> str:
-    """Prompt for writing a model from a description in words.
+                          attachments: list[tuple[str, str]] = (),
+                          target: DescribeTarget = A_MODEL) -> str:
+    """Prompt for writing from a description in words — a model, or a module
+    of one's own and the host that exercises it (`target`, a
+    `DescribeTarget`; a model when none is given).
 
     There is no checkpoint and no modeling source: the description is the
     only ground truth. The agent writes the structure (the spec) and the
-    numbers (a config) as a custom model, and the validator judges it with
-    every check that reads the spec alone (`checkpoint: absent`)."""
+    numbers (a config), and the validator judges it with every check that
+    reads the spec alone (`checkpoint: absent`). What differs between the
+    two targets is asked OF the target, so this reads the same either way."""
     from pathlib import Path
     model_id = f"custom:{custom_name}"
     spec_path = _custom_write_path(custom_name, target_root)
@@ -827,7 +835,7 @@ def build_describe_prompt(custom_name: str, description: str, *,
     sections = [
         "## Ground Truth: the user's description\n\n"
         f"This is the {'main' if attachments else 'only'} source. There is "
-        "no checkpoint and no modeling code: build exactly the model it "
+        "no checkpoint and no modeling code: build exactly what it "
         "describes.\n\n"
         + "\n".join(f"> {line}" for line in description.strip().split("\n"))
     ]
@@ -835,32 +843,19 @@ def build_describe_prompt(custom_name: str, description: str, *,
         sections.append(attachments_section(attachments))
     if base_model_id:
         sections.append(_describe_base_section(base_model_id))
+    files = target.files(model_id, spec_path, snapshot, target_root)
+    listed = "\n".join(f"{n}. {text}" for n, text in enumerate(files, 1))
     task_body = (
-        f"# Task: write the model `{model_id}` from its description\n\n"
-        f"Write two files, and no others:\n\n"
-        f"1. `{snapshot}` — JSON of the form "
-        f"`{{\"model_id\": \"{model_id}\", \"config\": {{...}}}}`. "
-        f"`config` is the model's config.json: every number the spec reads "
-        f"(`config.<field>`), `model_type`, and `torch_dtype` (the dtype its "
-        f"weights are stored in). Use the field names transformers models "
-        f"use (`hidden_size`, `num_attention_heads`, …).\n"
-        f"2. `{spec_path}` — the spec. Compose it from library components "
-        f"wherever one fits (read `backend/arch/components/library/` and "
-        f"`backend/arch/models/` for bases you can name with `base:`); keep "
-        f"anything new inline under the file's top-level `blocks:`, with no "
-        f"draft files. Set `match: {{ model_id: [{model_id}] }}` and write no "
-        f"top-level `name:`. Weight precision other than `torch_dtype` (FP8 "
-        f"experts, …) goes in `quant_context`.\n\n"
+        f"{target.heading(model_id)}\n\n"
+        f"Write these files, and no others:\n\n"
+        f"{listed}\n\n"
         f"The validator has no checkpoint to compare against, so it judges "
         f"structure alone: every edge's shape, every op's input against its "
         f"weight, caches, streams. "
         f"{shell_rules(model_id)} Iterate until it reports PASS.\n\n"
         f"When the description leaves a number open (vocab size, norm eps, "
         f"head count, dtype, …), choose the value a model of this kind most "
-        f"commonly has. Finish with a short message in the user's language: "
-        f"what you built and from which components, then a list headed "
-        f"`Assumed:` with every value you chose that the description did not "
-        f"give, one `name: value` per line."
+        f"commonly has. {target.closing()}"
     )
     return assemble_task_prompt(
         build_system_prompt(), "\n\n".join(sections), task_body)
@@ -869,14 +864,19 @@ def build_describe_prompt(custom_name: str, description: str, *,
 def prepare_describe_prompt(custom_name: str, description: str, *,
                             target_root: str,
                             base_model_id: str | None = None,
-                            attachments: list[tuple[str, str]] = ()) -> dict:
-    """Prompt + prefetch logs for writing a model from a description."""
+                            attachments: list[tuple[str, str]] = (),
+                            target: DescribeTarget = A_MODEL) -> dict:
+    """Prompt + prefetch logs for writing from a description."""
+    writing = (f"Writing the module {target.component}, hosted by "
+               f"custom:{custom_name}" if target.is_module
+               else f"Writing custom:{custom_name} from its description")
     return {
         "prompt": build_describe_prompt(
             custom_name, description, target_root=target_root,
-            base_model_id=base_model_id, attachments=attachments),
+            base_model_id=base_model_id, attachments=attachments,
+            target=target),
         "prefetch_logs": [
-            f"Writing custom:{custom_name} from its description"
+            writing
             + (f", starting from {base_model_id}" if base_model_id else "")],
         "target_root": target_root,
     }

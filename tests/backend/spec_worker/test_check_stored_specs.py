@@ -36,6 +36,7 @@ model:
         proposal_files=(),
         notes=(),
         formal_source=FormalSource(models={}, components={}),
+        served_drafts=(),
     ))
     status, msg = check_overlay(root, model_id="org/M")
     assert status == "LOAD_FAIL"

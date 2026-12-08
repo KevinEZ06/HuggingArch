@@ -11,6 +11,7 @@ import pytest
 
 from backend.spec_worker import fixer, worker
 from backend.spec_worker.bundle import BundleFile, FormalSource, normalize_bundle
+from backend.spec_worker.describe_target import DescribeTarget
 from backend.spec_worker.overlay import _safe
 
 
@@ -419,3 +420,44 @@ def test_publish_fallback_validate_gates_the_publish(tmp_path, monkeypatch):
         val_result=None, seeded=False)
     assert seen
     assert "SKIP — spec failed validate" in log.getvalue()
+
+
+def test_both_record_writes_say_what_the_turn_offers(tmp_path, monkeypatch):
+    """A run writes its record from one of two places — the successful write
+    and the engine-blocked one — and a module blocked on its first turn is
+    still a module. Both read the turn's target through one reader
+    (`_offers_component`), so neither can be the write that forgets it and
+    leaves the next turn reading a plain model.
+    """
+    model_id = "custom:gate-probe"
+    _write(tmp_path / "models" / f"{_safe(model_id)}.yaml",
+           f"match: {{model_id: [{model_id}]}}\nbase: llama\n")
+    prep = {"user_id": "user-1", "agent_cli": "claude",
+            "target_root": str(tmp_path),
+            "target": DescribeTarget(component="sliding_window_gate",
+                                     slot="attention")}
+    kept, pending = [], []
+    from backend.service import spec_generations
+    from backend.spec_worker import records
+    from backend.spec_worker import shared_spec_miss as shared_spec_cache
+    monkeypatch.setenv("HA_RECORD_BLOCKED_SPECS", "1")
+    monkeypatch.setattr(worker.supabase_env, "configured", lambda: True)
+    monkeypatch.setattr(spec_generations, "record",
+                        lambda **kw: kept.append(kw) or {"outcome": "recorded"})
+    monkeypatch.setattr(records, "record_pending",
+                        lambda **kw: pending.append(kw) or {"outcome": "recorded"})
+    monkeypatch.setattr(shared_spec_cache, "upsert_after_success", lambda **kw: True)
+    monkeypatch.setattr("backend.analyzer.fetch_config", lambda *_: object())
+
+    monkeypatch.setattr(worker, "_verify_spec_output",
+                        lambda *a, **k: (None, _VALID))
+    worker._on_success(model_id, io.StringIO(), 0.0, dict(prep))
+
+    blocked = worker.Downgrade(kind="blocked_by_engine", reason="engine",
+                               engine_gaps=({"kind": "op"},))
+    monkeypatch.setattr(worker, "_verify_spec_output",
+                        lambda *a, **k: (blocked, None))
+    worker._on_success(model_id, io.StringIO(), 0.0, dict(prep))
+
+    assert [k["offers_component"] for k in kept] == ["sliding_window_gate"]
+    assert [p["offers_component"] for p in pending] == ["sliding_window_gate"]

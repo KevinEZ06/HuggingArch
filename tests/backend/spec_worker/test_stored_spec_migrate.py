@@ -56,6 +56,7 @@ def test_overlay_write_keeps_the_bundle_bytes(tmp_path, monkeypatch):
         proposal_files=(),
         notes=(),
         formal_source=_empty_source(),
+        served_drafts=(),
     )
     root = ov.materialize_user_spec("u1", "org/Q", raw)
     text = (Path(root) / "models" / "org__Q.yaml").read_text()

@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from abc import ABC, abstractmethod
 from enum import Enum
 from pathlib import Path
@@ -33,6 +34,17 @@ from .run_user import untrusted_run_user
 
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+#: The interpreter an agent is allowed to run, and the one every prompt that
+#: tells it to run something must spell. Declared here because the sandbox
+#: owns it: `claude.py`'s allowlist embeds this exact string
+#: (`Bash({AGENT_PYTHON} -m backend.inference.validate *)`), and a rule misses
+#: a venv symlink resolved any other way — so a prompt that writes a bare
+#: `python` names a command the sandbox denies, and the agent reads the denial
+#: as "that check is not available to me". One producer, read by both sides
+#: (`_prompts/system.py`, `_prompts/tasks.py`, `_prompts/review.py`, and the
+#: `{python}` placeholder in the markdown templates).
+AGENT_PYTHON = sys.executable
 
 
 # Allowlist of environment variables safe to expose to an agent subprocess
