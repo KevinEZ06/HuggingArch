@@ -188,7 +188,10 @@ def _sweep_version(kind: str, req: Any) -> Optional[str]:
     the model has no resolved spec right now (no spec, or the config could
     not be fetched): the request is computed uncached rather than cached
     under a key every such request would share."""
-    if not req.model_id:
+    if not req.model_id or req.serving_overlay:
+        # A model served from one caller's own record: its answer is this
+        # caller's, so it is computed uncached rather than stored under a
+        # key every request for that model id would share.
         return None
     resolved = resolved_spec_for(req.model_id)
     if resolved is None:

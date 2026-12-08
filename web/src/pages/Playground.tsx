@@ -3440,6 +3440,14 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
                 Hypothetical · not checked against a checkpoint</span>
           )}
           {ownLoaded && !drawerOpen && <button type="button" onClick={() => setDrawerOpen(true)} className="text-xs text-gray-600 underline">Agent &amp; files</button>}
+          {/* The model as it STANDS — the editor's unsaved swaps and dim
+              changes are this page's; Inference prices the stored model. */}
+          {skel?.success && loadedModelId && (
+            <a href={`/inference.html#model=${encodeURIComponent(loadedModelId)}`}
+               className="text-xs text-gray-600 underline"
+               title="Price this model on a GPU — its stored form, without this page's unsaved edits">
+              Run inference →</a>
+          )}
           <span className={statusClass}>{status}</span>
         </div>
       </section>

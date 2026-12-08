@@ -12,7 +12,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 from fastapi import HTTPException
 
 from backend.analyzer import explain_config_fetch_failure
-from backend.arch.loader import get_default_loader
+from backend.arch.loader import serving_loader
 from backend.api._models import InferenceEstimateRequest
 from backend.hf.metadata import fetch_config, fetch_metadata
 from backend.inference.parallel_config import ParallelConfig
@@ -50,8 +50,11 @@ def resolve_estimate_environment(
     """
     if not req.model_id:
         raise HTTPException(status_code=400, detail="model_id required")
-    # Config and checkpoint come from the record the spec is served from.
-    overlay_dir = get_default_loader().overlay_for(req.model_id)
+    # Config and checkpoint come from the record the spec is served from:
+    # the library's, or — when the caller keeps a model of their own and the
+    # library has none — that record's overlay (`req.serving_overlay`, set
+    # by `_access.with_request_context`).
+    loader, overlay_dir = serving_loader(req.model_id, req.serving_overlay)
     config = fetch_config(req.model_id, overlay_dir)
     if config is None:
         raise HTTPException(
@@ -71,8 +74,15 @@ def resolve_estimate_environment(
     if published_weight_bytes is None:
         published_weight_bytes = meta.get("checkpoint_storage_bytes")
 
+    # A model only this caller's overlay serves cannot be matched by the
+    # shared loader capacity falls back to, so the spec is resolved here —
+    # the request's single entry point, which is where `CapacityKnobs.
+    # resolved` asks for it to happen.
+    resolved = (loader.match(config, model_id=req.model_id)
+                if req.serving_overlay else None)
     return dict(
         config=config,
+        resolved=resolved,
         gpu_sku=req.gpu_sku,
         gpu_memory_fraction=req.gpu_memory_fraction,
         num_gpus=req.num_gpus,

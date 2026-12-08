@@ -511,6 +511,13 @@ class InferenceEstimateRequest(PrecisionRequest):
     # JSON: excluded from every dump (the cache keys add its `key`
     # themselves) and refused when a body spells it.
     measurement_scope: SkipJsonSchema[Optional[MeasurementScope]] = Field(None, exclude=True)
+    # Internal: the overlay this request's model is served from — the
+    # caller's own stored record when the library has no spec for the model
+    # (`_access.with_request_context`, the same pre-offload step the scope
+    # is set in; `arch.loader.serving_loader` consumes it). A server path,
+    # so: not JSON, excluded from every dump, and refused when a body
+    # spells it. None → the library, exactly as before.
+    serving_overlay: SkipJsonSchema[Optional[str]] = Field(None, exclude=True)
     # Disaggregated serving: an optional SECOND (decode) deployment. When
     # present, prefill/TTFT + prefill throughput come from THIS request's
     # top-level deployment (the prefill/shared deployment), while decode/TPOT
@@ -564,6 +571,9 @@ class InferenceEstimateRequest(PrecisionRequest):
         if isinstance(data, dict) and "measurement_scope" in data:
             raise ValueError("measurement_scope is set by the server; send "
                              "calibrate_with_mine instead")
+        if isinstance(data, dict) and "serving_overlay" in data:
+            raise ValueError("serving_overlay is set by the server from the "
+                             "caller's own records; it is not a request field")
         return data
 
     def scope(self) -> MeasurementScope:

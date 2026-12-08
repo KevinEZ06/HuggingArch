@@ -248,3 +248,25 @@ def test_an_attachment_that_is_not_public_or_readable_starts_nothing(
         "name": "tiny", "message": "x", **attachment})
     assert r.status_code == 400
     assert started == {}
+
+
+def test_inference_prices_the_callers_own_model_and_refuses_it_to_others(
+        client, user_token, described):
+    """A model only this caller keeps is estimated on the Inference page:
+    the request reaches the estimate with their record as its overlay. Nobody
+    else's request may name that overlay, and an anonymous one is answered as
+    the library answers it."""
+    body = {"model_id": MODEL, "gpu_sku": "H100-SXM", "num_gpus": 1,
+            "avg_input_tokens": 128, "avg_output_tokens": 128}
+    r = client.post("/inference/estimate", headers=_auth(user_token), json=body)
+    mine = r.json()
+    assert r.status_code == 200, mine
+    # Llama-3.2-1B's weights, which is the spec this model is stored with
+    assert mine["weight_bytes_total"] == pytest.approx(2.47e9, rel=0.01)
+    assert mine["memory"]["fits"] is True
+
+    # the library has no such model: without the caller's session it is a miss
+    assert client.post("/inference/estimate", json=body).status_code == 404
+    # and the overlay is the server's answer, never a request field
+    assert client.post("/inference/estimate", headers=_auth(user_token),
+                       json={**body, "serving_overlay": "/etc"}).status_code == 422

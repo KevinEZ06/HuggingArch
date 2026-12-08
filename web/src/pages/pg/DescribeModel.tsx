@@ -141,7 +141,7 @@ const saveConversation = (modelId: string, c: Conversation) =>
 /** The agent's closing message: its last prose block. */
 const lastWords = (t: Turn) => t.said[t.said.length - 1] ?? "";
 
-function TurnView({ t, now }: { t: Turn; now: number }) {
+function TurnView({ t, now, modelId }: { t: Turn; now: number; modelId: string | null }) {
   const [open, setOpen] = useState(false);
   const elapsed = (t.endedAt ?? now) - t.startedAt;
   return (
@@ -162,6 +162,10 @@ function TurnView({ t, now }: { t: Turn; now: number }) {
       )}
       {lastWords(t) && <Markdown text={lastWords(t)} className="text-sm text-gray-800" />}
       {t.state === "ok" && t.checks && <ChecksView checks={t.checks} />}
+      {t.state === "ok" && modelId && (
+        <a href={`/inference.html#model=${encodeURIComponent(modelId)}`}
+           className="text-xs text-gray-600 underline">Run inference on it →</a>
+      )}
       {t.state === "err" && <div className="text-xs text-red-600 whitespace-pre-wrap">{t.message}</div>}
     </div>
   );
@@ -481,7 +485,7 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
           : tab === "history" && modelId
           ? <HistoryTab modelId={modelId} reload={filesReload} onRestored={() => { setFilesReload((n) => n + 1); onModel(modelId); }} />
           : conv?.turns.length
-            ? conv.turns.map((t, i) => <TurnView key={i} t={t} now={now} />)
+            ? conv.turns.map((t, i) => <TurnView key={i} t={t} now={now} modelId={modelId} />)
             : <p className="text-sm text-gray-400">Describe a model in the box on the left to start.</p>}
       </div>
       {tab === "chat" && modelId && (

@@ -74,7 +74,7 @@ from backend.arch.layout.attention_plan import (
     query_heads_per_tp_shard,
 )
 
-from .._access import with_measurement_scope
+from .._access import with_request_context
 from backend.measure.scope import of_request
 from .._app import app
 from ..offload import offload, offload_response
@@ -384,10 +384,10 @@ async def inference_estimate(req: InferenceEstimateRequest, request: Request,
 
     `model_id` is required. If `weight_bytes_total` is omitted, fetches
     it via hf_metadata. The measurement scope is resolved first
-    (`with_measurement_scope`: the caller as its owner with
+    (`with_request_context`: the caller as its owner with
     `calibrate_with_mine`, the lake's snapshot the lookup is pinned at).
     """
-    req = await with_measurement_scope(req, request, authorization)
+    req = await with_request_context(req, request, authorization)
     return await offload_response(_estimate_payload, req)
 
 
@@ -501,7 +501,7 @@ async def inference_estimate_sweep(req: InferenceEstimateSweepRequest, request: 
     """
     if not req.model_id:
         raise HTTPException(status_code=400, detail="model_id required")
-    req = await with_measurement_scope(req, request, authorization)
+    req = await with_request_context(req, request, authorization)
     try:
         return await estimate_sweep_response(req)
     except IndivisibleHeadRepartition as e:
@@ -633,7 +633,7 @@ async def inference_estimate_parallel_sweep(req: InferenceParallelSweepRequest,
     """
     if not req.model_id:
         raise HTTPException(status_code=400, detail="model_id required")
-    req = await with_measurement_scope(req, request, authorization)
+    req = await with_request_context(req, request, authorization)
     try:
         return await parallel_sweep_response(req)
     except IndivisibleHeadRepartition as e:
@@ -652,7 +652,7 @@ async def inference_estimate_sweep_frontier(req: CompareFrontierRequest,
     serve, and per track the front at each (context, batch key)."""
     if any(not s.model_id for s in req.sweeps):
         raise HTTPException(status_code=400, detail="model_id required")
-    scoped = await asyncio.gather(*(with_measurement_scope(s, request, authorization)
+    scoped = await asyncio.gather(*(with_request_context(s, request, authorization)
                                     for s in req.sweeps))
     try:
         return await compare_frontier_response(req.model_copy(update={"sweeps": scoped}))
@@ -679,7 +679,7 @@ async def inference_parallel_sweep_frontier(req: ParallelFrontierRequest,
     endpoint would."""
     if not req.sweep.model_id:
         raise HTTPException(status_code=400, detail="model_id required")
-    req = req.model_copy(update={"sweep": await with_measurement_scope(
+    req = req.model_copy(update={"sweep": await with_request_context(
         req.sweep, request, authorization)})
     try:
         return await parallel_frontier_response(req)

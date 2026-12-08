@@ -11,7 +11,11 @@ scheme-appropriate access cookie:
   * the owner resolver — the caller's user id for an estimate or sweep
     asking `calibrate_with_mine` (docs/measured_calibration.md §7.1), the
     owner of its measurement scope. Without it such a request is refused
-    (501): only the service knows who the caller is.
+    (501): only the service knows who the caller is;
+  * the serving-overlay resolver — the overlay a model the library does not
+    serve is served from, the caller's own stored record. Without it such a
+    request is answered as the library answers it (no spec: 404), which is
+    the self-hosted core's behaviour.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ from fastapi import Header, HTTPException, Request
 
 from backend import supabase_env
 from backend.api._models import InferenceEstimateRequest
+from backend.arch.loader import get_default_loader
 from backend.measure import lookup as _measure_lookup
 
 
@@ -70,6 +75,22 @@ def set_owner_resolver(resolver: Optional[OwnerResolver]) -> None:
     _owner_resolver = resolver
 
 
+#: (authorization, cookie, model_id) -> the overlay the caller's own record
+#: serves `model_id` from, or None when they keep no record of it; raises
+#: (503) when the records cannot be read.
+ServingOverlayResolver = Callable[
+    [Optional[str], Optional[str], str], Optional[str]]
+
+_serving_overlay_resolver: Optional[ServingOverlayResolver] = None
+
+
+def set_serving_overlay_resolver(
+        resolver: Optional[ServingOverlayResolver]) -> None:
+    """Install the service-owned (session, model) → serving overlay resolver."""
+    global _serving_overlay_resolver
+    _serving_overlay_resolver = resolver
+
+
 _Req = TypeVar("_Req", bound=InferenceEstimateRequest)
 
 
@@ -106,5 +127,28 @@ async def with_measurement_scope(req: _Req, request: Optional[Request] = None,
     return req.model_copy(update={"measurement_scope": scope})
 
 
+async def with_request_context(_req: _Req, request: Optional[Request] = None,
+                               authorization: Optional[str] = None) -> _Req:
+    """`_req` with every fact the SERVER owns about it set, before it is
+    offloaded, joined or keyed: its measurement scope
+    (`with_measurement_scope`) and the overlay its model is served from.
+
+    The overlay is asked for only when the library has no spec for the
+    model — the one case a caller's own record answers (the condition
+    `service.routes.describe._caller_model` applies for the Playground and
+    analyze). A model the library serves is served from the library for
+    everyone, so no session is read and nothing is materialised."""
+    req = await with_measurement_scope(_req, request, authorization)
+    if (_serving_overlay_resolver is None or not req.model_id
+            or get_default_loader().spec_for_model_id(req.model_id) is not None):
+        return req
+    cookie = _session_cookie(request) if request is not None else None
+    overlay = await asyncio.to_thread(
+        _serving_overlay_resolver, authorization, cookie, req.model_id)
+    return req if overlay is None else req.model_copy(
+        update={"serving_overlay": overlay})
+
+
 __all__ = ["require_admin_if_configured", "set_admin_access_gate",
-           "set_owner_resolver", "with_measurement_scope"]
+           "set_owner_resolver", "set_serving_overlay_resolver",
+           "with_measurement_scope", "with_request_context"]
