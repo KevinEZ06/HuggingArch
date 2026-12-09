@@ -163,7 +163,7 @@ def test_review_and_fix_prep_report_unavailable_forward_source(monkeypatch):
     import backend.service.routes.spec as _spec
     from backend.spec_worker import record_jobs
     record = {"id": "rec-1", "model_id": "org/m", "spec_yaml": "x",
-              "new_component_yamls": []}
+              "new_component_yamls": [], "offers_component": None}
     monkeypatch.setattr(_sw, "acquire", lambda k, **_kw: "ok")
     released = []
     monkeypatch.setattr(_sw, "release", released.append)

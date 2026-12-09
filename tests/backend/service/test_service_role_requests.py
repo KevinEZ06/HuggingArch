@@ -119,9 +119,10 @@ class TestTableCallers:
         """What makes the sticky `offers_component` rule safe for Agent Fix:
         its PATCH writes the bundle and names no other column, so the field
         stands (migration 0029). The rule is sound only while that holds AND
-        fix is refused for a record that offers a module
-        (`routes/spec.py` `module_refusal_why`) — if this body ever grows a
-        column without the field, a module would quietly change kind."""
+        the bundle it writes was asked whether it still serves the standing
+        component (`DescribeTarget.offered_by`, in
+        `fixer._harvest_fixed_bundle`) — if this body ever grows a column
+        without the field, a module would quietly change kind."""
         from backend.service import spec_generations
         httpx_mock.add_response(method="PATCH", json=[{"id": "r1"}])
         assert spec_generations.update_spec(

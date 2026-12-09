@@ -31,7 +31,7 @@ from .._ground_truth import (
     assemble_task_prompt,
 )
 from .._metadata import build_config_section
-from ..describe_target import A_MODEL, DescribeTarget
+from ..describe_target import DescribeTarget
 from .._stream import build_prefetch_logs
 
 logger = logging.getLogger(__name__)
@@ -588,7 +588,8 @@ def _custom_forward_source(custom_name: str, data: dict) -> str:
     return text
 
 
-def build_custom_prompt(custom_name: str, *, target_root: str | None = None) -> str:
+def build_custom_prompt(custom_name: str, *, target: DescribeTarget,
+                        target_root: str | None = None) -> str:
     """Prompt for generating a spec for a locally-registered custom model.
 
     Reuses the system context (components, ops, schema, examples) but swaps
@@ -649,17 +650,19 @@ def build_custom_prompt(custom_name: str, *, target_root: str | None = None) -> 
         f"Do not create any other files. After the Write succeeds, stop — "
         f"no summary text needed."
     )
-    return assemble_task_prompt(system, ground_truth, task_body)
+    return assemble_task_prompt(system, ground_truth, task_body, target=target)
 
 
 def prepare_custom_generate_prompt(
-    custom_name: str, *, target_root: str | None = None,
+    custom_name: str, *, target: DescribeTarget,
+    target_root: str | None = None,
 ) -> dict:
     """Prompt + prefetch logs for a custom-model spec generation. Mirrors
     `prepare_generate_prompt` so `/generate-spec` can stream custom-model
     runs through the same stream_agent path as HF models."""
     try:
-        prompt = build_custom_prompt(custom_name, target_root=target_root)
+        prompt = build_custom_prompt(custom_name, target=target,
+                                     target_root=target_root)
     except FileNotFoundError as e:
         raise RuntimeError(str(e)) from e
     return {
@@ -675,6 +678,7 @@ def build_custom_refine_prompt(
     hf_storage_bytes: int,
     storage_diff: int,
     *,
+    target: DescribeTarget,
     target_root: str | None = None,
 ) -> str:
     """Prompt for refining an existing custom-model spec.
@@ -745,7 +749,7 @@ def build_custom_refine_prompt(
         f"**Write the updated YAML back to `{spec_path}` using your "
         f"Write tool.** Do not create any other files."
     )
-    return assemble_task_prompt(system, ground_truth, task_body)
+    return assemble_task_prompt(system, ground_truth, task_body, target=target)
 
 
 def prepare_custom_refine_prompt(
@@ -754,19 +758,25 @@ def prepare_custom_refine_prompt(
     hf_storage_bytes: int,
     storage_diff: int,
     *,
+    target: DescribeTarget,
     target_root: str | None = None,
 ) -> dict:
     """Prompt + prefetch logs for custom-model spec refinement.
-    Counterpart to `prepare_custom_generate_prompt` for the refine path."""
+    Counterpart to `prepare_custom_generate_prompt` for the refine path.
+
+    This is the branch a module's refine takes — a module's host is a
+    `custom:<name>` model — so `target` reaches the prompt and the prep
+    dict here exactly as it does on the HF path."""
     try:
         prompt = build_custom_refine_prompt(
             custom_name, spec_storage_bytes, hf_storage_bytes, storage_diff,
-            target_root=target_root,
+            target=target, target_root=target_root,
         )
     except FileNotFoundError as e:
         raise RuntimeError(str(e)) from e
     return {
         "prompt": prompt,
+        "target": target,
         "prefetch_logs": [f"Refining cached custom model: custom:{custom_name}"],
         "target_root": target_root,
         "seeded_spec": True,
@@ -817,10 +827,16 @@ def build_describe_prompt(custom_name: str, description: str, *,
                           target_root: str,
                           base_model_id: str | None = None,
                           attachments: list[tuple[str, str]] = (),
-                          target: DescribeTarget = A_MODEL) -> str:
+                          target: DescribeTarget) -> str:
     """Prompt for writing from a description in words — a model, or a module
     of one's own and the host that exercises it (`target`, a
-    `DescribeTarget`; a model when none is given).
+    `DescribeTarget`).
+
+    No default: this is the one door that CREATES a module's record, so a
+    caller that cannot say which of the two it is asking for must not get a
+    prompt. A default would have made the only wrong answer the silent one —
+    a prompt that says nothing about a component, a record written as a
+    plain model.
 
     There is no checkpoint and no modeling source: the description is the
     only ground truth. The agent writes the structure (the spec) and the
@@ -858,15 +874,24 @@ def build_describe_prompt(custom_name: str, description: str, *,
         f"commonly has. {target.closing()}"
     )
     return assemble_task_prompt(
-        build_system_prompt(), "\n\n".join(sections), task_body)
+        build_system_prompt(), "\n\n".join(sections), task_body, target=target)
 
 
 def prepare_describe_prompt(custom_name: str, description: str, *,
                             target_root: str,
                             base_model_id: str | None = None,
                             attachments: list[tuple[str, str]] = (),
-                            target: DescribeTarget = A_MODEL) -> dict:
-    """Prompt + prefetch logs for writing from a description."""
+                            target: DescribeTarget) -> dict:
+    """Prompt + prefetch logs for writing from a description. No default, for
+    the reason `build_describe_prompt` gives.
+
+    The target is not put on the returned dict, although every other builder
+    puts it on its own: a FOLLOW-UP turn that re-enters the agent's session
+    never calls a task-prompt builder at all (`prepare_resume`), so a target
+    published here would be there for a first turn and missing for a
+    follow-up. The door sets it for every branch instead
+    (`routes/describe.describe_model`), which is the one place all four
+    branches pass."""
     writing = (f"Writing the module {target.component}, hosted by "
                f"custom:{custom_name}" if target.is_module
                else f"Writing custom:{custom_name} from its description")
@@ -882,19 +907,27 @@ def prepare_describe_prompt(custom_name: str, description: str, *,
     }
 
 
-def prepare_generate_prompt(model_id: str, *, target_root: str | None = None) -> dict:
+def prepare_generate_prompt(model_id: str, *, target: DescribeTarget,
+                            target_root: str | None = None) -> dict:
     """Build prompt plus user-visible prefetch logs for generation.
 
     `target_root` (a per-run overlay root) redirects the agent's writes there
     and is echoed into the returned dict so the post-success harvest reads
     artifacts from the overlay, not the shared tree.
+
+    `target` is what this run writes (`DescribeTarget`), and has no default
+    for the same reason it has none in `assemble_task_prompt`: the one
+    answer every prompt builder owes. A generate from a Hugging Face repo
+    writes that model — `A_MODEL` — and its caller says so.
     """
     system, ground_truth, meta = _build_prompt_context(model_id)
     task_body = build_generate_task_body(
         model_id, meta, target_root=target_root,
         source_files=_stage_source(target_root, model_id, meta))
     return {
-        "prompt": assemble_task_prompt(system, ground_truth, task_body),
+        "prompt": assemble_task_prompt(system, ground_truth, task_body,
+                                       target=target),
+        "target": target,
         "prefetch_logs": build_prefetch_logs(meta),
         "snapshot_data": meta.get("_snapshot_data"),
         "target_root": target_root,
@@ -907,6 +940,7 @@ def prepare_refine_prompt(
     hf_storage_bytes: int,
     storage_diff: int,
     *,
+    target: DescribeTarget,
     target_root: str | None = None,
     seed_bundle=None,
 ) -> dict:
@@ -917,6 +951,13 @@ def prepare_refine_prompt(
     reads the refined artifacts from the overlay, mirroring
     `prepare_generate_prompt`.
 
+    `target` is what the record being refined offers (`DescribeTarget`),
+    read by its caller off that record and travelling into the prompt and
+    into the prep dict the run is judged and written from
+    (`worker._offers_component`). It has no default: a refine of a module
+    host that could not say so is what made `/api/spec/refine` refuse a
+    module record outright.
+
     `custom:<name>` ids route to the custom-cache-backed variant; the
     default path calls `_build_prompt_context` which fetches HF metadata
     and would reject `custom:` as an invalid repo id.
@@ -925,7 +966,7 @@ def prepare_refine_prompt(
         return prepare_custom_refine_prompt(
             strip_prefix(model_id),
             spec_storage_bytes, hf_storage_bytes, storage_diff,
-            target_root=target_root,
+            target=target, target_root=target_root,
         )
     system, ground_truth, meta = _build_prompt_context(model_id)
     task_body = build_refine_task_body(
@@ -933,7 +974,9 @@ def prepare_refine_prompt(
         target_root=target_root, source_files=_stage_source(target_root, model_id, meta),
     )
     return {
-        "prompt": assemble_task_prompt(system, ground_truth, task_body),
+        "prompt": assemble_task_prompt(system, ground_truth, task_body,
+                                       target=target),
+        "target": target,
         "prefetch_logs": build_prefetch_logs(meta),
         "snapshot_data": meta.get("_snapshot_data"),
         "target_root": target_root,

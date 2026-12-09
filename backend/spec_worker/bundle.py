@@ -235,7 +235,7 @@ class NormalizedBundle:
     #: is served without a file of its own. Published because a consumer
     #: asking "does this bundle still hold component X" otherwise has to
     #: re-derive it from `serving_files` and gets that second case wrong
-    #: (`routes/describe._holds_component`). No default: a bundle built
+    #: (`DescribeTarget.offered_by`). No default: a bundle built
     #: without normalizing (`tools/check_stored_specs --no-migrate`) has its
     #: own answer — the spec's own `drafts:`, since nothing resolved them —
     #: and letting it answer "none" silently would be a bundle that serves a

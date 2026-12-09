@@ -33,6 +33,7 @@ from backend.spec_worker.bundle import (
     normalize_bundle,
     normalize_error_payload,
 )
+from backend.spec_worker.describe_target import DescribeTarget
 from backend.spec_worker.outcome import (
     PENDING,
     GenerationStatus,
@@ -105,10 +106,14 @@ class RecordRecheck:
             # it is a keep point and asks for a verdict, not for validate.
             # "The engine cannot evaluate this yet" is exactly what expires
             # here: validate passing means it can, so this is the first
-            # moment the module's bench can run at all.
+            # moment the module's bench can run at all. What the record
+            # offers is asked of the one builder for a record's target, as
+            # every other run that re-walks a record asks it — a re-check
+            # is one — rather than read off the column here.
             result = invoke_verdict(
                 model_id, None, root,
-                offers_component=rec["offers_component"])
+                offers_component=DescribeTarget.of_record(
+                    rec).offers_component)
         except Exception as exc:  # infrastructure: nothing is judged
             logger.warning("recheck validate failed for %s", self.record_id,
                            exc_info=True)

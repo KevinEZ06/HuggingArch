@@ -24,6 +24,7 @@ from typing import Tuple
 from backend.hf.metadata import HUB_UNREACHABLE, metadata_record
 from backend.hf.snapshot import fetch_config_raw
 
+from .describe_target import DescribeTarget
 from .outcome import RunErrorKind
 
 from ._metadata import (
@@ -280,9 +281,20 @@ This is the AUTHORITATIVE module hierarchy. Map each module to a component from 
     }
 
 
-def assemble_task_prompt(system: str, ground_truth: str, task_body: str) -> str:
-    """Assemble the final prompt from shared context and task-specific body."""
-    return f"""{system}
+def assemble_task_prompt(system: str, ground_truth: str, task_body: str, *,
+                         target: DescribeTarget) -> str:
+    """Assemble the final prompt from shared context and task-specific body,
+    and say what the run is working on (`DescribeTarget.working_rule`).
+
+    `target` has no default, and this is the last door every prompt in this
+    package passes through: generate, refine (HF and custom), describe, a
+    review and a fix all end here, so a builder that cannot say whether it
+    works on a module host — and which component that host offers — cannot
+    produce a prompt at all. Nobody could answer it on the fix and refine
+    paths, which is why those two doors used to refuse a module record
+    outright instead of running on one."""
+    rule = target.working_rule()
+    prompt = f"""{system}
 
 ---
 
@@ -291,3 +303,10 @@ def assemble_task_prompt(system: str, ground_truth: str, task_body: str) -> str:
 ---
 
 {task_body}"""
+    if not rule:
+        return prompt
+    return f"""{prompt}
+
+---
+
+{rule}"""

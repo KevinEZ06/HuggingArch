@@ -305,17 +305,82 @@ def _module_record() -> dict:
             "status": "generated", "offers_component": "sliding_window_gate"}
 
 
-def test_a_module_record_takes_no_repair(client):
-    """Agent Fix and a repair campaign would rewrite the host as a plain
-    model and drop the component, so the one rule that owns "does this
-    record take a repair at all" refuses it — and every repair reader comes
-    through there. A record offering nothing passes untouched."""
+def test_a_module_record_takes_a_repair_like_any_other(client):
+    """A module record takes Agent Fix and a repair campaign: what it offers
+    is an input to building the fix prompt now
+    (`spec_worker.prepare_fix(target=…)`), the agent is told the component
+    is the subject and its host a probe, and a harvest that stops serving
+    the component is refused before any write. So the one rule that owns
+    "does this record take a repair at all" answers it by status, exactly as
+    for a model's record — it used to refuse a module outright, which left
+    a module of one's own with no repair at all."""
     from backend.service.routes import spec as _spec_routes
     module = _module_record()
-    assert _spec_routes.repair_offer_for(module)["kind"] == ""
-    assert "sliding_window_gate" in _spec_routes.repair_offer_for(module)["why"]
-    assert _spec_routes.repair_offer_for(
-        {**module, "offers_component": None})["kind"] != ""
+    offer = _spec_routes.repair_offer_for(module)
+    assert offer["kind"] != ""
+    assert offer == _spec_routes.repair_offer_for(
+        {**module, "offers_component": None})
+
+
+def test_refine_runs_on_a_module_record_and_is_told_what_it_offers(
+        client, user_token, described, monkeypatch):
+    """Refine of a module record starts, and what the record offers is an
+    argument to building its prompt — not something the prompt never hears
+    of. The route used to refuse here instead, because a refine prompt was
+    built from a bare model id and the run could come back with a host that
+    had dropped the component."""
+    rows, _recorded = described
+    rows[MODEL] = {**_row(), "offers_component": "sliding_window_gate"}
+    started = _started(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(
+        "backend.spec_worker.prepare_refine_prompt",
+        lambda *a, **kw: seen.update(kw) or {"prompt": "", "target_root": None})
+
+    r = client.post("/api/spec/refine", headers=_auth(user_token),
+                    json={"model_id": MODEL, "spec_storage_bytes": 10,
+                          "hf_storage_bytes": 12, "storage_diff": 2})
+    assert r.json().get("status") == "started", r.json()
+    started["prep_fn"]()
+    assert seen["target"].offers_component == "sliding_window_gate"
+
+
+def test_a_refine_of_a_module_record_it_cannot_seed_from_is_still_told_the_module(
+        client, user_token, described, monkeypatch):
+    """What the record offers is read from the record, not from whether this
+    run can START from it.
+
+    `serving_generation` also answers with a record that needs repair (or
+    was rejected): still the user's spec of that model, just not one to
+    analyse or seed from — and it offers its module all the same. Asked only
+    on the seeding branch, a refine of such a record heard nothing about the
+    component: the prompt carried no module rule, `invoke_verdict` had no
+    component to bench in the host and skipped that gate whole, and 0029's
+    sticky column kept claiming the record offers a module its new bundle
+    need not serve.
+
+    What kept that off a deployment was elsewhere — the hosted seed read
+    answers None for a `custom:` id, so the run was refused for want of a
+    seed, one `load_seed_spec_yaml` change away from being wrong."""
+    rows, _recorded = described
+    rows[MODEL] = {**_row(), "status": "needs_repair",
+                   "offers_component": "sliding_window_gate"}
+    # A deployment where the host's spec does resolve, so the run reaches
+    # its prompt: the fork branch, which is the one that dropped the module.
+    monkeypatch.setattr("backend.service.routes.spec._resolved_spec_yaml",
+                        lambda mid: _spec())
+    started = _started(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(
+        "backend.spec_worker.prepare_refine_prompt",
+        lambda *a, **kw: seen.update(kw) or {"prompt": "", "target_root": None})
+
+    r = client.post("/api/spec/refine", headers=_auth(user_token),
+                    json={"model_id": MODEL, "spec_storage_bytes": 10,
+                          "hf_storage_bytes": 12, "storage_diff": 2})
+    assert r.json().get("status") == "started", r.json()
+    started["prep_fn"]()
+    assert seen["target"].offers_component == "sliding_window_gate"
 
 
 # One test per launcher, not one parametrized over both: only the first case

@@ -228,7 +228,7 @@ def describe_model(req: DescribeModelRequest,
         # What this record offers is the record's to say, not the request's:
         # a follow-up on a module writes a module again without being told,
         # and cannot turn one into a plain model by leaving a field out.
-        target = DescribeTarget(component=row["offers_component"])
+        target = DescribeTarget.of_record(row)
         if req.component and req.component != target.component:
             raise HTTPException(status_code=400, detail=(
                 f"{model_id} offers "
@@ -320,6 +320,13 @@ def describe_model(req: DescribeModelRequest,
         # cold-starts, and a failover): what the agent is asked to write is
         # also what the record is written with, and it is not smuggled
         # through the snapshot the way a per-write `change` is.
+        # Here and not inside the prompt builder, which is where every other
+        # task publishes it, because one of these branches builds no task
+        # prompt: a follow-up that re-enters the session resumes from it
+        # (`prepare_resume`), so a builder could only answer for the turns
+        # that go through it. The builders take the target with no default
+        # (`_prompts.tasks.prepare_describe_prompt`), so the two cannot
+        # drift into disagreeing about which of them owes it.
         prep["target"] = target
         prep["snapshot_fields"] = {
             "description": description, "base_model_id": base_model_id,
@@ -378,16 +385,6 @@ def _save(req: SaveDescribedModelRequest, user: dict):
         components=lambda row: row.get("new_component_yamls"))
 
 
-def _holds_component(bundle, component: str) -> bool:
-    """Whether a normalized bundle still serves the component a record
-    offers. Asked of the bundle, after normalization, because that is where
-    the answer is made: `served_drafts` is the `drafts:` list normalization
-    kept, so a draft the spec stopped listing has already fallen out, and
-    one that resolved to a same-signature component of the shared tree
-    counts as served although no file of its own travels."""
-    return component in bundle.served_drafts
-
-
 def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
                      spec_yaml: str, config: dict, change: dict,
                      components) -> dict:
@@ -421,8 +418,8 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
             bundle = _normalize_record_bundle(model_id, spec_yaml, new_components)
         except (SpecBundleError, SpecLoadError) as exc:
             return _bundle_failure(exc, model_id=model_id)
-        offered = row["offers_component"]
-        if offered and not _holds_component(bundle, offered):
+        target = DescribeTarget.of_record(row)
+        if not target.offered_by(bundle):
             # The record says it offers this module and the field stands
             # through every write that does not name one (migration 0029),
             # so a bundle that no longer serves the component would leave
@@ -430,14 +427,14 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
             # doors can reach it: a restore of a version from before the
             # module (a version keeps content, and content is what this
             # replaces), and a hand edit that drops the draft from the
-            # spec's `drafts:` list.
+            # spec's `drafts:` list. The question and its sentence are the
+            # target's (`DescribeTarget`), which is what an agent fix's
+            # harvest asks too, so one answer serves both doors.
             return JSONResponse(status_code=409, content={
                 "success": False, "status": "drops_module",
-                "message": (f"This is the module {offered}, and these files "
-                            f"no longer serve it. An edit has to keep "
-                            f"components/drafts/{offered}.yaml and keep it "
-                            f"listed under the spec's `drafts:`; a restore "
-                            f"has to name a version that still holds it.")})
+                "message": (f"This save is refused: {target.dropped_why()}. "
+                            f"An edit has to keep both; a restore has to "
+                            f"name a version that still holds it.")})
         snapshot = {**(row.get("snapshot_json") or {}), "model_id": model_id,
                     "config": config, "change": change}
         scratch = _overlay.scratch_user_spec(user_id, model_id, bundle, snapshot)
@@ -447,7 +444,7 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
             # this door and the worker's own keep the same gate, so a hand
             # edit cannot leave a module the Playground then cannot draw.
             verdict = invoke_verdict(model_id, None, scratch,
-                                     offers_component=offered)
+                                     offers_component=target.offers_component)
         except Exception as exc:  # infrastructure: config / subprocess
             return {"success": False, "status": "validate_failed",
                     "message": f"Validation could not run: {exc}"}
@@ -550,13 +547,16 @@ def my_described_models(user: dict = Depends(_auth.require_user)):
     holds is a component plus a host that exercises it, and it is listed
     under "my modules" (`/api/account/modules`). The record says which it is
     (`offers_component`, migration 0029) — nothing here reads it off the
-    spec, where a host looks like any other model."""
+    spec, where a host looks like any other model — and WHAT it says is
+    asked of the one builder for a record's target, like every other
+    consumer of that column (`DescribeTarget.of_record`); a row that cannot
+    answer for it is a bug in whoever read the row, not a model."""
     rows = records.list_for_owner(_caller(user))
     return {"models": [
         {"model_id": r.get("model_id"), "status": r.get("status"),
          "updated_at": r.get("updated_at") or r.get("created_at")}
         for r in rows if str(r.get("model_id") or "").startswith("custom:")
-        and not r.get("offers_component")]}
+        and not DescribeTarget.of_record(r).is_module]}
 
 
 # ---------------------------------------------------------------------------

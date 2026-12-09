@@ -12,6 +12,7 @@ from backend.spec_worker import fixer as FX
 from backend.spec_worker import worker as W
 from backend.spec_worker._prompts.fix import build_fix_task_body
 from backend.spec_worker.bundle import FormalSource, normalize_bundle
+from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 from backend.spec_worker.work_order import WorkOrder
 from backend.spec_worker.fixer import _harvest_fixed_bundle
 from backend.spec_worker.review_evidence import ReviewEvidence, SnapshotFacts
@@ -61,7 +62,7 @@ def test_harvest_reads_model_yaml_and_declared_drafts(tmp_path: Path):
         FormalSource.from_deployment(),
         run_drafts={"glm5_kda": _KDA_DRAFT},
     )
-    out = _harvest_fixed_bundle(str(root), seed)
+    out = _harvest_fixed_bundle(str(root), seed, A_MODEL)
     assert out is not None
     assert "model_type: [glm5]" in out.spec_yaml
     paths = {c["path"] for c in out.record_files()}
@@ -69,12 +70,42 @@ def test_harvest_reads_model_yaml_and_declared_drafts(tmp_path: Path):
     assert any("attn_variant: KDA" in c["body"] for c in out.record_files())
 
 
+def test_harvest_refuses_a_fix_that_stops_serving_the_module(tmp_path: Path):
+    """The record offers `glm5_kda`, and the fixed spec no longer lists it:
+    the draft falls out of the bundle at normalization, so the bundle about
+    to be WRITTEN does not serve what the record declares. Refused there,
+    loudly — `records.update_spec` writes the bundle alone and the column
+    stands (migration 0029), so a write would leave the record offering a
+    module it does not have. The question is the record's target's
+    (`DescribeTarget.offered_by`), the same one the hand-save door asks."""
+    root = tmp_path / "overlay"
+    (root / "models").mkdir(parents=True)
+    (root / "components" / "drafts").mkdir(parents=True)
+    # The fix "repaired" the host by dropping the draft from `drafts:`.
+    (root / "models" / "glm5.yaml").write_text(
+        "match: {model_type: [glm5]}\n", encoding="utf-8")
+    (root / "components" / "drafts" / "glm5_kda.yaml").write_text(
+        _KDA_DRAFT, encoding="utf-8")
+    seed = normalize_bundle(
+        "glm5",
+        "match: {model_type: [glm5]}\ndrafts: [glm5_kda]\n",
+        [],
+        FormalSource.from_deployment(),
+        run_drafts={"glm5_kda": _KDA_DRAFT},
+    )
+    module = DescribeTarget(component="glm5_kda")
+    with pytest.raises(FX.SpecBundleError, match="no longer serve it"):
+        _harvest_fixed_bundle(str(root), seed, module)
+    # and the same harvest is fine for the record it really is a fix of
+    assert _harvest_fixed_bundle(str(root), seed, A_MODEL) is not None
+
+
 def test_harvest_none_when_no_model_yaml(tmp_path: Path):
     root = tmp_path / "empty"
     (root / "models").mkdir(parents=True)
     seed = normalize_bundle(
         "glm5", "match: {model_type: [glm5]}\n", [], FormalSource.from_deployment())
-    assert _harvest_fixed_bundle(str(root), seed) is None
+    assert _harvest_fixed_bundle(str(root), seed, A_MODEL) is None
 
 
 # -- a record whose saved spec does not load --------------------------------
@@ -159,7 +190,8 @@ def test_prepare_fix_stages_a_blocked_record_as_saved_and_harvest_rechecks_it(
     # The run's own refusals are added by `prepare_fix`; a caller that
     # resolved the order earlier passes none of them.
     prep = fixer.prepare_fix("acme/Foo", record_id="rec-1", fixer_id="u",
-                             bundle=bundle, order=WorkOrder())
+                             bundle=bundle, order=WorkOrder(),
+                             target=A_MODEL)
     root = Path(prep["target_root"])
     identity = (root / "models" / "acme__Foo.yaml").read_text()
     assert identity.startswith("# citation\nbase: parent\n")  # not flattened
@@ -171,12 +203,12 @@ def test_prepare_fix_stages_a_blocked_record_as_saved_and_harvest_rechecks_it(
 
     # An agent that changed nothing: the harvest refuses the record again.
     with pytest.raises(SpecBundleError, match="conflicts with the different"):
-        fixer._harvest_fixed_bundle(str(root), bundle)
+        fixer._harvest_fixed_bundle(str(root), bundle, A_MODEL)
 
     # The agent renames the draft in the base's list: the record loads.
     (root / "components" / "drafts" / "foo_same.yaml").write_text(draft)
     (root / "models" / "parent.yaml").write_text("drafts: [foo_same]\n")
-    fixed = fixer._harvest_fixed_bundle(str(root), bundle)
+    fixed = fixer._harvest_fixed_bundle(str(root), bundle, A_MODEL)
     assert fixed is not None
     assert [f.path for f in fixed.serving_files] == [
         "backend/arch/components/drafts/foo_same.yaml"]
@@ -238,7 +270,7 @@ def test_renamed_namesake_draft_passes_the_fix_gate_with_the_old_file_left(
     assert (drafts / "swiglu_ffn.yaml").is_file()
 
     assert gate() is None
-    fixed = _harvest_fixed_bundle(str(root), bundle)
+    fixed = _harvest_fixed_bundle(str(root), bundle, A_MODEL)
     assert [f.path for f in fixed.serving_files] == [
         "backend/arch/components/drafts/acme_swiglu_ffn.yaml"]
 
@@ -352,7 +384,8 @@ def _fix_done(monkeypatch, tmp_path, verdict, *, status, writes=None):
     monkeypatch.setattr(G, "update_spec", lambda rid, **kw: calls.setdefault("update", (rid, kw)) and True)
     prep = {"prompt": "p", "target_root": str(tmp_path), "seed_bundle": _Bundle(),
             "record_id": "rec-1", "record_status": status, "record_revision": 3,
-            "agent_cli": "claude", "order": recheck_order("fix the dims")}
+            "agent_cli": "claude", "order": recheck_order("fix the dims"),
+            "target": A_MODEL}
     frames = list(FX.stream_fix("acme/Foo", prep, run_key="fix|u|rec-1"))
     events = [json.loads(f[6:]) for f in frames if f.startswith("data: ")]
     (done,) = [e for e in events if e.get("type") == "done"]
@@ -428,7 +461,8 @@ def _answers_of(monkeypatch, tmp_path, said, order):
     monkeypatch.setattr(FX, "_max_repair_rounds", lambda: 0)
     monkeypatch.setattr(FX.records, "update_spec", lambda rid, **kw: True)
     prep = {"prompt": "p", "target_root": str(tmp_path), "seed_bundle": _Bundle(),
-            "record_id": "rec-1", "agent_cli": "claude", "order": order}
+            "record_id": "rec-1", "agent_cli": "claude", "order": order,
+            "target": A_MODEL}
     list(FX.stream_fix("acme/Foo", prep, run_key="fix|u|rec-1"))
     return prep["answers"]
 

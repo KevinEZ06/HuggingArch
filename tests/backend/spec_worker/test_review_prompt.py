@@ -9,7 +9,12 @@ never staged as source files.
 """
 import re
 
-from backend.spec_worker._ground_truth import full_module_sources
+import pytest
+
+from backend.spec_worker._ground_truth import (
+    assemble_task_prompt,
+    full_module_sources,
+)
 from backend.spec_worker._prompts.fix import build_fix_task_body
 from backend.spec_worker._prompts.review import build_review_task_body
 from backend.spec_worker._prompts.system import (
@@ -21,7 +26,7 @@ from backend.spec_worker._prompts.tasks import (
     build_generate_task_body,
     build_refine_task_body,
 )
-from backend.spec_worker.describe_target import DescribeTarget
+from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 from backend.spec_worker.overlay import stage_forward_source
 from backend.spec_worker.review_evidence import SnapshotFacts
 from backend.spec_worker.reviewer import _extract
@@ -38,6 +43,31 @@ def _review_body(**kw):
 def _fix_body(**kw):
     return build_fix_task_body("org/model", "a: 1", [], {"valid": True},
                                facts=_NO_FACTS, order=review_order("r"), **kw)
+
+
+@pytest.mark.parametrize("body", ["fix", "review", "generate"])
+def test_a_prompt_for_a_module_record_says_the_host_is_a_probe(body):
+    """Every prompt is assembled through one door, and that door takes what
+    the record offers: so a fix, a review and a generate on a module host
+    all carry the rule — the component is the subject, the host is a probe
+    that stays small, and a result that stops serving the component is
+    refused. Fix is first: its prompt was built from a bare model id, so a
+    repair of a module host was refused outright rather than run.
+
+    A model's record says nothing extra: the prompt is the three parts it
+    has always been."""
+    task_body = {"fix": _fix_body, "review": _review_body,
+                 "generate": lambda: build_generate_task_body("org/model", {}),
+                 }[body]()
+    module = DescribeTarget(component="sliding_window_gate")
+    prompt = assemble_task_prompt("sys", "gt", task_body, target=module)
+    assert "the module `sliding_window_gate`" in prompt
+    assert "host is a probe" in prompt
+    assert "no longer serves" in prompt
+    assert prompt.startswith(
+        assemble_task_prompt("sys", "gt", task_body, target=A_MODEL))
+    assert "sliding_window_gate" not in assemble_task_prompt(
+        "sys", "gt", task_body, target=A_MODEL)
 
 
 def test_requested_report_block_round_trips_through_parser():

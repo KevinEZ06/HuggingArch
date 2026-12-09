@@ -1247,13 +1247,26 @@ def _on_success(model_id: str, log_file: IO, started_at: float, prep_result: dic
 
 def _offers_component(prep_result: dict) -> Optional[str]:
     """What the record this run writes offers, from the run's target
-    (`describe_target.DescribeTarget`). Two producers put one on
-    `prep_result`, and both read it off the same authority: a describe turn
-    is built from the request and, for a follow-up, from the record it
-    continues (`routes/describe`); a fix re-walks an existing record, so
-    `record_jobs` builds it from that record's own `offers_component`. A run
-    with neither — every generate and refine — writes a model, which offers
-    nothing.
+    (`describe_target.DescribeTarget`), which every prep that writes a
+    record now carries — each from the same authority, none of them
+    defaulting:
+
+    * a describe turn is stamped by the door, the one place set for all of
+      its branches (`routes/describe`), because a follow-up that re-enters
+      its session builds no task prompt and so no builder could answer for
+      every branch;
+    * a generate or a refine publishes the target its caller handed its
+      builder (`_prompts.tasks`, HF and `custom:` alike) — a run from a
+      repo writes that model, `A_MODEL`, and a refine of a module record is
+      handed that record's module, which is why a module's refine is a
+      module here;
+    * a fix re-walks an existing record, so `record_jobs` builds it from
+      that record's own `offers_component` and `fixer` publishes it beside
+      the prompt built from it.
+
+    The one prep that carries none is the anonymous core generate of a
+    custom model (`prepare_custom_generate_prompt`): it has no record, so
+    there is nothing for one to offer.
 
     Read in one place and handed to every write and every verdict: a module
     blocked on its first turn is still a module, a record born without this

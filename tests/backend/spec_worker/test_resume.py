@@ -355,8 +355,9 @@ def test_service_resume_runs_the_continuation_prep(tmp_path, monkeypatch):
     monkeypatch.setattr(routes._auth, "is_admin", lambda uid: False)
     monkeypatch.setattr(routes.preflight, "probe_repo", lambda mid: (None, None))
     monkeypatch.setattr(routes.spec_worker, "prepare_generate_prompt",
-                        lambda mid, target_root=None: {"prompt": "ORIGINAL",
-                                                       "target_root": target_root})
+                        lambda mid, *, target, target_root=None: {
+                            "prompt": "ORIGINAL", "target": target,
+                            "target_root": target_root})
     monkeypatch.setattr(routes.spec_worker, "prepare_resume",
                         lambda mid, **kw: captured.update(kw, base=kw["base_prep"]()) or {})
 

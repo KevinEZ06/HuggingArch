@@ -87,10 +87,14 @@ record is already named, already versioned, already owned. So:
   - `records._write_leaf` keeps the standing value when a write names none.
   - `update_spec` (Agent Fix's bundle PATCH,
     `backend/service/spec_generations.py:442`) is the one bundle writer that
-    does **not** name it, and the only thing that makes that sound is that
-    fix and refine are refused for a module record. **That 409 is load-bearing
-    for this rule, not a product preference** — if it is ever lifted,
-    `update_spec` has to carry the field first.
+    does **not** name it. When this was written, the only thing making that
+    sound was that fix and refine were refused for a module record; that 409
+    was load-bearing for the rule, not a product preference. It has since
+    been lifted (see "After B4", item 4): what holds the rule up now is that
+    the bundle this PATCH writes has been asked whether it still serves the
+    standing component (`DescribeTarget.offered_by`, in
+    `fixer._harvest_fixed_bundle`), so a fix that drops the module is
+    refused before the write rather than after it.
   - The rule is written once as a table of (sequence of writes → expected
     value) in a shared test helper, and **both** backends are driven through
     it — the one obligation a rule implemented twice owes (§1.2). The table
@@ -114,7 +118,7 @@ Every consumer of a record, and what it does once the field is declared:
 | contribute → PR + corpus admission | **refused at `launch_spec_pr` and `launch_admission`** (`routes/spec.py:695`, `:711`) — the one door every path passes. The host is a probe, not a library model, and an admission would run a synthetic host against main's tree (`spec_pr.py:133`) and leave a maintainer-facing report on a review row. Refusing at the create-PR route alone is not enough: a PASS starts the admission itself (`spec.py:594` `on_record_pass` → `launch_admission`), from a user review (`account.py:831`) **and** an admin review (`admin.py:417`), and `/admission` re-runs without a `pr_url` (`account.py:1408`). §1.5: the rule gets one door, it is not carried by each launcher. The precedent is written in that same function's docstring — when a PASS's meaning was carried by hand, the second carrier forgot it |
 | `/recheck`, review | run as they do for any record: they judge the bundle the record holds, which includes the component. Only what a PASS *starts* is refused |
 | a describe follow-up turn (`routes/describe.py:139`) | reads the field from the record (not the snapshot) and rebuilds the module target from it, so the next turn writes a module again |
-| Agent Fix, refine | **refused for now** (409, saying a module of your own is changed by asking the agent). Their prompts are built elsewhere (`prepare_refine_prompt`, the fixer's seed) and do not carry the target, so letting them run would rewrite the host as a plain model and silently drop the component. Carrying the target into them is a follow-up, listed below |
+| Agent Fix, refine | **run as they do for any record**, since "After B4" item 4. What the record offers is an argument to building their prompt (`prepare_fix(target=…)`, `prepare_refine_prompt(target=…)`, required by `assemble_task_prompt`), so the agent is told the component is the subject and its host a probe, and a harvest that stops serving the component is refused before any write. They were refused for the first three batches, while the prompt could not say so |
 | analyze, the Inference pricing (99e162bd1) | unchanged. The host is a real model: analysing and pricing it is meaningful and stays available |
 
 ## Batches
@@ -472,6 +476,15 @@ not applied there yet.
   there draws "you have no models" — the same disagreement this batch
   removed between the two halves of "my modules". The browser's own
   `useMyModels` swallows it to `[]` too, so it is a fix on both sides.
+- "My modules" and "my models" are complements over the records a describe
+  turn writes, but not over ALL records: `my_described_models` also asks for
+  the `custom:` prefix, so a plain HF generate record is in neither list (it
+  is under `/api/account/generations`). The rule the two lists share is
+  narrower than "every record belongs to exactly one of them" — which is how
+  `_own_graph_modules` words it — and the three lists together are what a
+  person's records actually divide into. Noted by the third implementation
+  review of the "After B4" follow-ups; the reading itself is one authority
+  (`DescribeTarget.of_record`), so this is about what is claimed for it.
 - A module named after a primitive op (`rmsnorm`, `silu`) is not refused:
   the door refuses a name `loader.component_names()` already has, because
   "library wins" is written down for components. What a slot pointed at a
@@ -724,7 +737,7 @@ repo) — the model a component is evaluated inside is its **host**.
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
 
-### After B4 — the panel that changes it, and two follow-ups (landed)
+### After B4 — the panel that changes it, and three follow-ups (landed)
 Asked for by the user after trying the editor on their own models: picking
 one of their models did not open the agent panel, a module of theirs was
 not in the list at all, and Stop was not to be found. Three commits, in
@@ -742,6 +755,17 @@ this order (the first two are the follow-ups B4's reviews ranked first):
    offered on the model line, and the panel stays mounted (as a bar with
    its Stop) while a turn runs, because unmounting it stopped the watching
    and not the run.
+4. `fix: what a run on a record is working on is an input to its prompt` —
+   Agent Fix and Refine run on a module record. What the record offers is
+   handed to the prep (`prepare_fix` / `prepare_refine_prompt` /
+   `prepare_review`, and required by `assemble_task_prompt`), so no path
+   can build one of these prompts without answering "is this a module host,
+   and which component does it offer"; the prompt carries the rule (the
+   component is the subject, the host is a probe that stays small); and the
+   harvest is refused if the fixed spec no longer serves the component, by
+   the same question the hand-save door asks
+   (`DescribeTarget.offered_by`). `module_refusal_why` keeps refusing the
+   two doors that PUBLISH — Open PR and the corpus admission.
 
 Where this differed from what was asked: the user's note on (3) named
 `spec_generations.update_spec` carrying `offers_component`. It does not
@@ -756,7 +780,7 @@ module's. Lifting it is a prompt change plus narrowing
 `module_refusal_why` to PR/admission, and it is NOT what the drawer
 needed — a module of your own is changed in the drawer by asking the
 agent again, which carries the target already. Left as the follow-up it
-was.
+was, and done as "After B4" item 4.
 
 ### B4 — it shows up as a comparison column (landed)
 Both reviewers signed on the sixth read; four of the first five rounds
@@ -900,8 +924,10 @@ of the objection held — the fix path was *correct by coincidence*, which
 §1.5's own precedent calls a to-fix rather than an observation — so
 `record_jobs` now builds the run's target from the record's own
 `offers_component`, using the existing descriptor rather than a second key.
-`worker._offers_component` still reads one producer, and the gate is already
-right if that refusal is ever lifted.
+`worker._offers_component` still reads one producer, and the gate was
+already right when that refusal was lifted ("After B4" item 4) — where the
+target became an argument to the prep rather than a stamp applied after
+it, because the prompt has to carry it too.
 
 Round 3 observations, both taken: the record read sat outside the `try` that
 releases the run key, so a row too old to answer its own column would have

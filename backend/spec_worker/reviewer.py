@@ -34,6 +34,7 @@ from .runtime import (
 )
 from ._ground_truth import assemble_task_prompt
 from ._prompts.tasks import _build_prompt_context, _stage_source
+from .describe_target import DescribeTarget
 from ._prompts.review import build_review_task_body, _render_validate_summary
 from .bundle import BundleFile, NormalizedBundle
 from .review_evidence import ReviewEvidence, SnapshotFacts
@@ -152,11 +153,16 @@ def _compose_report(validate_result: Optional[dict], body: str,
 
 
 def prepare_review(model_id: str, *, record_id: str, reviewer_id: str,
-                   bundle: NormalizedBundle) -> dict:
+                   bundle: NormalizedBundle, target: DescribeTarget) -> dict:
     """Build the review prep dict (mirror `prepare_generate_prompt`). Seeds the
     spec into a record-scoped overlay, runs the deterministic validator against
     it, and assembles the read-only review prompt. Runs at prep time (network
-    OK); only the agent subprocess is sandboxed."""
+    OK); only the agent subprocess is sandboxed.
+
+    `target` is what the record under review offers (`DescribeTarget`, built
+    by the caller from its row), and has no default: a reviewer told only
+    the model id reads a module's probe host as the thing under review and
+    files findings about how small it is."""
     target_root = seed_review_overlay(
         reviewer_id, record_id, model_id, bundle)
     system, ground_truth, meta = _build_prompt_context(model_id)
@@ -178,7 +184,8 @@ def prepare_review(model_id: str, *, record_id: str, reviewer_id: str,
         model_id, bundle.spec_yaml, bundle.record_files(), validate_result,
         facts=facts, target_root=target_root, source_files=source_files)
     return {
-        "prompt": assemble_task_prompt(system, ground_truth, task_body),
+        "prompt": assemble_task_prompt(system, ground_truth, task_body,
+                                       target=target),
         "snapshot_data": meta.get("_snapshot_data"),
         "target_root": target_root,
         "validate_result": validate_result,

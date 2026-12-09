@@ -14,8 +14,10 @@ import pytest
 from huggingface_hub import errors as hf_errors
 
 from backend.spec_worker._ground_truth import ForwardSourceUnavailable
+from backend.spec_worker.describe_target import A_MODEL
 from backend.spec_worker._prompts import tasks
 from backend.spec_worker.outcome import RunErrorKind
+from tests.work_orders import recheck_order
 
 EXCERPT = {"source": "model_info_cache",
            "files": [{"path": "/cache/org__m.json", "text": "# ==== X ===="}]}
@@ -130,7 +132,7 @@ def test_a_custom_model_without_forward_source_is_refused(monkeypatch, build):
         "config": {"model_type": "x"}, "forward_source": "", "header": None})
     args = ("c",) if build == "build_custom_prompt" else ("c", 1, 2, -1)
     with pytest.raises(ForwardSourceUnavailable) as err:
-        getattr(tasks, build)(*args)
+        getattr(tasks, build)(*args, target=A_MODEL)
     assert not err.value.retryable
 
 
@@ -191,7 +193,8 @@ def test_generate_prep_raises_before_the_agent(monkeypatch):
     monkeypatch.setattr(tasks, "_build_prompt_context",
                         lambda model_id: ("sys", "gt", _meta()))
     with pytest.raises(ForwardSourceUnavailable):
-        tasks.prepare_generate_prompt("org/m", target_root=None)
+        tasks.prepare_generate_prompt("org/m", target=A_MODEL,
+                                      target_root=None)
 
 
 @pytest.mark.parametrize("module, prep, seed", [
@@ -210,8 +213,9 @@ def test_review_and_fix_prep_raise_before_validating(monkeypatch, tmp_path,
                         lambda *a, **k: pytest.fail("validated"))
     with pytest.raises(ForwardSourceUnavailable):
         getattr(mod, prep)("org/m", record_id="r", **{
-            "reviewer": {"reviewer_id": "u"}, "fixer": {"fixer_id": "u"}}[module],
-            bundle=None)
+            "reviewer": {"reviewer_id": "u"},
+            "fixer": {"fixer_id": "u", "order": recheck_order("fix it")}}[module],
+            bundle=None, target=A_MODEL)
 
 
 def test_the_job_ends_with_the_typed_error_and_frees_the_lock(monkeypatch):

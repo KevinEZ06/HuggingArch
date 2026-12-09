@@ -102,7 +102,7 @@ def test_analyze_falls_back_to_user_spec(client, user_token, monkeypatch):
     # other two (`routes/spec.ServedRecord`), so a row without them is not
     # a row this path can serve.
     monkeypatch.setattr("backend.service.spec_generations.serving_generation",
-                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "spec_yaml": "name: x\n", "new_component_yamls": []})
+                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "offers_component": None, "spec_yaml": "name: x\n", "new_component_yamls": []})
     monkeypatch.setattr("backend.spec_worker.overlay.materialize_user_spec",
                         lambda uid, mid, bundle, snapshot_json=None: "/tmp/ov")
 
@@ -130,7 +130,8 @@ def test_analyze_incomplete_bundle_is_typed_and_writes_no_overlay(
     monkeypatch.setattr("backend.analyzer.analyze_model", fake_analyze)
     monkeypatch.setattr(
         "backend.service.spec_generations.serving_generation",
-        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", 
+        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated",
+            "offers_component": None,
             "spec_yaml": "match: {model_id: meta/Foo}\ndrafts: [missing]\n",
             "new_component_yamls": [],
         })
@@ -163,7 +164,8 @@ def test_analyze_malformed_draft_is_typed_and_writes_no_overlay(
     monkeypatch.setattr("backend.analyzer.analyze_model", fake_analyze)
     monkeypatch.setattr(
         "backend.service.spec_generations.serving_generation",
-        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", 
+        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated",
+            "offers_component": None,
             "spec_yaml": "match: {model_id: meta/Foo}\ndrafts: [bad]\n",
             "new_component_yamls": [{
                 "path": "backend/arch/components/drafts/bad.yaml",
@@ -202,7 +204,8 @@ def test_analyze_draft_conflict_is_an_actionable_spec_error(
     monkeypatch.setattr("backend.analyzer.analyze_model", fake_analyze)
     monkeypatch.setattr(
         "backend.service.spec_generations.serving_generation",
-        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", 
+        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated",
+            "offers_component": None,
             "spec_yaml": "match: {model_id: meta/Foo}\n",
             "new_component_yamls": [],
         })
@@ -378,7 +381,7 @@ def test_refine_seeds_overlay_and_starts(host_credentials, client, user_token, t
     monkeypatch.setattr(S._auth, "is_admin", lambda uid: True)
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
     monkeypatch.setattr("backend.service.spec_generations.serving_generation",
-                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "spec_yaml": "name: foo\n", "new_component_yamls": []})
+                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "offers_component": None, "spec_yaml": "name: foo\n", "new_component_yamls": []})
     monkeypatch.setattr(S.spec_worker, "acquire", lambda k, **_kw: "ok")
     captured = {}
     monkeypatch.setattr(S.spec_worker, "start_job",
@@ -411,7 +414,8 @@ def test_refine_job_carries_the_seed_bundle_to_publication(host_credentials, cli
     monkeypatch.setattr(S._creds, "resolve_env", lambda uid, **kw: None)
     monkeypatch.setattr(
         "backend.service.spec_generations.serving_generation",
-        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", 
+        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated",
+            "offers_component": None,
             "spec_yaml": "match: {model_id: meta/Foo}\n",
             "new_component_yamls": [proposal.as_json()],
         })
@@ -524,7 +528,7 @@ def test_in_flight_generate_and_refine_use_different_overlay_roots(host_credenti
     monkeypatch.setattr("huggingface_hub.hf_hub_download",
                         lambda **k: (_ for _ in ()).throw(OSError("offline")))
     monkeypatch.setattr("backend.service.spec_generations.serving_generation",
-                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "spec_yaml": "name: foo\n",
+                        lambda uid, mid: {"id": "rec-1", "model_id": mid, "revision": 1, "status": "generated", "offers_component": None, "spec_yaml": "name: foo\n",
                                           "new_component_yamls": []})
     roots = []
     monkeypatch.setattr(S.spec_worker, "start_job",

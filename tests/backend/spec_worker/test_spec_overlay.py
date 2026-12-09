@@ -16,6 +16,7 @@ from backend.spec_worker import overlay
 from backend.spec_worker import worker as W
 from backend.arch.loader import overlay_kwargs
 from backend.spec_worker.bundle import BundleFile, FormalSource, normalize_bundle
+from backend.spec_worker.describe_target import A_MODEL
 
 
 def _seed(model_id: str, spec_yaml: str):
@@ -383,8 +384,10 @@ def test_custom_prompts_echo_distinct_overlay_write_paths(tmp_path, monkeypatch)
     ref = overlay.allocate_run_overlay(
         "custom:toy", kind="refine",
         seed_bundle=_seed("custom:toy", "match:\n  model_type: [toy]\n"))
-    g = tasks.prepare_custom_generate_prompt("toy", target_root=gen)
-    r = tasks.prepare_custom_refine_prompt("toy", 1, 2, 1, target_root=ref)
+    g = tasks.prepare_custom_generate_prompt("toy", target=A_MODEL,
+                                             target_root=gen)
+    r = tasks.prepare_custom_refine_prompt("toy", 1, 2, 1, target=A_MODEL,
+                                           target_root=ref)
     assert g["target_root"] == gen and r["target_root"] == ref
     assert g["target_root"] != r["target_root"]
     assert f"{gen}/models/custom:toy.yaml" in g["prompt"]

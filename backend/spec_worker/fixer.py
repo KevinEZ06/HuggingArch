@@ -36,6 +36,7 @@ from .limits import (
 )
 from .overlay import seed_fix_overlay, _safe
 from .bundle import BlockedBundle, NormalizedBundle, SpecBundleError
+from .describe_target import DescribeTarget
 from .review_evidence import SnapshotFacts
 from .work_order import Answers, WorkOrder
 from .outcome import PENDING, RecordOutcome
@@ -62,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
                 bundle: NormalizedBundle | BlockedBundle,
-                order: WorkOrder) -> dict:
+                order: WorkOrder, target: DescribeTarget) -> dict:
     """Build the fix prep dict (mirror `prepare_review`, but WRITABLE). Seeds the
     record's draft into a record-scoped writable overlay, runs the deterministic
     validator against it, and assembles the fix prompt from `order` — what
@@ -82,7 +83,16 @@ def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
     read and this run (a library component was promoted, say), and a fix
     run with nothing named would be an agent rewriting a spec on its own
     initiative. Runs at prep time (network OK); only the agent subprocess is
-    sandboxed."""
+    sandboxed.
+
+    `target` is what the record offers (`DescribeTarget`, built by the
+    caller from its row) and has no default: it is what the prompt says
+    this run is working on (`DescribeTarget.working_rule`), and what the
+    harvest is judged against before anything is written
+    (`_harvest_fixed_bundle`). A fix used to be built from a bare model id,
+    with nothing on either side able to tell a module's component from its
+    probe host — which is why the service doors refused a fix on a module
+    record rather than running one."""
     target_root = seed_fix_overlay(
         fixer_id, record_id, model_id, bundle)
     system, ground_truth, meta = _build_prompt_context(model_id)
@@ -111,11 +121,17 @@ def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
         facts=facts, order=order, target_root=target_root,
         source_files=source_files)
     return {
-        "prompt": assemble_task_prompt(system, ground_truth, task_body),
+        "prompt": assemble_task_prompt(system, ground_truth, task_body,
+                                       target=target),
         # The order the prompt actually showed, refusals and all. The run's
         # answers are read against THIS order (`Answers.read`), so a caller
         # cannot audit the run against a different list than the agent saw.
         "order": order,
+        # What this record offers, as the prompt was built from it: the run's
+        # verdict gate and its write-back read this one producer
+        # (`worker._offers_component`), rather than a caller stamping it on
+        # the prep afterwards and the prompt never hearing of it.
+        "target": target,
         "snapshot_data": meta.get("_snapshot_data"),
         "target_root": target_root,
         # The overlay is seeded, so a correct no-edit run judges the existing
@@ -128,15 +144,34 @@ def prepare_fix(model_id: str, *, record_id: str, fixer_id: str,
 
 def _harvest_fixed_bundle(
         target_root: str,
-        seed_bundle: NormalizedBundle | BlockedBundle) -> Optional[NormalizedBundle]:
-    """Read the fixed identity and normalize it with this run's overlays."""
-    return _normalize_overlay_bundle(
+        seed_bundle: NormalizedBundle | BlockedBundle,
+        target: DescribeTarget) -> Optional[NormalizedBundle]:
+    """Read the fixed identity and normalize it with this run's overlays —
+    and refuse a bundle that no longer serves what the record offers.
+
+    The refusal belongs here because this is where the bundle that will be
+    WRITTEN comes into being: the run's verdict judged the overlay, and
+    `served_drafts` is decided by this normalization, so a draft the fixed
+    spec stopped listing falls out exactly here and nowhere earlier. It is
+    the same question the hand-save and restore door asks of its own
+    normalized bundle, asked of the same authority
+    (`DescribeTarget.offered_by`), so the two doors cannot answer it
+    differently.
+
+    A `SpecBundleError` because that is what an incomplete bundle is: the
+    caller already turns one into a repairable `validation` downgrade, so
+    the agent is told which file to put back and nothing is written."""
+    harvested = _normalize_overlay_bundle(
         seed_bundle.model_id, target_root, seed_bundle=seed_bundle)
+    if harvested is not None and not target.offered_by(harvested):
+        raise SpecBundleError(target.dropped_why())
+    return harvested
 
 
 def _persist_fix(*, record_id: str, model_id: str, target_root: str,
                  seed_bundle: NormalizedBundle | BlockedBundle,
                  owner_scope: Optional[str],
+                 target: DescribeTarget,
                  pending: Optional[dict] = None,
                  ) -> tuple[bool, Optional[Downgrade], Optional[dict]]:
     """Harvest the fixed bundle and write it back to the record in place. A
@@ -144,9 +179,14 @@ def _persist_fix(*, record_id: str, model_id: str, target_root: str,
     `run_started_at`) is promoted with the fixed bundle instead — the same
     conditional promotion a passing re-check makes — and the third value is
     that write's outcome. `records` decides which backend holds the record,
-    so a fix lands on a local run's record as it does on a hosted one."""
+    so a fix lands on a local run's record as it does on a hosted one.
+
+    `target` is what the record offers: neither write names that column
+    (`records.update_spec` writes the bundle alone, and the column stands
+    by migration 0029's sticky rule), so the bundle has to answer for it
+    here, before either write (`_harvest_fixed_bundle`)."""
     try:
-        harvested = _harvest_fixed_bundle(target_root, seed_bundle)
+        harvested = _harvest_fixed_bundle(target_root, seed_bundle, target)
         if harvested is None:
             return False, None, None
     except SpecBundleError as exc:
@@ -184,12 +224,19 @@ def stream_fix(model_id: str, prep_result: dict, *,
     stamped by the route's run_fn, and the `order` the prompt was built from
     (`prepare_fix`) — the run's answers are read against it, so a prep
     without one would run an agent whose answers nobody could match to
-    anything, and that is a programming error, not a state to tolerate."""
+    anything, and that is a programming error, not a state to tolerate. The
+    record's `target` is required on the same terms: the prompt was written
+    from it and the write-back is judged against it, so a prep without one
+    would run an agent and then write a bundle nothing had checked."""
     order = prep_result.get("order")
     if order is None:
         raise SpecBundleError(
             f"a fix run on {model_id} was prepared without its work order; "
             "build the prep with `prepare_fix`")
+    if prep_result.get("target") is None:
+        raise SpecBundleError(
+            f"a fix run on {model_id} was prepared without what its record "
+            "offers; build the prep with `prepare_fix`")
     run_key = run_key or model_id
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_id = _safe(model_id)
@@ -243,7 +290,7 @@ def stream_fix(model_id: str, prep_result: dict, *,
         recorded, bundle_downgrade, written = _persist_fix(
             record_id=record_id, model_id=model_id, target_root=target_root,
             seed_bundle=prep_result["seed_bundle"], owner_scope=owner_scope,
-            pending=pending)
+            target=prep_result["target"], pending=pending)
         if written is not None:
             pr.setdefault("terminal", {})["record"] = written
         if bundle_downgrade is not None:

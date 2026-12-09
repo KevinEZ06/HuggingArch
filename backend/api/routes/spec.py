@@ -31,6 +31,7 @@ from backend import supabase_env
 from backend.custom_id import is_custom_id, strip_prefix, model_path
 from backend.custom_model import load as _load_custom
 from backend.spec_worker import overlay as _overlay
+from backend.spec_worker.describe_target import A_MODEL
 from backend.spec_worker.bundle import (
     FormalSource,
     SpecBundleError,
@@ -124,12 +125,15 @@ async def generate_spec(req: GenerateSpecRequest):
         held.give_back()
         raise
 
+    # Both write the model they are named after: the anonymous core has no
+    # records, and a module of one's own is asked for at the per-user
+    # describe door, which names its own target (`routes/describe`).
     if is_custom:
         prep_fn = lambda: spec_worker.prepare_custom_generate_prompt(
-            strip_prefix(req.model_id), target_root=target_root)
+            strip_prefix(req.model_id), target=A_MODEL, target_root=target_root)
     else:
         prep_fn = lambda: spec_worker.prepare_generate_prompt(
-            req.model_id, target_root=target_root)
+            req.model_id, target=A_MODEL, target_root=target_root)
     task_prep = None
     if req.resume:
         task_prep = prep_fn
@@ -208,6 +212,10 @@ async def refine_spec(req: RefineSpecRequest):
         req.spec_storage_bytes,
         req.hf_storage_bytes,
         req.storage_diff,
+        # The anonymous core refines the spec this deployment serves for the
+        # model, which is a model; a record's own module is refined through
+        # the per-user door (`service/routes/spec`).
+        target=A_MODEL,
         target_root=target_root,
         seed_bundle=seed_bundle,
     )

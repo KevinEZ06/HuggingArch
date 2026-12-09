@@ -16,7 +16,7 @@ from backend.arch.validate._analysable import (
 )
 from backend.spec_worker import fixer, worker
 from backend.spec_worker.bundle import BundleFile, FormalSource, normalize_bundle
-from backend.spec_worker.describe_target import DescribeTarget
+from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 from backend.spec_worker.overlay import _safe
 
 
@@ -203,7 +203,7 @@ def test_fix_no_edit_round_trips_unknown_formal_proposal(tmp_path, monkeypatch):
     from backend.spec_worker import overlay
     root = overlay.seed_fix_overlay("fixer", "record", "acme/Fork", seed)
 
-    fixed = fixer._harvest_fixed_bundle(root, seed)
+    fixed = fixer._harvest_fixed_bundle(root, seed, A_MODEL)
 
     assert fixed is not None
     assert fixed.proposal_files == (proposal,)
@@ -229,13 +229,13 @@ def test_fix_formal_proposal_edit_delete_and_omission_round_trip(
 
     edited = original.replace("op: rmsnorm", "op: layernorm")
     lazy.write_text(edited, encoding="utf-8")
-    fixed = fixer._harvest_fixed_bundle(root, seed)
+    fixed = fixer._harvest_fixed_bundle(root, seed, A_MODEL)
     assert fixed is not None
     assert fixed.proposal_files == (BundleFile(
         intended, edited, formal_body_sha256="1" * 64),)
 
     lazy.unlink()
-    withdrawn = fixer._harvest_fixed_bundle(root, seed)
+    withdrawn = fixer._harvest_fixed_bundle(root, seed, A_MODEL)
     assert withdrawn is not None
     assert withdrawn.proposal_files == ()
     assert "formal proposal withdrawn: " + intended in withdrawn.notes
@@ -245,7 +245,7 @@ def test_fix_formal_proposal_edit_delete_and_omission_round_trip(
     new_lazy = (Path(root) / "components" / "formal_proposals" / "library"
                 / "absent_attention.yaml")
     new_lazy.write_text(original, encoding="utf-8")
-    omitted = fixer._harvest_fixed_bundle(root, seed)
+    omitted = fixer._harvest_fixed_bundle(root, seed, A_MODEL)
     assert omitted is not None
     assert omitted.proposal_files == ()
     assert ("formal proposal omitted: no current library component named "

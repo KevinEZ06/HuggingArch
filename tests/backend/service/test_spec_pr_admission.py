@@ -44,6 +44,12 @@ RECORD = {
     "id": "rec-00000001", "user_id": "user-1", "model_id": MODEL, "status": "generated",
     "spec_yaml": f"match: {{model_id: {MODEL}}}\n", "new_component_yamls": [],
     "snapshot_json": {"config": {"model_type": "acme"}},
+    # What the record offers, as both stores answer for it
+    # (`records._read_leaf`, `spec_generations._RECORD_COLUMNS`): a review
+    # or a fix of this record is told it off the row
+    # (`DescribeTarget.of_record`), so a row without it is a row no run
+    # could be prepared from.
+    "offers_component": None,
 }
 PR_FILES = {
     f"backend/arch/models/{STEM}.yaml": RECORD["spec_yaml"],

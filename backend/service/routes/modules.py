@@ -37,6 +37,7 @@ from backend.service import module_variants as _mv
 from backend.service import spec_generations as _gens
 from backend.service.routes.spec import user_model_record
 from backend.spec_worker import records as _records
+from backend.spec_worker.describe_target import DescribeTarget
 
 
 class ModuleVariantCreate(BaseModel):
@@ -137,8 +138,10 @@ def _own_graph_modules(user_id: str) -> list[dict]:
     for row in _records.list_for_owner(user_id):
         by_host.setdefault(row["model_id"], []).append(row)
     served = [_gens.served_row(rows) for rows in by_host.values()]
-    return [{"kind": KIND_OWN_GRAPH, "component": row["offers_component"],
-             "name": row["offers_component"], "host_model_id": row["model_id"],
+    # `row and` is for the type — a non-empty group always ranks one row.
+    offered = [(row, DescribeTarget.of_record(row)) for row in served if row]
+    return [{"kind": KIND_OWN_GRAPH, "component": target.component,
+             "name": target.component, "host_model_id": row["model_id"],
              # Whether this module can be compared at all, from the owner of
              # "which statuses are served" (`spec_generations.SERVED`): a
              # record that needs repair has no overlay to bench in, and a
@@ -152,14 +155,19 @@ def _own_graph_modules(user_id: str) -> list[dict]:
              # that disagrees the day `SERVED` changes.
              "servable": row["status"] in _gens.SERVED,
              "updated_at": row["created_at"]}
-            # Subscripts, not `.get`: a row answers every column its store
-            # declares (`records._read_leaf`, `_SUMMARY_COLUMNS`), and a
-            # consumer that reaches for `.get` is the one that silently
-            # skips the gate a column exists for. `row and` is for the
-            # type — a non-empty group always ranks one row.
-            for row in served
-            if row and row["offers_component"]
-            and row["offers_component"] not in library]
+            # Whether a row offers a module is asked of the one builder for
+            # a record's target (`DescribeTarget.of_record`), not read off
+            # the column here: this list and "my models"
+            # (`routes/describe.my_described_models`) are complements — one
+            # record belongs to exactly one of them — so a record they read
+            # differently is one a person sees twice or not at all. The two
+            # readings parted on `""`: a name that is empty is not a name,
+            # so truthiness called it a model while the builder calls it a
+            # module. Nothing can write one (the describe door's `_NAME`
+            # rejects it), and if anything ever does it is now read one way
+            # by both lists rather than two.
+            for row, target in offered
+            if target.is_module and target.component not in library]
 
 
 def own_modules_by_name(user_id: str) -> dict[str, list[dict]]:

@@ -31,9 +31,14 @@
 --     names it nowhere, and it stands.
 --
 -- `update_spec`'s PATCH (Agent Fix) is the one bundle writer that does not
--- carry it, and the only thing making that sound is that fix and refine are
--- refused for a record that offers a component. That refusal is load-bearing
--- for this rule: lifting it means teaching that PATCH to carry this first.
+-- carry it: it writes the bundle alone, so the column stands by the rule
+-- above. What makes that sound is that the bundle it writes has already been
+-- asked whether it still serves the standing component — the fix harvests,
+-- and `DescribeTarget.offered_by` refuses a bundle that dropped it before
+-- either write (`spec_worker/fixer._harvest_fixed_bundle`, the same question
+-- the hand-save door asks). Until that gate existed, fix and refine were
+-- refused outright for a record that offers a component, and that refusal
+-- was what held this rule up.
 --
 -- `spec_generation_versions` deliberately does NOT get the column: a restore
 -- hands back content only and the field stands by the rule above, so nothing

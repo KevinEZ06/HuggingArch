@@ -231,7 +231,10 @@ def register(
     status = {"prompt_written": False, "error": None}
     try:
         from backend.spec_worker import build_custom_prompt
-        prompt = build_custom_prompt(name)
+        from backend.spec_worker.describe_target import A_MODEL
+        # Registering a local model writes that model's spec; a module of
+        # one's own is asked for at the describe door, not here.
+        prompt = build_custom_prompt(name, target=A_MODEL)
         (dest / "prompt.md").write_text(prompt)
         status["prompt_written"] = True
     except (ImportError, OSError, ValueError) as e:
@@ -293,8 +296,9 @@ def run_spec_generation(name: str, agent_cli: Optional[str] = None) -> int:
         # Registering a model starts its generation afresh.
         target_root = spec_worker.allocate_run_overlay(
             model_id, kind="generate", discard_draft=True)
+        from backend.spec_worker.describe_target import A_MODEL
         prep_result = spec_worker.prepare_custom_generate_prompt(
-            name, target_root=target_root)
+            name, target=A_MODEL, target_root=target_root)
     except Exception as e:
         spec_worker.release(model_id)
         print(f"auto-generate: metadata fetch failed: {e}")

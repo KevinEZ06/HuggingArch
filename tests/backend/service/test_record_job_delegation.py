@@ -16,7 +16,10 @@ from backend.spec_worker import record_jobs
 from tests.work_orders import review_order
 
 RECORD = {"id": "rec-1", "model_id": "org/m", "user_id": "user-uuid-1",
-          "spec_yaml": "x", "new_component_yamls": []}
+          "spec_yaml": "x", "new_component_yamls": [],
+          # what the record offers, as every row answers for it: a run on a
+          # record is prepared with it (`DescribeTarget.of_record`)
+          "offers_component": None}
 
 
 def test_the_route_delegates_the_orchestration(monkeypatch):

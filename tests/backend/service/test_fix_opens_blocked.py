@@ -78,7 +78,12 @@ LOADABLE = {"spec_yaml": "match: {model_id: [acme/Foo]}\n", "new_component_yamls
 
 
 def _record(kind: dict) -> dict:
-    return {"id": "rec-1", "model_id": "acme/Foo", "user_id": "user-uuid-1", **kind}
+    # Every column the record store declares, `offers_component` included: a
+    # record answers for it either way (`records._read_leaf`,
+    # `spec_generations._RECORD_COLUMNS`), and what a run on it is working on
+    # is read from it (`DescribeTarget.of_record`).
+    return {"id": "rec-1", "model_id": "acme/Foo", "user_id": "user-uuid-1",
+            "offers_component": None, **kind}
 
 
 @pytest.fixture(autouse=True)
@@ -119,8 +124,9 @@ def prep(monkeypatch):
     """A fake prepare_fix that records what Fix was seeded with."""
     seen = {}
 
-    def fake_prepare_fix(model_id, *, record_id, fixer_id, bundle, order):
-        seen.update(bundle=bundle, order=order)
+    def fake_prepare_fix(model_id, *, record_id, fixer_id, bundle, order,
+                         target):
+        seen.update(bundle=bundle, order=order, target=target)
         return {}
     monkeypatch.setattr(_sw, "prepare_fix", fake_prepare_fix)
     monkeypatch.setattr(_sw, "stream_fix", lambda *a, **k: iter(()))

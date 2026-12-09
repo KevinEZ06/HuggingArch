@@ -13,6 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from backend.spec_worker.describe_target import A_MODEL
+from tests.work_orders import recheck_order
+
 SNAPSHOT = {"config": {"model_type": "m", "hidden_size": 8},
             "metadata": {"header": {"revision": None, "total_size": 0,
                                     "tensors": []},
@@ -29,7 +32,7 @@ SNAPSHOT = {"config": {"model_type": "m", "hidden_size": 8},
     ("reviewer", "prepare_review", "seed_review_overlay",
      "build_review_task_body", {"reviewer_id": "u"}),
     ("fixer", "prepare_fix", "seed_fix_overlay",
-     "build_fix_task_body", {"fixer_id": "u"}),
+     "build_fix_task_body", {"fixer_id": "u", "order": recheck_order("fix it")}),
 ])
 def test_prep_validates_after_the_snapshot_is_staged(
         monkeypatch, tmp_path, module, prep, seed, body, who):
@@ -50,5 +53,6 @@ def test_prep_validates_after_the_snapshot_is_staged(
         def record_files(self):
             return []
 
-    getattr(mod, prep)("org/m", record_id="r", bundle=Bundle(), **who)
+    getattr(mod, prep)("org/m", record_id="r", bundle=Bundle(),
+                       target=A_MODEL, **who)
     assert seen == [["org__m.json"]]

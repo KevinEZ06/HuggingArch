@@ -113,30 +113,30 @@ def test_a_fix_runs_against_a_local_run_s_record(offline, stub_agent,
     assert prep_kw["order"] == order
 
 
-def test_a_fix_carries_what_the_record_offers(offline, stub_agent,
-                                              monkeypatch):
-    """A fix re-walks an existing record, so what that record OFFERS is read
-    off the row and travels with the run (`worker._offers_component` reads
-    one producer, the run's target). Without it the keep-gate inside the
-    verdict would be asked about a module record and answer `None`, and the
-    fix could write the host's slot back to a library component while the
-    record went on offering the draft — constructively safe today only
-    because the service doors refuse a fix on a module record
-    (`routes/spec.module_refusal_why`), which is not what should be holding
-    it."""
+@pytest.mark.parametrize("launch, prep_name", [("fix", "prepare_fix"),
+                                               ("review", "prepare_review")])
+def test_a_run_on_a_record_is_PREPARED_with_what_it_offers(
+        offline, stub_agent, monkeypatch, launch, prep_name):
+    """What a record OFFERS is read off the row and handed to the prep, not
+    stamped on afterwards: the prompt is built from it (the component is the
+    subject, its host a probe) and the harvest is judged against it, so a
+    prep that could not be told would be a prompt nobody could write.
+
+    Fix is first because it is the writer: it is the one whose prompt used
+    to be built from a bare model id, which is why the service doors refused
+    a fix on a module record at all."""
     monkeypatch.setattr(record_jobs, "fix_seed_bundle", lambda record: "BUNDLE")
-    captured = {}
-
-    def stream(model_id, prep_result, **kw):
-        captured["target"] = prep_result.get("target")
-        yield 'data: {"type": "done", "success": true}\n\n'
-    monkeypatch.setattr(_sw, "stream_fix", stream)
-
+    monkeypatch.setattr(record_jobs, "record_bundle", lambda *a: "BUNDLE")
     record = _local_record(offers_component="probe_attention")
-    record_jobs.launch_fix(record, fixer_id=record["user_id"],
-                           order=review_order("fix it"), allowance=_FREE)
+    if launch == "fix":
+        record_jobs.launch_fix(record, fixer_id=record["user_id"],
+                               order=review_order("fix it"), allowance=_FREE)
+    else:
+        record_jobs.launch_review(record, reviewer_id=record["user_id"],
+                                  allowance=_FREE, on_pass=None)
     list(stub_agent["jobs"][0][1]())
-    assert captured["target"].offers_component == "probe_attention"
+    assert [kw["target"].offers_component for _model_id, kw
+            in stub_agent["prep"]] == ["probe_attention"]
 
 
 @pytest.mark.parametrize("launch", ["review", "fix"])

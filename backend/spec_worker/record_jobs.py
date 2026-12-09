@@ -300,7 +300,7 @@ def review_run(record: dict, *, reviewer_id: str, reviewer_role: str,
         bundle = record_bundle(model_id, spec_yaml, comps)
         prep_result = _sw.prepare_review(
             model_id, record_id=record_id, reviewer_id=reviewer_id,
-            bundle=bundle)
+            bundle=bundle, target=DescribeTarget.of_record(record))
     except (SpecBundleError, SpecLoadError) as exc:
         # The record cannot be reviewed as it stands. No review row is
         # written: a load refusal is a fact about the saved text under
@@ -418,20 +418,18 @@ def fix_run(record: dict, *, fixer_id: str, fixer_role: str,
             yield {"type": "log", "text": (
                 "The saved spec does not load; fixing it as saved, with "
                 f"{len(bundle.errors)} refusal(s) as the work order.")}
-        prep_result = _sw.prepare_fix(
-            model_id, record_id=record_id, fixer_id=fixer_id,
-            bundle=bundle, order=order)
         # What this record OFFERS is the record's own fact
         # (`offers_component`, migration 0029), carried as the same
-        # descriptor a describe turn carries, so the keep-gate inside the
-        # verdict reads one producer on every path into it
-        # (`worker._offers_component`). Today the service doors refuse a fix
-        # on a module record at all (`routes/spec.module_refusal_why`);
-        # reading the row instead of assuming that refusal is what keeps the
-        # gate right if it is lifted. Read in here, where a row too old to
-        # answer its own column still releases the run key.
-        prep_result["target"] = DescribeTarget(
-            component=record["offers_component"])
+        # descriptor a describe turn carries — and handed to the prep
+        # rather than stamped onto it afterwards, because the prompt is
+        # built from it too: the agent is told the component is the subject
+        # and its host is a probe, and the harvest is refused if the fixed
+        # spec stops serving it (`fixer.prepare_fix`). Read in here, where a
+        # row too old to answer its own column still releases the run key.
+        prep_result = _sw.prepare_fix(
+            model_id, record_id=record_id, fixer_id=fixer_id,
+            bundle=bundle, order=order,
+            target=DescribeTarget.of_record(record))
     except (SpecBundleError, SpecLoadError) as exc:
         _sw.release(run_key)
         failure = normalize_error_payload(exc, model_id=model_id)

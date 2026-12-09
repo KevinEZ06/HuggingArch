@@ -50,6 +50,7 @@ from backend.service import spec_generation_reviews as _reviews
 from backend.service.record_recheck import RecordRecheck
 from backend.service.spec_pr import DryRunAdmission, SpecPRJob
 from backend.spec_worker.bundle import SpecBundleError, normalize_error_payload
+from backend.spec_worker.describe_target import A_MODEL, DescribeTarget
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import records as _records
 from backend.spec_worker import record_jobs
@@ -335,8 +336,11 @@ def service_generate_spec(
         raise
 
     run_cli = byok_cli or spec_worker.get_agent_cli()
+    # A generate from a Hugging Face repo writes that model. The door that
+    # asks for a module of one's own is `/api/spec/describe`, which names
+    # its own target (`routes/describe`).
     task_prep = lambda: spec_worker.prepare_generate_prompt(
-        req.model_id, target_root=target_root)
+        req.model_id, target=A_MODEL, target_root=target_root)
     run_prep = task_prep
     if req.resume:
         run_prep = lambda: spec_worker.prepare_resume(
@@ -410,14 +414,28 @@ def service_refine_spec(
     seed_yaml = None
     seed_comps = None
     seed_bundle = None
+    # What the run is working on. A refine of a record is a refine of what
+    # that record offers (`DescribeTarget.of_record`): with a module, the
+    # prompt says the component is the subject and its host is a probe, and
+    # the write-back is judged on still serving it. A refine with no record
+    # of the caller's forks the resolved repo/disk spec, which is a model.
+    target = A_MODEL
     if peruser:
         from backend.service import spec_generations
         # An outage raises; the app answers it, so a
         # refine never starts on "the caller has no record".
         row = spec_generations.serving_generation(user_id, req.model_id)
-        module = module_refusal_why(row or {})
-        if module:
-            return offer_refusal(row, module, "Refine")
+        if row:
+            # What the record offers is asked of the record, whether or not
+            # this run can SEED from it: `serving_generation` also answers
+            # with a record that needs repair or was rejected — still the
+            # user's spec of that model, just not one to analyse or start
+            # from — and such a record offers its module all the same. Read
+            # only on the seeding branch, a refine of one dropped the module
+            # rule from the prompt, and `invoke_verdict` then skipped the
+            # bench that keeps a module honest, while 0029's sticky column
+            # went on claiming the record offers it.
+            target = DescribeTarget.of_record(row)
         if row and row.get("spec_yaml") and row.get("status") in spec_generations.SERVED:
             seed_yaml, seed_comps = row["spec_yaml"], row.get("new_component_yamls")
         else:
@@ -459,7 +477,8 @@ def service_refine_spec(
     byok_env = resolved["env"] if resolved else None
     prep_fn = lambda: spec_worker.prepare_refine_prompt(
         req.model_id, req.spec_storage_bytes, req.hf_storage_bytes,
-        req.storage_diff, target_root=target_root, seed_bundle=seed_bundle)
+        req.storage_diff, target=target, target_root=target_root,
+        seed_bundle=seed_bundle)
     held.launch(
         spec_worker.generation_job(req.model_id, prep_fn, run_key=run_key,
                                    stamp=_run_stamp(user_id, byok_cli, byok_env),
@@ -910,9 +929,6 @@ def repair_offer_for(record: dict, *, seed=None) -> dict:
         return {"kind": "", "why": (
             f"The library spec {library_spec} has replaced this record; the "
             "Inspector serves that spec for this model.")}
-    module = module_refusal_why(record)
-    if module:
-        return {"kind": "", "why": module}
     # Called through the module, not imported into this one's namespace:
     # the core rule on its own is half the answer here, and a name in this
     # module's namespace is a name the next caller can reach for.
@@ -920,32 +936,46 @@ def repair_offer_for(record: dict, *, seed=None) -> dict:
 
 
 def module_refusal_why(record: dict) -> str:
-    """Why a record that offers a module of its own does not take what a
-    model's record takes — `""` when it offers a plain model.
+    """Why a record that offers a module of its own is not PUBLISHED like a
+    model's record — `""` when it offers a plain model.
 
     What such a record holds is a component yaml plus a small host model
-    that calls it at one slot (migration 0029). Two things would be wrong
-    about it rather than merely unsupported:
+    that calls it at one slot (migration 0029). Opening a PR, or running the
+    corpus admission, would put that synthetic probe host up for the library
+    — a model nobody asked for, measured against main's tree — so those two
+    doors refuse, and they are the only two.
 
-    * Opening a PR, or running the corpus admission, would put a synthetic
-      probe host up for the library — a model nobody asked for, measured
-      against main's tree.
-    * Agent Fix and Refine rewrite a record as a model. Their prompts are
-      built where this is not known, so the host would come back without the
-      component, and the record would still claim to offer it.
+    Agent Fix and Refine used to refuse here too, on a different ground: a
+    fix or refine prompt was built from a bare model id, so nothing told
+    the agent that the component is the subject and its host a probe, and
+    nothing checked the result still served the component. That ground is
+    gone. What a record offers is now an INPUT to building the prompt
+    (`DescribeTarget`, handed to `spec_worker.prepare_fix` /
+    `prepare_refine_prompt` / `prepare_review` and required by
+    `assemble_task_prompt`), the agent is told the rule
+    (`DescribeTarget.working_rule`), and a harvest that stops serving the
+    component is refused before any write (`DescribeTarget.offered_by`,
+    asked by `fixer._harvest_fixed_bundle` and by the hand-save door in
+    `routes/describe`) — which is what `spec_generations.update_spec`, the
+    one bundle writer that does not carry `offers_component`, needed in
+    front of it.
 
-    The condition lives here and the sentence is written here; each path
-    refuses at its own door with it (`repair_offer_for` for every repair,
-    `/api/spec/refine`, `launch_spec_pr`, `launch_admission`). Lifting any
-    of them means teaching that path to carry the component through first —
-    for Agent Fix, that is `spec_generations.update_spec`, the one bundle
-    writer that does not carry `offers_component`."""
-    component = (record or {}).get("offers_component")
+    The condition lives here and the sentence is written here; each
+    publishing path refuses at its own door with it (`launch_spec_pr`,
+    `launch_admission`). What the record offers is asked of the one builder
+    that answers it for an existing record (`DescribeTarget.of_record`), and
+    not read off the row again: a second reader of this column is how the
+    two halves of one rule come to disagree, and a `.get` reader in
+    particular is the one `spec_worker.records` warns about — it skips the
+    gate the column exists for whenever a row arrives without it, instead
+    of saying that reading such a row is the bug."""
+    component = DescribeTarget.of_record(record).component
     if not component:
         return ""
-    return (f"this record offers the module {component}, not a model. A "
-            "module of your own is changed by asking the agent for it again, "
-            "and it is yours rather than the library's.")
+    return (f"this record offers the module {component}, not a model: its "
+            "host model is a probe that exercises the component, and the "
+            "library publishes models. A module of your own stays yours — "
+            "change it by asking the agent for it again, or with Agent Fix.")
 
 
 def superseded_refusal(model_id: str, library_spec: str, action: str) -> dict:
