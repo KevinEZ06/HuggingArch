@@ -702,21 +702,19 @@ def _owned_module_bench(own: Optional[OwnModule],
 
     `own` is an argument rather than something resolved in here because it
     is what this call is memoised by (`api.offload.call_key` pickles the
-    arguments): the overlay is rewritten in place and its path does not
-    change, so WHICH record and at WHICH revision is what makes an edited
-    module a new call instead of a served stale one."""
+    arguments): WHICH record and at WHICH revision is what makes an edited
+    module a new call instead of a served stale one. Identity and not the
+    overlay path — a path says nothing about the revision it was built
+    from, and a bundle in the key would make the key a copy of it."""
     from backend.playground.compose import model_cache_at
     from backend.playground.module_bench import module_bench
     overlay = None
     if own is not None:
         # The record is read and the overlay built HERE, inside the job that
-        # walks it, because building CLEARS the directory
-        # (`overlay.materialize_user_spec`): a bench past its deadline
-        # answers 503 and the client re-posts the same request, which joins
-        # the running job on one key — and a door that built the overlay
-        # would delete, on that retry, the directory its own job is reading.
-        # By id, so no ranking happens twice, and judged again by the mint,
-        # because `status` is not monotone.
+        # walks it: by id, so no ranking happens twice, and judged again by
+        # the mint, because `status` is not monotone — which is also why the
+        # door must not build it, as the row this job uses is the one it
+        # read itself.
         record, refusal = served_record_by_id(own.user_id, own.record_id)
         if refusal is not None:
             return refusal
@@ -750,7 +748,7 @@ async def account_module_bench(req: ModuleBenchRequest,
     Resolving is off the loop, like every other reader of the records: it
     is a record read, which the event loop may not wait on. It is only a
     READ — the overlay is built inside the job (`_owned_module_bench`), so a
-    retry of this door joins that job instead of clearing its directory. The
+    retry of this door joins the job that already owns that work. The
     read is the ranked one plus, on first use, the library scan
     `reusable_components` builds; neither may run on the loop."""
     from backend.api.offload import offload

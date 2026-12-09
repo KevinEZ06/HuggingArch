@@ -191,11 +191,11 @@ class OwnModule:
     `model_id` instead would let a caller point their module at a host their
     record does not name, and would answer the same question a second way.
 
-    It names the record rather than carrying the overlay directory: the
-    overlay is CLEARED and rewritten whenever it is built
-    (`overlay.materialize_user_spec`), so building it belongs to the job
-    that reads it — a door that built it would delete the directory its own
-    retry has joined (`routes.spec.overlay_of`).
+    It names the record rather than carrying the overlay directory:
+    building the overlay belongs to the job that reads it, because the job
+    re-reads the record by id and judges it again (`routes.spec.overlay_of`
+    — `status` is not monotone), so a directory built at the door is built
+    from a row that job may not use.
 
     It carries IDENTITY and never content, and that is load-bearing: this
     value is pickled into the memo key of the call it resolves
@@ -258,8 +258,9 @@ def resolve_own_module(user_id: str, rows: list[dict]
     host = hosts[0]
     # The READ, not the build: this door can be asked again while the bench
     # it started is still running (a bench past its deadline answers 503 and
-    # the client re-posts), and the two requests join on one key — so a
-    # build here would clear the directory that very job is walking.
+    # the client re-posts), and the two requests join on one key. The job
+    # re-reads this record and judges it again before materializing the
+    # overlay, so the door never builds what the running job is reading.
     record, served, refusal = user_model_record(user_id, host)
     if refusal is not None:
         return None, refusal

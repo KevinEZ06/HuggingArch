@@ -35,6 +35,7 @@ both processes share one home and the default `~/.huggingarch/...` works.
 from __future__ import annotations
 
 from backend.arch.yaml_load import load_yaml
+import hashlib
 import json
 import logging
 import os
@@ -591,11 +592,15 @@ def _recent_mtime(leaf: Path) -> float:
 
 def gc_overlays(root: Path | None = None, *, max_entries: int | None = None,
                 min_age_s: int | None = None) -> int:
-    """Prune the oldest per-(user, model) overlay leaves beyond a cap, skipping
-    any touched within `min_age_s`. The default is the spec lock TTL
-    (`limits.LOCK_TTL_SEC`), the longest a run can hold its leaf, so an
-    in-flight run is never pruned under its agent. Pure cache: rebuildable from
-    spec_generations. `root=None` GCs both roots. Returns dirs removed."""
+    """Prune the oldest overlay leaves beyond a cap, skipping any handed to a
+    reader within `min_age_s`.
+
+    On the run root a leaf is one (user, model, kind); on the serving root it
+    is one GENERATION of one (user, model). The default age is the spec lock
+    TTL (`limits.LOCK_TTL_SEC`), the longest a run can hold its leaf, and the
+    serving root passes `OVERLAY_READ_HOLD_S` explicitly because a reader can
+    hold a published generation just as long. Pure cache: both are rebuildable
+    from `spec_generations`. `root=None` GCs both roots. Returns dirs removed."""
     cap = max_entries if max_entries is not None else _env_int("HA_SPEC_OVERLAY_MAX", 200)
     min_age = min_age_s if min_age_s is not None else _env_int(
         "HA_SPEC_OVERLAY_MIN_AGE_S", LOCK_TTL_SEC)
@@ -610,7 +615,7 @@ def gc_overlays(root: Path | None = None, *, max_entries: int | None = None,
 def _gc_one(root: Path, cap: int, min_age: float, now: float) -> int:
     if not root.exists():
         return 0
-    leaves: list[tuple[float, Path]] = []  # (mtime, <root>/<user>/<model>)
+    leaves: list[tuple[float, Path]] = []  # (last hand-out, one overlay leaf)
     with suppress(OSError):
         for user_dir in root.iterdir():
             if not user_dir.is_dir():
@@ -674,24 +679,201 @@ def _seed_formal_proposals(ov: Path,
         dest.write_text(file.body, encoding="utf-8")
 
 
+#: The longest a single READ may hold a published serving overlay — a cold
+#: walk, a capacity sweep, a module bench. A reader is handed the directory
+#: and holds no lock on it, so this is the one fact both collectors of this
+#: root need: nothing older than this can still be in use. Short enough
+#: that a session's edits do not keep trees around.
+OVERLAY_READ_HOLD_S = 900
+
+#: What marks a generation of one model's overlay. The suffix is a digest of
+#: the content, so the same bundle resolves to the same directory and a
+#: changed one gets a new directory beside it.
+_GENERATION_SEP = ".g-"
+
+#: The on-disk LAYOUT a generation was written in (`_write_spec_into` +
+#: `store_snapshot`): part of the name, because a published generation is
+#: never rewritten — without it, a change to where a draft or a snapshot
+#: goes would leave every existing generation serving the old layout until
+#: its owner happened to edit that model again. Bump it when that layout
+#: changes; every name changes with it and the old trees age out. The same
+#: reason `KeyedCache` keys on `engine_version` (CLAUDE.md §5.2).
+_LAYOUT_VERSION = 1
+
+
+def _generation_digest(bundle: NormalizedBundle,
+                       snapshot_json: dict | None) -> str:
+    """What identifies this overlay's CONTENT: the spec, the files served
+    beside it, the snapshot stored with them, the model the writer stamps into
+    it, and the layout they are written in (`_LAYOUT_VERSION`)."""
+    h = hashlib.sha256()
+    h.update(f"layout {_LAYOUT_VERSION}\0".encode())
+    h.update(bundle.model_id.encode("utf-8"))
+    h.update(bundle.spec_yaml.encode("utf-8"))
+    for file in sorted(bundle.serving_files, key=lambda f: f.path):
+        h.update(f"\0{file.path}\0".encode())
+        h.update(file.body.encode("utf-8"))
+    if snapshot_json:
+        h.update(b"\0snapshot\0")
+        h.update(json.dumps(snapshot_json, sort_keys=True,
+                            default=str).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _unsafe(name: str) -> str:
+    """The inverse of `_safe` for a model id: a stored overlay's directory
+    back to the model it serves. Declared beside `_safe` because a consumer
+    that reads this tree (the stored-spec gate, the health report) must not
+    reverse the rule itself — `iter_published_overlays` is how they ask."""
+    return name.replace("__", "/")
+
+
+def iter_published_overlays(root: Path | None = None):
+    """`(user_id, model_id, path)` for the NEWEST published generation of each
+    model under `root` (`user_specs_root()` by default), most recently handed
+    out first.
+
+    The INVERSE of the leaf name `materialize_user_spec` writes, published
+    because the name's grammar (`_safe`, the generation suffix) has one
+    producer and a consumer that reads the tree has no other way to ask
+    which model a directory serves. A leaf written before generations
+    existed (no suffix) is one generation of that model, so an old store still
+    reads. One row per model, because a superseded generation is not a second
+    model; a caller that needs every generation reads the owner directory."""
+    base = Path(root) if root is not None else user_specs_root()
+    if not base.is_dir():
+        return
+    for owner_dir in sorted(base.iterdir()):
+        if not owner_dir.is_dir():
+            continue
+        newest: dict[str, tuple[int, Path]] = {}
+        with suppress(OSError):  # one unreadable owner must not stop the rest
+            for path in owner_dir.iterdir():
+                if not path.is_dir() or path.name.startswith("."):
+                    continue
+                named, sep, _digest = path.name.rpartition(_GENERATION_SEP)
+                model_id = _unsafe(named if sep else path.name)
+                hand_out = _mtime_of(path)
+                if model_id not in newest or hand_out > newest[model_id][0]:
+                    newest[model_id] = (hand_out, path)
+        for model_id, (_hand_out, path) in sorted(
+                newest.items(), key=lambda item: (-item[1][0], item[0])):
+            yield _unsafe(owner_dir.name), model_id, path
+
+
+def _mtime_of(path: Path) -> int:
+    """Nanoseconds, because two hand-outs in the same millisecond still
+    have an order, and “newest generation” must not depend on one."""
+    with suppress(OSError):
+        return path.stat().st_mtime_ns
+    return 0
+
+
 def materialize_user_spec(user_id: str, model_id: str,
                           bundle: NormalizedBundle,
                           snapshot_json: dict | None = None) -> str:
     """Write a stored spec + its draft components, and the snapshot it was
-    judged against, into a per-model serving overlay (cleared fresh each
-    call) and return the overlay root as a string. Serving reads the config
-    and checkpoint record from that snapshot, the same one validate read, so
-    the page and the verdict compare against one record. Pure cache — rebuilt
-    on demand from spec_generations, so a stale or missing overlay is never
-    authoritative."""
-    root = _under(user_specs_root(), _safe(user_id), _safe(model_id))
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    ov = _prepare(root)
-    _write_spec_into(ov, bundle)
-    if snapshot_json:
-        store_snapshot(model_id, snapshot_json, str(ov))
-    return str(ov)
+    judged against, into a serving overlay for that (user, model) and return
+    the overlay root as a string. Serving reads the config and checkpoint
+    record from that snapshot, the same one validate read, so the page and
+    the verdict compare against one record. Pure cache — rebuilt on demand
+    from spec_generations, so a stale or missing overlay is never
+    authoritative.
+
+    A generation is written BESIDE the last one and published by a single
+    rename, never over it. The directory used to be cleared and rewritten in
+    place, which a concurrent reader could see half-written: a reader is
+    handed this path and then walks it for seconds (an analyze in one tab, a
+    module bench in another), and it holds no lock — so the writer cannot be
+    the one to decide the read is over. The name is a digest of the content
+    and the layout it is written in, so rewriting the same bundle returns the
+    same directory rather than making a new one, and an edit publishes a new
+    directory whose readers cannot see the old one's files.
+
+    Every call is a HAND-OUT: whoever called it is about to walk the
+    directory. That is the event the age of a generation means, so it is
+    stamped here (`os.utime`) — a generation published hours ago and read
+    now is young, which is what both collectors below have to see. `rename`
+    does not touch the renamed directory's mtime and re-publishing the same
+    content writes nothing, so without this stamp the age would be the
+    generation's BIRTHDAY and a reader of an older generation would be
+    collected out from under: the very race this function exists to remove,
+    in its commonest case.
+
+    Two collectors keep the root bounded, both reading that one stamp and
+    one window (`OVERLAY_READ_HOLD_S`, the longest a read may hold a
+    directory): this model's superseded generations go as soon as they are
+    older than it, and the root's cap (`gc_overlays`) bounds the root
+    whether or not this model is ever saved again — a save of ANY model
+    collects, so a session's last generations are not kept for ever by
+    nobody asking."""
+    owner = _under(user_specs_root(), _safe(user_id))
+    owner.mkdir(parents=True, exist_ok=True)
+    leaf = f"{_safe(model_id)}{_GENERATION_SEP}" \
+           f"{_generation_digest(bundle, snapshot_json)}"
+    published = _under(owner, leaf)
+    # What the name promises is IN there — not merely that a directory of
+    # that name exists. `rmtree(ignore_errors=True)` can leave one behind,
+    # and the old shape healed that by rewriting every time; this is the
+    # publication invariant and the heal condition in one syscall.
+    if not (published / "models" / f"{_safe(model_id)}.yaml").is_file():
+        # Hidden while it is partial, so a directory under the published
+        # name is always complete: it appears with all of its contents, in
+        # one rename.
+        staged = _prepare(Path(tempfile.mkdtemp(prefix=f".{leaf}.", dir=owner)))
+        _write_spec_into(staged, bundle)
+        if snapshot_json:
+            store_snapshot(model_id, snapshot_json, str(staged))
+        try:
+            os.rename(staged, published)
+        except OSError:
+            # A writer that published this very content first (the name is
+            # its digest) is the expected failure, and its directory is the
+            # answer. Any other one leaves nothing to serve, and a path with
+            # no spec in it must not be handed out as if it were one.
+            shutil.rmtree(staged, ignore_errors=True)
+            if not published.is_dir():
+                raise
+    with suppress(OSError):
+        os.utime(published)     # handed out now: this is what its age means
+    with suppress(OSError):
+        _retire_generations(owner, _safe(model_id), keep=published)
+    with suppress(Exception):   # a cache's bound must not fail a save
+        gc_overlays(user_specs_root(), min_age_s=_read_hold_s())
+    return str(published)
+
+
+def _read_hold_s() -> int:
+    return _env_int("HA_SPEC_OVERLAY_READ_HOLD_S", OVERLAY_READ_HOLD_S)
+
+
+def _retire_generations(owner: Path, model: str, *, keep: Path) -> None:
+    """Remove this model's superseded overlay generations — and the leaf a
+    store written before generations existed left behind — once they are
+    older than `OVERLAY_READ_HOLD_S`, i.e. older than any read that can
+    still be in them. An abandoned staging directory (killed between
+    `mkdtemp` and the rename) goes the same way; nothing else ever names it.
+
+    Age and not "it is not the newest", because the reason the old
+    directory survives publication at all is that a reader is still walking
+    it."""
+    cutoff = time.time() - _read_hold_s()
+    for path in owner.iterdir():
+        name = path.name
+        # Split at the LAST separator and require the whole prefix to be this
+        # model, so a model whose own id ends in a generation-shaped suffix is
+        # not another model's older generation.
+        named, sep, _digest = name.rpartition(_GENERATION_SEP)
+        mine = (named == model if sep else name == model)
+        staged = name.startswith(f".{model}{_GENERATION_SEP}")
+        if path == keep or not (mine or staged) or not path.is_dir():
+            continue
+        try:
+            if path.stat().st_mtime > cutoff:
+                continue
+        except OSError:
+            continue  # cannot tell its age: keep it (a reader may hold it)
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def seed_run_overlay(user_id: str, model_id: str, bundle: NormalizedBundle,

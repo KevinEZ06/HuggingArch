@@ -94,13 +94,12 @@ def test_the_host_is_the_records_and_the_overlay_is_the_callers(
 
 def test_the_door_only_reads_the_record_and_never_builds_the_overlay(
         monkeypatch):
-    """Building the overlay CLEARS and rewrites its directory
-    (`overlay.materialize_user_spec`), and this door can be asked again
-    while the bench it started is still running — a bench past its deadline
-    answers 503 and the client re-posts the same request, which joins the
-    running job on one key. A door that built the overlay would therefore
-    delete, on that retry, the directory its own job is walking. So the
-    door reads WHICH record serves and the job builds from it.
+    """The job re-reads the record by id and judges it again, because
+    `status` is not monotone, so the row the bench is served from is the
+    one the job read — not the door's. A door that also built the overlay
+    would be a second producer of that directory, from a row its own job
+    may not use. So the door reads WHICH record serves and the job builds
+    from it.
 
     Pinned by making the build fail loudly rather than by reading the code:
     resolving still answers, because nothing here touches the disk."""
@@ -288,9 +287,10 @@ def test_a_records_outage_is_said_not_drawn_as_a_library_compare(
 
 def test_an_edited_record_is_a_new_call_not_a_served_stale_one():
     """The column is memoised by the arguments of the call that draws it
-    (`api.offload.call_key` pickles them). The overlay is rewritten IN PLACE
-    and its path does not change (`overlay.materialize_user_spec`), so the
-    path alone would serve the owner their own stale column. The record's
+    (`api.offload.call_key` pickles them). A key made of the overlay path
+    would serve the owner their own stale column: the path is built from
+    the record, not read by the caller, so nothing in the request says
+    which revision it stands at. The record's
     id and `revision` travel on the resolved module for exactly this, and
     both are published by the step that chose and built that overlay
     (`routes/spec._served_record`) rather than read off a second query,

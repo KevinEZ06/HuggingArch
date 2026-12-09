@@ -492,3 +492,92 @@ def test_gc_default_age_covers_the_lock_hold(tmp_path, monkeypatch):
         for p in (leaf / "models", leaf):
             os.utime(p, (idle, idle))
     assert overlay.gc_overlays(root, max_entries=1) == 0
+
+
+def test_a_reader_of_a_serving_overlay_is_not_overwritten_under_it(tmp_path, monkeypatch):
+    """A serving overlay is published by rename, never rewritten in place.
+
+    Whoever is handed one walks it for seconds (an analyze in one tab, a
+    module bench in another) and holds no lock on it, so a writer that
+    cleared and rewrote the same directory — which is what this did — let a
+    reader see a tree with the spec gone or half of its drafts missing. The
+    name is the content's digest, so the same bundle is the same directory
+    and an edit lands beside the old one.
+    """
+    monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    spec = "match: {model_id: custom:ov}\nn_layers: 4\n"
+    first = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec), {"config": {"a": 1}}))
+    kept = (first / "models" / "custom:ov.yaml").read_text()
+
+    # the same bundle again is the same directory, not a new one
+    assert overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec),
+        {"config": {"a": 1}}) == str(first)
+
+    # an edit publishes a NEW directory, and the one a reader holds is intact
+    edited = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec.replace("4", "6")),
+        {"config": {"a": 1}}))
+    assert edited != first
+    assert (first / "models" / "custom:ov.yaml").read_text() == kept
+    assert first.is_dir()  # younger than the read window: no collector may take it
+    assert "n_layers: 6" in (edited / "models" / "custom:ov.yaml").read_text()
+    # nothing partial is ever visible under a published name
+    assert not list((tmp_path / "user_specs" / "user-a").glob(".*"))
+
+
+def test_a_retired_generation_is_removed_once_no_read_can_hold_it(tmp_path, monkeypatch):
+    """Retired by AGE, because the only reason it outlives publication is a
+    reader still walking it; with the window at zero the next write collects
+    it."""
+    monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    monkeypatch.setenv("HA_SPEC_OVERLAY_READ_HOLD_S", "0")
+    spec = "match: {model_id: custom:ov}\nn_layers: 4\n"
+    first = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec), None))
+    second = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec.replace("4", "6")), None))
+    assert second.is_dir() and not first.exists()
+
+
+def test_a_generation_is_young_from_the_hand_out_not_its_birthday(
+        tmp_path, monkeypatch):
+    """The clock starts when a reader is handed the directory. A generation
+    published hours ago and read now must survive the next publication, or the
+    commonest B4 read is collected under the walker."""
+    monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    spec = "match: {model_id: custom:ov}\nn_layers: 4\n"
+    first = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec), None))
+    old = time.time() - 2 * overlay.OVERLAY_READ_HOLD_S
+    os.utime(first, (old, old))
+
+    # the same bundle is handed out again: the no-op write is still a hand-out
+    assert overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec), None) == str(first)
+    second = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec.replace("4", "6")), None))
+    assert second.is_dir() and first.is_dir()
+
+
+def test_the_stored_spec_gate_reads_one_newest_generation_per_model(
+        tmp_path, monkeypatch):
+    """The leaf name has one producer; a consumer that walks the store asks it
+    for the model and path instead of re-deriving `<root>/<user>/<model>`."""
+    monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    spec = "match: {model_id: custom:ov}\nn_layers: 4\n"
+    first = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec), None))
+    second = Path(overlay.materialize_user_spec(
+        "user-a", "custom:ov", _seed("custom:ov", spec.replace("4", "6")), None))
+    # Old layout: one leaf named for the model, no generation suffix.
+    legacy = tmp_path / "user_specs" / "user-a" / "custom:old"
+    (legacy / "models").mkdir(parents=True)
+
+    rows = list(overlay.iter_published_overlays(tmp_path / "user_specs"))
+    assert sorted(rows, key=lambda row: row[1]) == [
+        ("user-a", "custom:old", legacy),
+        ("user-a", "custom:ov", second),
+    ]
+    assert first.is_dir()  # a superseded generation is not a second model

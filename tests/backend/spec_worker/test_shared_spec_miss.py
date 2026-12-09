@@ -41,10 +41,10 @@ def test_local_cache_survives_a_reader_restart(tmp_path, monkeypatch):
     first = shared_spec_miss.materialize_cached_spec(MODEL)
     assert first is not None
     second = shared_spec_miss.materialize_cached_spec(MODEL)
-    assert second is not None
-    model_file = "cache__Fork.yaml"
-    assert ((tmp_path / "user-specs" / "_cached_specs" / "cache__Fork" / "models")
-            .joinpath(model_file)).is_file()
+    # The same cached row is the same overlay generation, so a second reader
+    # re-uses the published one instead of republishing it.
+    assert second == first
+    assert (Path(first) / "models" / "cache__Fork.yaml").is_file()
 
 
 def test_formal_model_expires_local_entry(tmp_path, monkeypatch):

@@ -54,6 +54,7 @@ class CheckRow:
     created_at: str = ""
     record_id: str = ""
     user_id: str = ""
+    overlay: Path = Path("")
 
 
 def check_overlay(root: str, *, model_id: str = "") -> tuple[str, str]:
@@ -185,29 +186,21 @@ def check_bundle(model_id: str, spec_yaml: str, comps=None, *,
 
 
 def iter_local_overlays(root: Optional[Path] = None) -> Iterable[CheckRow]:
-    from backend.spec_worker.overlay import user_specs_root
+    from backend.spec_worker.overlay import iter_published_overlays, user_specs_root
 
     base = Path(root) if root else user_specs_root()
     if not base.is_dir():
         return
-    for user_dir in sorted(base.iterdir()):
-        if not user_dir.is_dir():
-            continue
-        for model_dir in sorted(user_dir.iterdir()):
-            if not model_dir.is_dir():
-                continue
-            models = model_dir / "models"
-            if not models.is_dir():
-                continue
-            model_id = model_dir.name.replace("__", "/", 1)
-            load, msg = check_overlay(str(model_dir), model_id=model_id)
-            yield CheckRow(
-                source=f"local:{user_dir.name}",
-                model_id=model_id,
-                user_id=user_dir.name,
-                load=load,
-                message=msg,
-            )
+    for user_id, model_id, path in iter_published_overlays(base):
+        load, msg = check_overlay(str(path), model_id=model_id)
+        yield CheckRow(
+            source=f"local:{user_id}",
+            model_id=model_id,
+            user_id=user_id,
+            overlay=path,
+            load=load,
+            message=msg,
+        )
 
 
 def _page_table(url: str, headers: dict, table: str, select: str) -> list[dict]:
@@ -371,7 +364,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     local_root = args.user_specs_root
     for row in iter_local_overlays(local_root):
         if args.migrate_preview:
-            _preview_local(row, local_root)
+            _preview_local(row)
         rows.append(row)
 
     rows.sort(key=lambda r: r.created_at or "", reverse=True)
@@ -389,13 +382,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     return 1 if fails else 0
 
 
-def _preview_local(row: CheckRow, local_root: Optional[Path]) -> None:
+def _preview_local(row: CheckRow) -> None:
     from backend.arch.spec_migrate import migrate_yaml_text
-    from backend.spec_worker.overlay import _safe, user_specs_root
+    from backend.spec_worker.overlay import _safe
 
-    base = Path(local_root) if local_root else user_specs_root()
-    user = row.source.split(":", 1)[1]
-    ov = base / user / _safe(row.model_id)
+    ov = row.overlay
+    if not ov:
+        return
+    user = row.user_id
     models_dir = ov / "models"
     if not models_dir.is_dir():
         return

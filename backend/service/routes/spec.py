@@ -1168,12 +1168,14 @@ def overlay_of(record: ServedRecord) -> tuple[Optional[str], Optional[dict]]:
     """The serving overlay one judged record is materialized into (its
     spec, drafts and snapshot): `(overlay, refusal)`.
 
-    The work half of `user_model_overlay`: `materialize_user_spec` CLEARS
-    and rewrites the directory, so it belongs to the job that will read it
-    and never to a door that can be asked again while that job runs — a
-    retry of such a door would delete the directory its own in-flight job
-    is walking. Callers that do both steps in one place use
-    `user_model_overlay`."""
+    The work half of `user_model_overlay`: it belongs to the job that will
+    read the overlay and never to a door that only says WHICH record
+    serves. The job re-reads the record by id and judges it again (`status`
+    is not monotone), so a directory built at the door is either the same
+    content — `materialize_user_spec` publishes one generation per content,
+    so building it twice is one directory — or the wrong generation, built
+    from a row the job did not use. Callers that read and build in one
+    place use `user_model_overlay`."""
     try:
         bundle = _normalize_record_bundle(
             record.model_id, record.row["spec_yaml"],

@@ -266,7 +266,9 @@ class TestLoaderReadThrough:
         assert result is not None
         assert result.spec.name == "fake__synthetic"
 
-        overlay = self.specs_root / "_cached_specs" / "fake__synthetic"
+        # One published generation, named for its content (the writer never
+        # rewrites a directory a reader was handed), holding both files.
+        overlay, = (self.specs_root / "_cached_specs").glob("fake__synthetic.g-*")
         assert (overlay / "models" / "fake__synthetic.yaml").is_file()
         assert (overlay / "snapshots" / "fake__synthetic.json").is_file()
         repo_models = Path(loader_mod.__file__).resolve().parent / "models"
