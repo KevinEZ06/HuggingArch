@@ -19,6 +19,7 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.rendering import _operands as operands
 from backend.arch.eval import cache as cache_mod
 from backend.arch.eval.formats import known_dtype_bytes
 from backend.arch.layout.physical_cache import (
@@ -87,10 +88,9 @@ def _derived_edges(nodes):
     by_id = {n["id"] for n in nodes}
     out = set()
     for n in nodes:
-        for ref in n.get("inputs") or ():
-            parent = ref if ref in by_id else ref.rsplit(".", 1)[0]
-            if parent in by_id:
-                out.add((parent, n["id"]))
+        for producer in operands.producers(n):
+            if producer in by_id:
+                out.add((producer, n["id"]))
     return out
 
 

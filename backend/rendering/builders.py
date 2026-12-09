@@ -24,6 +24,7 @@ from backend.arch.eval.projection import project_model
 from backend.arch.eval.traffic import derive
 from backend.arch.ops import ShapeKind, is_out_in_matrix, owns_lookup_table
 from backend.arch.spec_tree import iter_blocks, iter_tree
+from . import _operands
 from ._badges import collect_badges
 from ._layout import layout_assignments_in_order as _layout_assignments_in_order
 from ._memory import compute_memory, stored_weights
@@ -173,7 +174,7 @@ def build_block_graph_data(resolved_spec, batch_size=1, seq_len=1, *,
                 "op": "stream_in" if is_stream else "input",
                 "label": f"stream: {inp_name}" if is_stream else "input",
                 "style": "io",
-                "inputs": [],
+                _operands.KEY: [],
                 "is_source": True,
                 "weight_bytes": 0,
                 "out_bytes": 0,
@@ -205,8 +206,11 @@ def build_block_graph_data(resolved_spec, batch_size=1, seq_len=1, *,
                     # From the block-level box the writer sits in (an edge
                     # joins siblings); the writer itself says so when its
                     # box is opened (`stream_writes`).
-                    "inputs": [_mark_stream_writer(nodes_data, node, name)
-                               for node in nodes],
+                    _operands.KEY: [
+                        _operands.make(
+                            _mark_stream_writer(nodes_data, node, name),
+                            position=position)
+                        for position, node in enumerate(nodes)],
                     "is_source": False,
                     "weight_bytes": 0,
                     "out_bytes": 0,

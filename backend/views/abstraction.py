@@ -30,6 +30,7 @@ import sympy
 
 from backend.arch.law_text import read_law
 from backend.arch.ops_base import INPUT_ROLES
+from backend.rendering import _operands as operands
 from backend.rendering.kv_marks import merge_kv
 
 @dataclass
@@ -130,20 +131,19 @@ def _states(node: Mapping[str, Any], key: str) -> bool:
 def _roles(node: Mapping[str, Any]) -> Tuple[Optional[str], ...]:
     """The parts the node's operands play, as the renderer stamped them
     from the declaration (a fused kernel: the parts its absorbed anchors
-    gave its outer inputs)."""
-    return tuple(node.get("input_roles") or ())
-
-
-def _input_role(node: Mapping[str, Any], position: int) -> Optional[str]:
-    roles = _roles(node)
-    if 0 <= position < len(roles):
-        return roles[position]
-    return None
+    gave its outer operands)."""
+    return tuple(op.get("role") for op in operands.of(node))
 
 
 def is_anchor(node: Mapping[str, Any]) -> bool:
-    """Whether this node is an L1 anchor (`OpSpec.input_roles`)."""
-    return bool(_roles(node))
+    """Whether this node is an L1 anchor: its declaration names the part at
+    least one of its operands plays (`OpSpec.input_roles`). Every node has
+    operands; an anchor is one whose operands are told apart — which is
+    the same property the boxes below are built from, so it is read off
+    the parts rather than declared twice. An op saying an operand is
+    metadata about a tensor says that with `input_kinds`, not with a
+    part, so saying it does not make the op an anchor."""
+    return any(role is not None for role in _roles(node))
 
 
 def has_anchor(nodes: Iterable[Mapping[str, Any]]) -> bool:
@@ -176,40 +176,19 @@ def _scope_holders(nodes: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
 
 def _producers(node: Mapping[str, Any],
                holders: Mapping[str, str]) -> List[str]:
-    """The node of this scope producing each input. A ref to a named output
-    port reads `<producer>.<port>` with the port beside it in `input_ports`
-    (a fused kernel's `q_out` / `k_out`, a merged projection's `output_0`);
-    the edge is to the producer, or to the compound of this scope that
-    holds it, as the drawn graph has it."""
-    ports = node.get("input_ports") or ()
-    out = []
-    for i, ref in enumerate(node.get("inputs") or ()):
-        port = ports[i] if i < len(ports) else ""
-        ref = ref[:-len(port) - 1] if port and ref.endswith("." + port) else ref
-        out.append(holders.get(ref, ref))
-    return out
+    """The node of this scope producing each operand: the producer the
+    operand names (which of its outputs is the operand's `port` — a fused
+    kernel's `q_out` / `k_out`, a merged projection's `output_0`), or the
+    compound of this scope that holds it, as the drawn graph has it."""
+    return [holders.get(producer, producer)
+            for producer in operands.producers(node)]
 
 
-def _ports(node: Mapping[str, Any],
-           holders: Mapping[str, str]) -> Optional[List[Tuple[int, str]]]:
-    """(declared position, producer) for each input the node still shows.
-    The renderer folds a parameter into its consumer and drops it from
-    `inputs`; the folded entry records the position it held. None when a
-    folded entry does not say, so positions cannot be recovered."""
-    folded: Set[int] = set()
-    for a in node.get("absorbed_params") or []:
-        if "input_positions" not in a:
-            return None
-        folded.update(a["input_positions"])
-    shown = iter(_producers(node, holders))
-    ports: List[Tuple[int, str]] = []
-    position = 0
-    for src in shown:
-        while position in folded:
-            position += 1
-        ports.append((position, src))
-        position += 1
-    return ports
+def _input_role(node: Mapping[str, Any], index: int) -> Optional[str]:
+    """The part the `index`-th operand of what the node reads plays. The
+    part rides ON the operand, so folding a parameter away takes its part
+    with it and there is no declared position to recover here."""
+    return operands.role_at(node, index)
 
 
 def _closure(start: Iterable[str], step: Mapping[str, List[str]],
@@ -295,10 +274,7 @@ def abstract(nodes: List[Mapping[str, Any]],
     anchors = [nid for nid, n in by_id.items() if is_anchor(n)]
     if not anchors:
         return L1View(False, "no anchor op with declared input roles", totals=totals)
-    ports = {a: _ports(by_id[a], holders) for a in anchors}
-    for a in anchors:
-        if ports[a] is None:
-            return L1View(False, f"anchor {by_id[a]['op']} had inputs folded by the renderer", totals=totals)
+    ports = {a: _producers(by_id[a], holders) for a in anchors}
 
     # Anchors pair into cores: a later anchor that consumes an earlier one
     # (score -> apply, permute -> combine) belongs to the same core.
@@ -316,7 +292,7 @@ def abstract(nodes: List[Mapping[str, Any]],
     # Branch per declared role, upstream of the role's input and outside the core.
     branch: Dict[str, Set[str]] = {}
     for a in members:
-        for i, src in ports[a]:
+        for i, src in enumerate(ports[a]):
             role = _input_role(by_id[a], i)
             if role is None or src not in by_id or src in core:
                 continue

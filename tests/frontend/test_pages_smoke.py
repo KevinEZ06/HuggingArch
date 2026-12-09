@@ -369,7 +369,8 @@ _GRAPH = {
     "model": "deepseek-ai/DeepSeek-V3", "framework": "vllm", "framework_audited_at": "v0.32.0",
     "phase": "prefill", "parallel": {"tp_attention": 1, "tp_dense_ffn": 1, "ep_moe": 8},
     "graph": {"nodes": [{"id": "x", "op": "input", "label": "x"},
-                        {"id": "lm_head", "op": "linear", "label": "lm_head", "inputs": ["x"]}],
+                        {"id": "lm_head", "op": "linear", "label": "lm_head",
+                         "operands": [{"producer": "x", "position": 0}]}],
               "edges": [{"src": "x", "dst": "lm_head"}]},
 }
 

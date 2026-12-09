@@ -729,6 +729,12 @@ class OpSpec:
     # Closed vocabulary; a `mask` edge must be the `select` role. None marks
     # a position that plays no part a reader tells apart (a per-head
     # parameter wired between operands, as in `mamba2_scan`).
+    # A part is for telling an op's operands apart, so declaring one is
+    # also what makes the node an anchor the structure view groups around
+    # (`views.abstraction.is_anchor`) — do not reach for a part to mark an
+    # operand as metadata ABOUT a tensor. That is `input_kinds` (mask /
+    # state / cache), which is where a reader asks which operand carries
+    # the tensor (`rendering._operands.reads_tensor`).
     input_roles: Tuple[Optional[str], ...] = ()
     # --- Shape transform kind ---
     # See ShapeKind for the taxonomy. Accepts either the enum member or

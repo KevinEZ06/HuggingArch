@@ -36,7 +36,8 @@ import sympy
 from backend.arch.law_text import read_law
 from backend.arch.op_names import is_view_name
 from backend.rendering.kv_marks import merge_kv
-from backend.views.abstraction import Sums, _ports, _scope_holders, _value
+from backend.rendering import _operands as operands
+from backend.views.abstraction import Sums, _producers, _scope_holders, _value
 
 #: How a pair was found (payload `basis`), one word per rule of the walk.
 INPUT = "input"
@@ -68,7 +69,6 @@ class Declared:
     """
     identity: Any
     sigma: Any
-    roles: Tuple[Optional[str], ...]
     view: bool
     output_kind: Optional[str]
 
@@ -80,7 +80,7 @@ def declared(node: Mapping[str, Any]) -> Declared:
     if children:
         parts = [declared(c) for c in children]
         return Declared(tuple(p.identity for p in parts),
-                        tuple(p.sigma for p in parts), (), is_view_name(op), None)
+                        tuple(p.sigma for p in parts), is_view_name(op), None)
     card = node.get("declaration")
     if card is None:
         raise DiffRefused(
@@ -88,7 +88,7 @@ def declared(node: Mapping[str, Any]) -> Declared:
     # `sigma` already carries the output kind beside every other declared
     # field; a transport-only top-level spelling would leak back into the API.
     return Declared(card["identity"], tuple(card["sigma"]),
-                    tuple(card["roles"]), card["view"], card["sigma"][1])
+                    card["view"], card["sigma"][1])
 
 
 class Entry:
@@ -124,32 +124,34 @@ class Entry:
         self.outs: Dict[str, List[Tuple[Any, str]]] = {nid: [] for nid in self.nodes}
         holders = _scope_holders(block_graph["nodes"])
         for nid, n in self.nodes.items():
-            ports = _ports(n, holders)
-            if ports is None:
-                raise DiffRefused(f"node {nid!r} had inputs folded without their positions")
+            # What identifies an operand: the part it plays where the
+            # declaration names one, else the position it holds in the
+            # declared signature. Both ride ON the operand, so a fold in
+            # front of it moves neither (`rendering._operands`).
             self.ins[nid] = {}
-            for pos, src in ports:
+            for op, src in zip(operands.of(n), _producers(n, holders),
+                               strict=True):
                 if src not in self.nodes:
                     continue
-                port = self.port(nid, pos)
+                port = op.get("role") or op["position"]
                 if port in self.ins[nid]:
-                    raise DiffRefused(f"node {nid!r} declares operand role {port!r} twice")
+                    raise DiffRefused(f"node {nid!r} reads operand {port!r} twice")
                 self.ins[nid][port] = src
                 self.outs[src].append((port, nid))
         self.sources = [i for i in interface if i in self.nodes and i not in self.decl]
         by_name = {n.get("tensor_name"): nid for nid, n in self.nodes.items()}
         self.sinks = [by_name[o] for o in outputs if o in by_name]
 
-    def port(self, nid: str, position: int) -> Any:
-        """A declared operand role where the op declares one, else the
-        input position."""
-        roles = self.decl[nid].roles if nid in self.decl else ()
-        if position < len(roles) and roles[position]:
-            return roles[position]
-        return position
+    def parts(self, nid: str) -> Set[str]:
+        """The parts the node's operands play, as the drawn graph states
+        them — the same answer the L1 view reads for its anchors
+        (`abstraction.is_anchor`), so the two cannot disagree on whether a
+        node is one."""
+        return {op["role"] for op in operands.of(self.nodes[nid])
+                if op.get("role")}
 
     def anchors(self) -> List[str]:
-        return [nid for nid, d in self.decl.items() if any(d.roles)]
+        return [nid for nid in self.decl if self.parts(nid)]
 
     def identity(self, nid: str) -> Any:
         return self.decl[nid].identity if nid in self.decl else INPUT
@@ -201,7 +203,7 @@ class Alignment:
         anchored = {}
         for u in a.anchors():
             for v in b.anchors():
-                if set(filter(None, a.decl[u].roles)) & set(filter(None, b.decl[v].roles)):
+                if a.parts(u) & b.parts(v):
                     same = a.identity(u) == b.identity(v)
                     anchored[(u, v)] = ANCHOR if same else ANCHOR_SUBSTITUTED
         self._accept(anchored)

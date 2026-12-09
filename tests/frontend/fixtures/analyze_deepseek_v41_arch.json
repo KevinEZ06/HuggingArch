@@ -2915,13 +2915,13 @@
      "op": "input",
      "label": "input",
      "style": "io",
-     "inputs": [],
      "is_source": true,
      "weight_bytes": 0,
      "out_bytes": 0,
      "access_bytes": 0,
      "arithmetic_intensity": null,
-     "tensor_out": "[0,1,588]"
+     "tensor_out": "[0,1,588]",
+     "operands": []
     },
     {
      "id": "dsv41_vision_tower@vision|vision.patch_embed.proj",
@@ -2931,12 +2931,6 @@
      "role": null,
      "tensor_name": "vision.patch_embed.proj",
      "style": "op",
-     "inputs": [
-      "x"
-     ],
-     "input_ports": [
-      ""
-     ],
      "detail": "W:588\u21921,024",
      "has_bias": true,
      "tensor_in": "[0,1,588]",
@@ -2958,7 +2952,13 @@
      "out_bytes": 0,
      "weight_bytes": 1206272,
      "access_bytes": 1206272,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "x",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|vision.blocks",
@@ -2968,12 +2968,6 @@
      "role": "aux_block",
      "tensor_name": "vision.blocks",
      "style": "op",
-     "inputs": [
-      "dsv41_vision_tower@vision|vision.patch_embed.proj"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_formula_derived": "norm1 = rmsnorm(x)\nattn.wqkv = linear(norm1)\nattn.q_flat = slice(attn.wqkv)\nattn.q_split = head_split(attn.q_flat)\nattn.q_rope = rope_2d(attn.q_split)\nattn.k_flat = slice(attn.wqkv)\nattn.k_split = head_split(attn.k_flat)\nattn.k_rope = rope_2d(attn.k_split)\nattn.score = attention_score(attn.q_rope, attn.k_rope)\nattn.softmax = softmax(attn.score)\nattn.v_flat = slice(attn.wqkv)\nattn.v_split = head_split(attn.v_flat)\nattn.apply = attention_apply(attn.softmax, attn.v_split)\nattn.o_merge = head_merge(attn.apply)\nattn.wo = linear(attn.o_merge)\nattn_residual = add(x, attn.wo)\nnorm2 = rmsnorm(attn_residual)\nmlp.w1 = linear(norm2)\nmlp.gate = slice(mlp.w1)\nmlp.act = silu(mlp.gate)\nmlp.up = slice(mlp.w1)\nmlp.gated = mul(mlp.act, mlp.up)\nmlp.w2 = linear(mlp.gated)\nout = add(attn_residual, mlp.w2)",
      "subtitle": "dsv41_vision_block",
      "repeat": 32,
@@ -2989,12 +2983,6 @@
        "role": "aux_block",
        "tensor_name": "norm1",
        "style": "norm",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.patch_embed.proj"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "y = x \u00b7 \u03b3 / sqrt(mean(x\u00b2) + \u03b5)",
        "op_description": "Root-mean-square layer norm (elementwise, last-dim reduce). Llama, Qwen, DSv*, \u2026",
        "detail": "dim=1,024",
@@ -3017,7 +3005,13 @@
        "out_bytes": 0,
        "weight_bytes": 2048,
        "access_bytes": 2048,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.patch_embed.proj",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
@@ -3027,12 +3021,6 @@
        "role": "aux_block",
        "tensor_name": "attn.wqkv",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.norm1"
-       ],
-       "input_ports": [
-        ""
-       ],
        "detail": "W:1,024\u21923,072",
        "has_bias": true,
        "tensor_in": "[0,1,1024]",
@@ -3054,7 +3042,13 @@
        "out_bytes": 0,
        "weight_bytes": 6297600,
        "access_bytes": 6297600,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.norm1",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block",
@@ -3064,12 +3058,6 @@
        "role": "aux_block",
        "tensor_name": "attn.q_flat",
        "style": "view",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.wqkv"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_description": "View-op: take a contiguous slice along a dim (zero FLOPs / zero HBM).",
        "tensor_in": "[0,1,3072]",
        "tensor_out": "[0,1,64\u00b716]",
@@ -3087,7 +3075,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block",
@@ -3097,12 +3091,6 @@
        "role": "aux_block",
        "tensor_name": "attn.k_flat",
        "style": "view",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.wqkv"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_description": "View-op: take a contiguous slice along a dim (zero FLOPs / zero HBM).",
        "tensor_in": "[0,1,3072]",
        "tensor_out": "[0,1,64\u00b716]",
@@ -3120,7 +3108,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block",
@@ -3130,12 +3124,6 @@
        "role": "aux_block",
        "tensor_name": "attn.v_flat",
        "style": "view",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.wqkv"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_description": "View-op: take a contiguous slice along a dim (zero FLOPs / zero HBM).",
        "tensor_in": "[0,1,3072]",
        "tensor_out": "[0,1,64\u00b716]",
@@ -3153,7 +3141,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_split",
@@ -3163,12 +3157,6 @@
        "role": "aux_block",
        "tensor_name": "attn.q_split",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula_derived": "unflatten = view_split(x)\npermute = transpose(unflatten)",
        "subtitle": "head_split",
        "detail": "n_heads=16 d_head=64",
@@ -3182,12 +3170,6 @@
          "role": "aux_block",
          "tensor_name": "unflatten",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: split the declared `axis:` into two factor sub-axes (zero FLOPs / zero HBM), named by the node's dims in order (outer, inner) \u2014 `axis: -1` with (n_heads, d_head) for a head split. Exact product: the split axis's extent must equal outer \u00b7 inner \u2014 drop a ragged tail with an explicit upstream `slice` (as DSv4's compressor slices to `(s_ctx // m) \u00b7 m` complete windows) rather than rounding here.",
          "detail": "n_heads=16 d_head=64",
          "tensor_in": "[0,1,1024]",
@@ -3206,7 +3188,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block",
+           "position": 0
+          }
+         ]
         },
         {
          "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_split.permute__head_split",
@@ -3216,12 +3204,6 @@
          "role": "aux_block",
          "tensor_name": "permute",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.q_split.unflatten__head_split"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: reorder tensor axes (zero FLOPs / zero HBM in fused kernels). Permutation given by node `axes:`.",
          "tensor_in": "[0,1,16,64]",
          "tensor_out": "[0,16,1,64]",
@@ -3239,7 +3221,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.q_split.unflatten__head_split",
+           "position": 0
+          }
+         ]
         }
        ],
        "tensor_in": "[0,1,1024]",
@@ -3265,8 +3253,13 @@
          "src": "dsv41_vision_tower@vision|vision.blocks.attn.q_split.unflatten__head_split",
          "dst": "dsv41_vision_tower@vision|vision.blocks.attn.q_split.permute__head_split",
          "tensor": "",
-         "shape": "[0,1,16,64]",
-         "port_label": ""
+         "shape": "[0,1,16,64]"
+        }
+       ],
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block",
+         "position": 0
         }
        ]
       },
@@ -3278,12 +3271,6 @@
        "role": "aux_block",
        "tensor_name": "attn.k_split",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula_derived": "unflatten = view_split(x)\npermute = transpose(unflatten)",
        "subtitle": "head_split",
        "detail": "n_heads=16 d_head=64",
@@ -3297,12 +3284,6 @@
          "role": "aux_block",
          "tensor_name": "unflatten",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: split the declared `axis:` into two factor sub-axes (zero FLOPs / zero HBM), named by the node's dims in order (outer, inner) \u2014 `axis: -1` with (n_heads, d_head) for a head split. Exact product: the split axis's extent must equal outer \u00b7 inner \u2014 drop a ragged tail with an explicit upstream `slice` (as DSv4's compressor slices to `(s_ctx // m) \u00b7 m` complete windows) rather than rounding here.",
          "detail": "n_heads=16 d_head=64",
          "tensor_in": "[0,1,1024]",
@@ -3321,7 +3302,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block",
+           "position": 0
+          }
+         ]
         },
         {
          "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_split.permute__head_split",
@@ -3331,12 +3318,6 @@
          "role": "aux_block",
          "tensor_name": "permute",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.k_split.unflatten__head_split"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: reorder tensor axes (zero FLOPs / zero HBM in fused kernels). Permutation given by node `axes:`.",
          "tensor_in": "[0,1,16,64]",
          "tensor_out": "[0,16,1,64]",
@@ -3354,7 +3335,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.k_split.unflatten__head_split",
+           "position": 0
+          }
+         ]
         }
        ],
        "tensor_in": "[0,1,1024]",
@@ -3380,8 +3367,13 @@
          "src": "dsv41_vision_tower@vision|vision.blocks.attn.k_split.unflatten__head_split",
          "dst": "dsv41_vision_tower@vision|vision.blocks.attn.k_split.permute__head_split",
          "tensor": "",
-         "shape": "[0,1,16,64]",
-         "port_label": ""
+         "shape": "[0,1,16,64]"
+        }
+       ],
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block",
+         "position": 0
         }
        ]
       },
@@ -3393,12 +3385,6 @@
        "role": "aux_block",
        "tensor_name": "attn.v_split",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula_derived": "unflatten = view_split(x)\npermute = transpose(unflatten)",
        "subtitle": "head_split",
        "detail": "n_heads=16 d_head=64",
@@ -3412,12 +3398,6 @@
          "role": "aux_block",
          "tensor_name": "unflatten",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: split the declared `axis:` into two factor sub-axes (zero FLOPs / zero HBM), named by the node's dims in order (outer, inner) \u2014 `axis: -1` with (n_heads, d_head) for a head split. Exact product: the split axis's extent must equal outer \u00b7 inner \u2014 drop a ragged tail with an explicit upstream `slice` (as DSv4's compressor slices to `(s_ctx // m) \u00b7 m` complete windows) rather than rounding here.",
          "detail": "n_heads=16 d_head=64",
          "tensor_in": "[0,1,1024]",
@@ -3436,7 +3416,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block",
+           "position": 0
+          }
+         ]
         },
         {
          "id": "dsv41_vision_tower@vision|vision.blocks.attn.v_split.permute__head_split",
@@ -3446,12 +3432,6 @@
          "role": "aux_block",
          "tensor_name": "permute",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.v_split.unflatten__head_split"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: reorder tensor axes (zero FLOPs / zero HBM in fused kernels). Permutation given by node `axes:`.",
          "tensor_in": "[0,1,16,64]",
          "tensor_out": "[0,16,1,64]",
@@ -3469,7 +3449,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.v_split.unflatten__head_split",
+           "position": 0
+          }
+         ]
         }
        ],
        "tensor_in": "[0,1,1024]",
@@ -3495,8 +3481,13 @@
          "src": "dsv41_vision_tower@vision|vision.blocks.attn.v_split.unflatten__head_split",
          "dst": "dsv41_vision_tower@vision|vision.blocks.attn.v_split.permute__head_split",
          "tensor": "",
-         "shape": "[0,1,16,64]",
-         "port_label": ""
+         "shape": "[0,1,16,64]"
+        }
+       ],
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block",
+         "position": 0
         }
        ]
       },
@@ -3508,12 +3499,6 @@
        "role": "aux_block",
        "tensor_name": "attn.q_rope",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.q_split"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "(x_i, x_j) \u2190 rotation by \u03b8_k \u00b7 pos_a(k)   (channel half k reads position stream a \u2208 {h, w})",
        "op_description": "Two-axis rotary position embedding for a vision tower: each patch is rotated by its (h, w) grid position, half the frequencies from each axis, over the whole head. 4-D `(B, n_heads, s_ctx, dim)`, one node per tensor. Same per-element work as `rope`.",
        "detail": "dim=64",
@@ -3533,7 +3518,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.q_split",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block",
@@ -3543,12 +3534,6 @@
        "role": "aux_block",
        "tensor_name": "attn.k_rope",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.k_split"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "(x_i, x_j) \u2190 rotation by \u03b8_k \u00b7 pos_a(k)   (channel half k reads position stream a \u2208 {h, w})",
        "op_description": "Two-axis rotary position embedding for a vision tower: each patch is rotated by its (h, w) grid position, half the frequencies from each axis, over the whole head. 4-D `(B, n_heads, s_ctx, dim)`, one node per tensor. Same per-element work as `rope`.",
        "detail": "dim=64",
@@ -3568,7 +3553,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.k_split",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block",
@@ -3578,21 +3569,8 @@
        "role": "aux_block",
        "tensor_name": "attn.score",
        "style": "attn",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.q_rope__dsv41_vision_block",
-        "dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block"
-       ],
-       "input_ports": [
-        "",
-        ""
-       ],
        "op_formula": "A = Q \u00b7 K\u1d40 / sqrt(d_head)",
        "op_description": "Scaled dot-product attention scores (pre-softmax). FLOPs scale with s_pairs, the live (query, key) pairs.",
-       "input_roles": [
-        "q",
-        "k",
-        "select"
-       ],
        "detail": "is_causal=0 n_heads=16 d_head=64",
        "tensor_in": "[0,16,1,64], [0,16,1,64]",
        "tensor_out": "[0,16,1,1]",
@@ -3610,7 +3588,19 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.q_rope__dsv41_vision_block",
+         "role": "q",
+         "position": 0
+        },
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block",
+         "role": "k",
+         "position": 1
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block",
@@ -3620,12 +3610,6 @@
        "role": "aux_block",
        "tensor_name": "attn.softmax",
        "style": "attn",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "p[i] = exp(x[i]) / \u03a3\u2c7c exp(x[j])",
        "op_description": "Row-wise softmax over the last dim (attention scores \u2192 weights).",
        "detail": "is_causal=0 n_heads=16",
@@ -3645,7 +3629,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
@@ -3655,20 +3645,8 @@
        "role": "aux_block",
        "tensor_name": "attn.apply",
        "style": "attn",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block",
-        "dsv41_vision_tower@vision|vision.blocks.attn.v_split"
-       ],
-       "input_ports": [
-        "",
-        ""
-       ],
        "op_formula": "O = A \u00b7 V",
        "op_description": "Attention-weighted value combine: softmax(QK\u1d40) \u00b7 V. FLOPs scale with s_pairs, the live (query, key) pairs.",
-       "input_roles": [
-        "probs",
-        "v"
-       ],
        "detail": "is_causal=0 n_heads=16 d_head=64",
        "tensor_in": "[0,16,1,1], [0,16,1,64]",
        "tensor_out": "[0,16,1,64]",
@@ -3686,7 +3664,19 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block",
+         "role": "probs",
+         "position": 0
+        },
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.v_split",
+         "role": "v",
+         "position": 1
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge",
@@ -3696,12 +3686,6 @@
        "role": "aux_block",
        "tensor_name": "attn.o_merge",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula_derived": "permute = transpose(x)\nflatten = view_merge(permute)",
        "subtitle": "head_merge",
        "detail": "n_heads=16 d_head=64",
@@ -3715,12 +3699,6 @@
          "role": "aux_block",
          "tensor_name": "permute",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: reorder tensor axes (zero FLOPs / zero HBM in fused kernels). Permutation given by node `axes:`.",
          "tensor_in": "[0,16,1,64]",
          "tensor_out": "[0,1,16,64]",
@@ -3738,7 +3716,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
+           "position": 0
+          }
+         ]
         },
         {
          "id": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge.flatten__head_merge",
@@ -3748,12 +3732,6 @@
          "role": "aux_block",
          "tensor_name": "flatten",
          "style": "view",
-         "inputs": [
-          "dsv41_vision_tower@vision|vision.blocks.attn.o_merge.permute__head_merge"
-         ],
-         "input_ports": [
-          ""
-         ],
          "op_description": "View-op: collapse the last two axes into one, whose width is their product (zero FLOPs / zero HBM).",
          "tensor_in": "[0,1,16,64]",
          "tensor_out": "[0,1,64\u00b716]",
@@ -3771,7 +3749,13 @@
          "out_bytes": 0,
          "weight_bytes": 0,
          "access_bytes": 0,
-         "arithmetic_intensity": null
+         "arithmetic_intensity": null,
+         "operands": [
+          {
+           "producer": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge.permute__head_merge",
+           "position": 0
+          }
+         ]
         }
        ],
        "tensor_in": "[0,16,1,64]",
@@ -3797,8 +3781,13 @@
          "src": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge.permute__head_merge",
          "dst": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge.flatten__head_merge",
          "tensor": "",
-         "shape": "[0,1,16,64]",
-         "port_label": ""
+         "shape": "[0,1,16,64]"
+        }
+       ],
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
+         "position": 0
         }
        ]
       },
@@ -3810,12 +3799,6 @@
        "role": "aux_block",
        "tensor_name": "attn.wo",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn.o_merge"
-       ],
-       "input_ports": [
-        ""
-       ],
        "detail": "W:1,024\u21921,024",
        "has_bias": true,
        "tensor_in": "[0,1,1024]",
@@ -3837,7 +3820,13 @@
        "out_bytes": 0,
        "weight_bytes": 2099200,
        "access_bytes": 2099200,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
@@ -3847,14 +3836,6 @@
        "role": "aux_block",
        "tensor_name": "attn_residual",
        "style": "res",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.patch_embed.proj",
-        "dsv41_vision_tower@vision|vision.blocks.attn.wo"
-       ],
-       "input_ports": [
-        "",
-        ""
-       ],
        "detail": "dim=1,024",
        "tensor_in": "[0,1,1024], [0,1,1024]",
        "tensor_out": "[0,1,1024]",
@@ -3872,7 +3853,17 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.patch_embed.proj",
+         "position": 0
+        },
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn.wo",
+         "position": 1
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.norm2",
@@ -3882,12 +3873,6 @@
        "role": "aux_block",
        "tensor_name": "norm2",
        "style": "norm",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "y = x \u00b7 \u03b3 / sqrt(mean(x\u00b2) + \u03b5)",
        "op_description": "Root-mean-square layer norm (elementwise, last-dim reduce). Llama, Qwen, DSv*, \u2026",
        "detail": "dim=1,024",
@@ -3910,7 +3895,13 @@
        "out_bytes": 0,
        "weight_bytes": 2048,
        "access_bytes": 2048,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
@@ -3920,12 +3911,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.w1",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.norm2"
-       ],
-       "input_ports": [
-        ""
-       ],
        "detail": "W:1,024\u21925,632",
        "tensor_in": "[0,1,1024]",
        "tensor_out": "[0,1,2\u00b72816]",
@@ -3946,7 +3931,13 @@
        "out_bytes": 0,
        "weight_bytes": 11534336,
        "access_bytes": 11534336,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.norm2",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block",
@@ -3956,12 +3947,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.gate",
        "style": "view",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.mlp.w1"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_description": "View-op: take a contiguous slice along a dim (zero FLOPs / zero HBM).",
        "tensor_in": "[0,1,5632]",
        "tensor_out": "[0,1,2816]",
@@ -3979,7 +3964,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block",
@@ -3989,12 +3980,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.up",
        "style": "view",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.mlp.w1"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_description": "View-op: take a contiguous slice along a dim (zero FLOPs / zero HBM).",
        "tensor_in": "[0,1,5632]",
        "tensor_out": "[0,1,2816]",
@@ -4012,7 +3997,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block",
@@ -4022,12 +4013,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.act",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "op_formula": "y = x \u00b7 sigmoid(x)",
        "op_description": "SiLU / Swish activation (Llama, Qwen).",
        "detail": "dim=2,816",
@@ -4047,7 +4032,13 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block",
@@ -4057,14 +4048,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.gated",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block",
-        "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block"
-       ],
-       "input_ports": [
-        "",
-        ""
-       ],
        "detail": "dim=2,816",
        "tensor_in": "[0,1,2816], [0,1,2816]",
        "tensor_out": "[0,1,2816]",
@@ -4082,7 +4065,17 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block",
+         "position": 0
+        },
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block",
+         "position": 1
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.w2",
@@ -4092,12 +4085,6 @@
        "role": "aux_block",
        "tensor_name": "mlp.w2",
        "style": "op",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block"
-       ],
-       "input_ports": [
-        ""
-       ],
        "detail": "W:2,816\u21921,024",
        "tensor_in": "[0,1,2816]",
        "tensor_out": "[0,1,1024]",
@@ -4118,7 +4105,13 @@
        "out_bytes": 0,
        "weight_bytes": 5767168,
        "access_bytes": 5767168,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block",
+         "position": 0
+        }
+       ]
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.out__dsv41_vision_block",
@@ -4128,14 +4121,6 @@
        "role": "aux_block",
        "tensor_name": "out",
        "style": "res",
-       "inputs": [
-        "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
-        "dsv41_vision_tower@vision|vision.blocks.mlp.w2"
-       ],
-       "input_ports": [
-        "",
-        ""
-       ],
        "detail": "dim=1,024",
        "tensor_in": "[0,1,1024], [0,1,1024]",
        "tensor_out": "[0,1,1024]",
@@ -4153,7 +4138,17 @@
        "out_bytes": 0,
        "weight_bytes": 0,
        "access_bytes": 0,
-       "arithmetic_intensity": null
+       "arithmetic_intensity": null,
+       "operands": [
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
+         "position": 0
+        },
+        {
+         "producer": "dsv41_vision_tower@vision|vision.blocks.mlp.w2",
+         "position": 1
+        }
+       ]
       }
      ],
      "tensor_in": "[0,1,1024]",
@@ -4180,72 +4175,63 @@
        "src": "dsv41_vision_tower@vision|vision.blocks.norm1",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": ""
+       "shape": "[0,1,1024]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv->dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,3\u00b764\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,3\u00b764\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv->dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,3\u00b764\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,3\u00b764\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv->dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.wqkv",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,3\u00b764\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,3\u00b764\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.q_split:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.q_flat__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.q_split",
        "tensor": "",
-       "shape": "[0,1,64\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,64\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.k_split:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.k_flat__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.k_split",
        "tensor": "",
-       "shape": "[0,1,64\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,64\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.v_split:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.v_flat__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.v_split",
        "tensor": "",
-       "shape": "[0,1,64\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,64\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_split->dsv41_vision_tower@vision|vision.blocks.attn.q_rope__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.q_split",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.q_rope__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,16,1,64]",
-       "port_label": ""
+       "shape": "[0,16,1,64]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_split->dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.k_split",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,16,1,64]",
-       "port_label": ""
+       "shape": "[0,16,1,64]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.q_rope__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block:0",
@@ -4253,7 +4239,7 @@
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block",
        "tensor": "",
        "shape": "[0,16,1,64]",
-       "port_label": "d_head"
+       "port_label": "q"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.k_rope__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block:1",
@@ -4261,15 +4247,14 @@
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block",
        "tensor": "",
        "shape": "[0,16,1,64]",
-       "port_label": "d_head"
+       "port_label": "k"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.score__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,16,1,1]",
-       "port_label": ""
+       "shape": "[0,16,1,1]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.softmax__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block:0",
@@ -4277,7 +4262,7 @@
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
        "tensor": "",
        "shape": "[0,16,1,1]",
-       "port_label": "s_kv"
+       "port_label": "probs"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.v_split->dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block:1",
@@ -4285,111 +4270,98 @@
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
        "tensor": "",
        "shape": "[0,16,1,64]",
-       "port_label": "d_head"
+       "port_label": "v"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.attn.o_merge:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.apply__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge",
        "tensor": "",
-       "shape": "[0,16,1,64]",
-       "port_label": ""
+       "shape": "[0,16,1,64]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge->dsv41_vision_tower@vision|vision.blocks.attn.wo:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.o_merge",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn.wo",
        "tensor": "",
-       "shape": "[0,1,64\u00b716]",
-       "port_label": ""
+       "shape": "[0,1,64\u00b716]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn.wo->dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block:1",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn.wo",
        "dst": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": "dim"
+       "shape": "[0,1,1024]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.norm2:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.norm2",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": ""
+       "shape": "[0,1,1024]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.norm2->dsv41_vision_tower@vision|vision.blocks.mlp.w1:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.norm2",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": ""
+       "shape": "[0,1,1024]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.w1->dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,2\u00b72816]",
-       "port_label": ""
+       "shape": "[0,1,2\u00b72816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.w1->dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.w1",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,2\u00b72816]",
-       "port_label": ""
+       "shape": "[0,1,2\u00b72816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.gate__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,2816]",
-       "port_label": ""
+       "shape": "[0,1,2816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.act__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,2816]",
-       "port_label": "dim"
+       "shape": "[0,1,2816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block:1",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.up__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,2816]",
-       "port_label": "dim"
+       "shape": "[0,1,2816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.mlp.w2:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.gated__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.mlp.w2",
        "tensor": "",
-       "shape": "[0,1,2816]",
-       "port_label": ""
+       "shape": "[0,1,2816]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block->dsv41_vision_tower@vision|vision.blocks.out__dsv41_vision_block:0",
        "src": "dsv41_vision_tower@vision|vision.blocks.attn_residual__dsv41_vision_block",
        "dst": "dsv41_vision_tower@vision|vision.blocks.out__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": "dim"
+       "shape": "[0,1,1024]"
       },
       {
        "id": "dsv41_vision_tower@vision|vision.blocks.mlp.w2->dsv41_vision_tower@vision|vision.blocks.out__dsv41_vision_block:1",
        "src": "dsv41_vision_tower@vision|vision.blocks.mlp.w2",
        "dst": "dsv41_vision_tower@vision|vision.blocks.out__dsv41_vision_block",
        "tensor": "",
-       "shape": "[0,1,1024]",
-       "port_label": "dim"
+       "shape": "[0,1,1024]"
       }
      ],
      "l1": {
@@ -4564,7 +4536,13 @@
       },
       "core": "attention",
       "other_merges": false
-     }
+     },
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|vision.patch_embed.proj",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|vision.norm",
@@ -4574,12 +4552,6 @@
      "role": null,
      "tensor_name": "vision.norm",
      "style": "norm",
-     "inputs": [
-      "dsv41_vision_tower@vision|vision.blocks"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_formula": "y = x \u00b7 \u03b3 / sqrt(mean(x\u00b2) + \u03b5)",
      "op_description": "Root-mean-square layer norm (elementwise, last-dim reduce). Llama, Qwen, DSv*, \u2026",
      "detail": "dim=1,024",
@@ -4602,7 +4574,13 @@
      "out_bytes": 0,
      "weight_bytes": 2048,
      "access_bytes": 2048,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|vision.blocks",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower",
@@ -4612,12 +4590,6 @@
      "role": null,
      "tensor_name": "aligner.unfold",
      "style": "op",
-     "inputs": [
-      "dsv41_vision_tower@vision|vision.norm"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_description": "View-op: m x m spatial patch merge on a flattened sequence \u2014 [.., S, C] -> [.., S/m^2, C*m^2] (zero FLOPs / zero HBM).",
      "detail": "n_spatial_merge=3",
      "tensor_in": "[0,1,1024]",
@@ -4636,7 +4608,13 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|vision.norm",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.w1",
@@ -4646,12 +4624,6 @@
      "role": null,
      "tensor_name": "aligner.w1",
      "style": "op",
-     "inputs": [
-      "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      ""
-     ],
      "detail": "W:9,216\u21925,120",
      "has_bias": true,
      "tensor_in": "[0,0,9216]",
@@ -4673,7 +4645,13 @@
      "out_bytes": 0,
      "weight_bytes": 94382080,
      "access_bytes": 94382080,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower",
@@ -4683,12 +4661,6 @@
      "role": null,
      "tensor_name": "aligner.gelu",
      "style": "op",
-     "inputs": [
-      "dsv41_vision_tower@vision|aligner.w1"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_formula": "y = 0.5\u00b7x\u00b7(1 + erf(x / sqrt(2)))",
      "op_description": "Gaussian Error Linear Unit, exact (erf) form.",
      "detail": "dim=5,120",
@@ -4708,7 +4680,13 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|aligner.w1",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.w2",
@@ -4718,12 +4696,6 @@
      "role": null,
      "tensor_name": "aligner.w2",
      "style": "op",
-     "inputs": [
-      "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      ""
-     ],
      "detail": "W:5,120\u21925,120",
      "has_bias": true,
      "tensor_in": "[0,0,5120]",
@@ -4745,7 +4717,13 @@
      "out_bytes": 0,
      "weight_bytes": 52439040,
      "access_bytes": 52439040,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|newline_row__dsv41_vision_tower",
@@ -4755,10 +4733,6 @@
      "role": null,
      "tensor_name": "newline_row",
      "style": "view",
-     "inputs": [],
-     "input_ports": [
-      ""
-     ],
      "op_formula": "nl[R, d_model] = image_newline.expand(R, d_model)   (R = merged-grid rows)",
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[5120]",
@@ -4790,12 +4764,10 @@
        "weight_dtype_bytes": 2.0,
        "weight_bytes": 10240,
        "_matched_tensor": "image_newline",
-       "params": 5120,
-       "input_positions": [
-        0
-       ]
+       "params": 5120
       }
-     ]
+     ],
+     "operands": []
     },
     {
      "id": "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower",
@@ -4805,12 +4777,6 @@
      "role": null,
      "tensor_name": "newline_expand",
      "style": "view",
-     "inputs": [
-      "dsv41_vision_tower@vision|newline_row__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[1,5120]",
      "tensor_out": "[0,1,5120]",
@@ -4828,7 +4794,13 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|newline_row__dsv41_vision_tower",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
@@ -4838,14 +4810,6 @@
      "role": null,
      "tensor_name": "newline_concat",
      "style": "view",
-     "inputs": [
-      "dsv41_vision_tower@vision|aligner.w2",
-      "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      "",
-      ""
-     ],
      "op_formula": "span[types == IMAGE] = embeds; span[types == IMAGE_NEW_LINE] = image_newline   (one newline row per grid row, source/model.py:1239 + :1238)",
      "op_description": "Concat along a dim \u2014 zero FLOPs but DOES copy HBM bytes (vLLM's `concat_and_cache_mla` is a real kernel, `torch.cat` always allocates). is_view_op=False.",
      "tensor_in": "[0,0,5120], [0,1,5120]",
@@ -4864,7 +4828,17 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|aligner.w2",
+       "position": 0
+      },
+      {
+       "producer": "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower",
+       "position": 1
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|start_row__dsv41_vision_tower",
@@ -4874,10 +4848,6 @@
      "role": null,
      "tensor_name": "start_row",
      "style": "view",
-     "inputs": [],
-     "input_ports": [
-      ""
-     ],
      "op_formula": "start[1, d_model] = image_start.reshape(1, d_model)",
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[5120]",
@@ -4909,12 +4879,10 @@
        "weight_dtype_bytes": 2.0,
        "weight_bytes": 10240,
        "_matched_tensor": "image_start",
-       "params": 5120,
-       "input_positions": [
-        0
-       ]
+       "params": 5120
       }
-     ]
+     ],
+     "operands": []
     },
     {
      "id": "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower",
@@ -4924,12 +4892,6 @@
      "role": null,
      "tensor_name": "start_expand",
      "style": "view",
-     "inputs": [
-      "dsv41_vision_tower@vision|start_row__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[0,5120]",
      "tensor_out": "[0,0,5120]",
@@ -4947,7 +4909,13 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|start_row__dsv41_vision_tower",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|end_row__dsv41_vision_tower",
@@ -4957,10 +4925,6 @@
      "role": null,
      "tensor_name": "end_row",
      "style": "view",
-     "inputs": [],
-     "input_ports": [
-      ""
-     ],
      "op_formula": "end[1, d_model] = image_end.reshape(1, d_model)",
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[5120]",
@@ -4992,12 +4956,10 @@
        "weight_dtype_bytes": 2.0,
        "weight_bytes": 10240,
        "_matched_tensor": "image_end",
-       "params": 5120,
-       "input_positions": [
-        0
-       ]
+       "params": 5120
       }
-     ]
+     ],
+     "operands": []
     },
     {
      "id": "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower",
@@ -5007,12 +4969,6 @@
      "role": null,
      "tensor_name": "end_expand",
      "style": "view",
-     "inputs": [
-      "dsv41_vision_tower@vision|end_row__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      ""
-     ],
      "op_description": "View-op: insert a new axis of size `width` at `axis` (np.expand_dims semantics). Zero FLOPs / zero HBM (PyTorch `.expand()` is stride=0).",
      "tensor_in": "[0,5120]",
      "tensor_out": "[0,0,5120]",
@@ -5030,7 +4986,13 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|end_row__dsv41_vision_tower",
+       "position": 0
+      }
+     ]
     },
     {
      "id": "dsv41_vision_tower@vision|span_rows__dsv41_vision_tower",
@@ -5040,16 +5002,6 @@
      "role": null,
      "tensor_name": "span_rows",
      "style": "view",
-     "inputs": [
-      "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower",
-      "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
-      "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower"
-     ],
-     "input_ports": [
-      "",
-      "",
-      ""
-     ],
      "op_formula": "span = [image_start] + aligner_rows/newlines + [image_end]   (merge_image_embeddings, source/model.py:1231-1239)",
      "op_description": "Concat along a dim \u2014 zero FLOPs but DOES copy HBM bytes (vLLM's `concat_and_cache_mla` is a real kernel, `torch.cat` always allocates). is_view_op=False.",
      "tensor_in": "[0,0,5120], [0,1,5120], [0,0,5120]",
@@ -5068,7 +5020,21 @@
      "out_bytes": 0,
      "weight_bytes": 0,
      "access_bytes": 0,
-     "arithmetic_intensity": null
+     "arithmetic_intensity": null,
+     "operands": [
+      {
+       "producer": "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower",
+       "position": 0
+      },
+      {
+       "producer": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
+       "position": 1
+      },
+      {
+       "producer": "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower",
+       "position": 2
+      }
+     ]
     }
    ],
    "edges": [
@@ -5077,120 +5043,105 @@
      "src": "x",
      "dst": "dsv41_vision_tower@vision|vision.patch_embed.proj",
      "tensor": "",
-     "shape": "[0,1,588]",
-     "port_label": ""
+     "shape": "[0,1,588]"
     },
     {
      "id": "dsv41_vision_tower@vision|vision.patch_embed.proj->dsv41_vision_tower@vision|vision.blocks:0",
      "src": "dsv41_vision_tower@vision|vision.patch_embed.proj",
      "dst": "dsv41_vision_tower@vision|vision.blocks",
      "tensor": "",
-     "shape": "[0,1,1024]",
-     "port_label": ""
+     "shape": "[0,1,1024]"
     },
     {
      "id": "dsv41_vision_tower@vision|vision.blocks->dsv41_vision_tower@vision|vision.norm:0",
      "src": "dsv41_vision_tower@vision|vision.blocks",
      "dst": "dsv41_vision_tower@vision|vision.norm",
      "tensor": "",
-     "shape": "[0,1,1024]",
-     "port_label": ""
+     "shape": "[0,1,1024]"
     },
     {
      "id": "dsv41_vision_tower@vision|vision.norm->dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|vision.norm",
      "dst": "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,1,1024]",
-     "port_label": ""
+     "shape": "[0,1,1024]"
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower->dsv41_vision_tower@vision|aligner.w1:0",
      "src": "dsv41_vision_tower@vision|aligner.unfold__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|aligner.w1",
      "tensor": "",
-     "shape": "[0,0,9216]",
-     "port_label": ""
+     "shape": "[0,0,9216]"
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.w1->dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|aligner.w1",
      "dst": "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,0,5120]",
-     "port_label": ""
+     "shape": "[0,0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower->dsv41_vision_tower@vision|aligner.w2:0",
      "src": "dsv41_vision_tower@vision|aligner.gelu__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|aligner.w2",
      "tensor": "",
-     "shape": "[0,0,5120]",
-     "port_label": ""
+     "shape": "[0,0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|newline_row__dsv41_vision_tower->dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|newline_row__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[1,5120]",
-     "port_label": ""
+     "shape": "[1,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|aligner.w2->dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|aligner.w2",
      "dst": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,0,5120]",
-     "port_label": "in_a"
+     "shape": "[0,0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower->dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower:1",
      "src": "dsv41_vision_tower@vision|newline_expand__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,1,5120]",
-     "port_label": "in_b"
+     "shape": "[0,1,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|start_row__dsv41_vision_tower->dsv41_vision_tower@vision|start_expand__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|start_row__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,5120]",
-     "port_label": ""
+     "shape": "[0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|end_row__dsv41_vision_tower->dsv41_vision_tower@vision|end_expand__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|end_row__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,5120]",
-     "port_label": ""
+     "shape": "[0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower->dsv41_vision_tower@vision|span_rows__dsv41_vision_tower:0",
      "src": "dsv41_vision_tower@vision|start_expand__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|span_rows__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,0,5120]",
-     "port_label": "in_a"
+     "shape": "[0,0,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower->dsv41_vision_tower@vision|span_rows__dsv41_vision_tower:1",
      "src": "dsv41_vision_tower@vision|newline_concat__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|span_rows__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,1,5120]",
-     "port_label": "in_b"
+     "shape": "[0,1,5120]"
     },
     {
      "id": "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower->dsv41_vision_tower@vision|span_rows__dsv41_vision_tower:2",
      "src": "dsv41_vision_tower@vision|end_expand__dsv41_vision_tower",
      "dst": "dsv41_vision_tower@vision|span_rows__dsv41_vision_tower",
      "tensor": "",
-     "shape": "[0,0,5120]",
-     "port_label": ""
+     "shape": "[0,0,5120]"
     }
    ],
    "template": "dsv41_vision_tower",

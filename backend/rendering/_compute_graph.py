@@ -27,6 +27,7 @@ from backend.inference.fusion_plans import FUSION_SCHEMES
 
 from ._consts import STYLE_BY_OP, STYLE_BY_ROLE
 from ._node_build import NodeBuilder, strip_transport_keys
+from . import _operands
 from ._shapes import _fmt_shape, _fmt_shape_factored, build_edges, dim_glossary
 
 
@@ -47,19 +48,13 @@ from ._shapes import _fmt_shape, _fmt_shape_factored, build_edges, dim_glossary
 # answers for the ops it absorbed) and stamped by `NodeBuilder` as
 # `hosts_views`.
 
-def _producer_id(ref: str, candidate_ids) -> str:
-    """An input ref is `<sid>` or `<sid>.<port>`; return the matching
-    candidate id (sids contain dots, so match against known ids)."""
-    if ref in candidate_ids:
-        return ref
-    head = ref.rsplit(".", 1)[0]
-    return head if head in candidate_ids else ref
-
-
-def _lifted_input_roles(fused: Dict[str, Any]) -> List[Optional[str]]:
-    """The roles a fused node's outer inputs play inside it: each outer
-    input takes the role an absorbed node (its `input_roles`, stamped by
-    `NodeBuilder` from the declaration) reads it in. Empty when none does."""
+def _lift_operand_roles(fused: Dict[str, Any]) -> None:
+    """Give each of a fused node's outer operands the part it plays inside
+    it: the part an absorbed member reads that producer as (the member's
+    own operand role, stamped by `NodeBuilder` from the declaration). A
+    kernel that ate the attention score plays the score's parts, so the
+    structure view still groups at the component and its incoming edges
+    still say q / k / v."""
     inner: Dict[str, Dict[str, Any]] = {}
 
     def walk(ns) -> None:
@@ -69,14 +64,23 @@ def _lifted_input_roles(fused: Dict[str, Any]) -> List[Optional[str]]:
             walk(n.get("children") or ())
 
     walk(fused.get("children") or ())
-    role_for_src: Dict[str, str] = {}
+    # Keyed by the TENSOR, which is a producer and one of its outputs: a
+    # fused rope hands the kernel its query on `q_out` and its keys on
+    # `k_out`, so keying by producer alone would give both operands one
+    # part.
+    role_for_tensor: Dict[tuple, str] = {}
     for n in inner.values():
-        roles = n.get("input_roles") or ()
-        for src, role in zip(n.get("inputs") or (), roles, strict=False):
-            if role and src not in inner:
-                role_for_src[str(src)] = role
-    lifted = [role_for_src.get(str(s)) for s in fused.get("inputs") or ()]
-    return lifted if any(lifted) else []
+        for operand in _operands.of(n):
+            role = operand.get("role")
+            if role and operand["producer"] not in inner:
+                role_for_tensor[(operand["producer"],
+                                 _operands.port_of(operand))] = role
+    lifted = []
+    for operand in _operands.of(fused):
+        role = role_for_tensor.get(
+            (operand["producer"], _operands.port_of(operand)))
+        lifted.append({**operand, "role": role} if role else operand)
+    _operands.set_(fused, lifted)
 
 
 def _absorb_view_ops(siblings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -99,10 +103,9 @@ def _absorb_view_ops(siblings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     by_id = {n["id"]: n for n in siblings}
     consumers: Dict[str, List[Dict[str, Any]]] = {n["id"]: [] for n in siblings}
     for n in siblings:
-        for inp in (n.get("inputs") or []):
-            pid = _producer_id(inp, ids)
-            if pid in consumers and pid != n["id"]:
-                consumers[pid].append(n)
+        for producer in _operands.producers(n):
+            if producer in consumers and producer != n["id"]:
+                consumers[producer].append(n)
 
     def is_view(n: Dict[str, Any]) -> bool:
         return is_view_name(n["op"])
@@ -130,34 +133,61 @@ def _absorb_view_ops(siblings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         host = by_id[hid]
         absorbed = {v["id"] for v in views}
         moved |= absorbed
-        # Rewire: drop host inputs that pointed at an absorbed view, add
-        # the absorbed views' external producers (the layout is now
-        # internal to the host). `inputs` and `input_ports` are parallel
-        # arrays (see _node_build.py:161-166) — must rebuild both in
-        # lockstep, otherwise port info on the absorbed view's source
-        # (e.g. `kv_a_proj_with_mqa.output_0`) gets dropped and the
-        # frontend `expandDst` can't route the cross-scope edge.
-        new_inputs: List[str] = []
-        new_ports: List[str] = []
-        seen_refs: set = set()
-        def _add(ref, port):
-            if ref not in seen_refs:
-                seen_refs.add(ref)
-                new_inputs.append(ref)
-                new_ports.append(port)
-        host_inputs = host.get("inputs") or []
-        host_ports = host.get("input_ports") or [""] * len(host_inputs)
-        for inp, port in zip(host_inputs, host_ports, strict=True):
-            if _producer_id(inp, ids) not in absorbed:
-                _add(inp, port)
+        # Rewire: drop the host's operands that read an absorbed view, and
+        # add the views' own external operands (that layout is now internal
+        # to the host). The host's own operands keep the part and the
+        # declared position they came with — position is the slot of the
+        # host's signature, never the index in this list.
+        #
+        # The producer the host now reads THROUGH a view it absorbed takes
+        # over the slot that view fed: the kernel reads it as its query
+        # whether or not a reshape sits in between. The one that does is
+        # the operand carrying the TENSOR the view re-indexes — a view that
+        # also reads metadata about it (`unpad`'s second operand says which
+        # of the padded rows are real) declares that operand's kind, and
+        # metadata plays no part in the host's signature. A view whose
+        # declaration leaves which is which unsaid (several tensors in, no
+        # kinds) hands the slot to none of them rather than guessing.
+        operands: List[Dict[str, Any]] = []
+        seen_producers: set = set()
+
+        def _add(operand: Dict[str, Any], slot: Optional[Dict[str, Any]],
+                 into: List[Dict[str, Any]] = operands,
+                 seen: set = seen_producers) -> None:
+            key = (operand["producer"], _operands.port_of(operand))
+            if key in seen:
+                return
+            seen.add(key)
+            merged = dict(operand)
+            if slot is not None:
+                # What it plays and where it sits are the HOST's signature
+                # now: the slot's, or — for an operand that takes over no
+                # slot — nothing.
+                merged.pop("role", None)
+                merged.pop("position", None)
+                merged.update({k: v for k, v in slot.items()
+                               if k in ("role", "position")})
+            into.append(merged)
+
+        slot_through: Dict[str, Dict[str, Any]] = {}
+        for operand in _operands.of(host):
+            producer = operand["producer"]
+            if producer in absorbed:
+                slot_through.setdefault(producer, operand)
+            else:
+                _add(operand, None)
         for v in views:
-            v_inputs = v.get("inputs") or []
-            v_ports = v.get("input_ports") or [""] * len(v_inputs)
-            for vinp, vport in zip(v_inputs, v_ports, strict=True):
-                if _producer_id(vinp, ids) not in absorbed:
-                    _add(vinp, vport)
-        host["inputs"] = new_inputs
-        host["input_ports"] = new_ports
+            external = [operand for operand in _operands.of(v)
+                        if operand["producer"] not in absorbed]
+            carriers = [(operand["producer"], _operands.port_of(operand))
+                        for operand in external
+                        if _operands.reads_tensor(operand)]
+            slot = slot_through.get(v["id"])
+            for operand in external:
+                key = (operand["producer"], _operands.port_of(operand))
+                takes = slot if (slot is not None and carriers == [key]) else {}
+                _add(operand, takes)
+        _operands.set_(host, operands)
         host["children"] = views + (host.get("children") or [])
         host["expandable"] = True
 
@@ -288,11 +318,11 @@ def _stamp_read_ports(nodes: List[Dict[str, Any]], shapes, full_shapes,
         for d in ds:
             uid = d.get("uid")
             if uid is not None:
-                for index, ref in enumerate(d.get("inputs") or ()):
-                    if ref in wanted and ref not in found:
+                for index, producer in enumerate(_operands.producers(d)):
+                    if producer in wanted and producer not in found:
                         shaped = port(uid, index)
                         if shaped:
-                            found[ref] = shaped
+                            found[producer] = shaped
             read(d.get("children") or ())
 
     collect(nodes)
@@ -302,10 +332,10 @@ def _stamp_read_ports(nodes: List[Dict[str, Any]], shapes, full_shapes,
             continue
         formals = {c["formal"]: c["id"] for c in d.get("children") or ()
                    if "formal" in c}
-        for index, ref in enumerate(d.get("inputs") or ()):
+        for index, producer in enumerate(_operands.producers(d)):
             inner = formals.get(index)
-            if ref in wanted and ref not in found and inner in found:
-                found[ref] = found[inner]
+            if producer in wanted and producer not in found and inner in found:
+                found[producer] = found[inner]
     for ref in stamped:
         for key, value in found.get(ref, {}).items():
             wanted[ref].setdefault(key, value)
@@ -574,13 +604,10 @@ def serialize_post_tree(post_tree, resolved_spec, *,
                     d["expandable"] = True
                     d["fused"] = d.get("op")  # mark: this compound IS a fused op
                     # A fused kernel that ate the attention score / apply
-                    # plays their parts: its outer inputs take the roles the
-                    # absorbed anchors gave them, so the structure view
-                    # still groups at the component.
-                    if not d.get("input_roles"):
-                        lifted = _lifted_input_roles(d)
-                        if lifted:
-                            d["input_roles"] = lifted
+                    # plays their parts, unless its own declaration already
+                    # names them.
+                    if not any(o.get("role") for o in _operands.of(d)):
+                        _lift_operand_roles(d)
                     # Parallel fusion: each child sibling produces ONE
                     # of the compound's output ports (sibling[i] →
                     # `output_<i>`). The annotation lets an outer-scope
@@ -647,8 +674,7 @@ def serialize_post_tree(post_tree, resolved_spec, *,
 
         def _collect(ds: List[Dict[str, Any]]) -> None:
             for d in ds:
-                for inp in (d.get("inputs") or ()):
-                    consumed.add(inp)
+                consumed.update(_operands.producers(d))
                 _collect(d.get("children") or ())
 
         _collect(children)
@@ -661,8 +687,7 @@ def serialize_post_tree(post_tree, resolved_spec, *,
                 "op": "input",
                 "label": "input",
                 "style": "io",
-                "inputs": [],
-                "input_ports": [],
+                _operands.KEY: [],
                 "_block_input": True,  # marker for the shape-stamp pass
                 # Which formal: the block_stack's `inputs[formal]` is the
                 # tensor bound to it, so an outer edge lands on this node
@@ -699,30 +724,24 @@ def serialize_post_tree(post_tree, resolved_spec, *,
         _collect(child_dicts)
 
         def rewrite(d: Dict[str, Any]) -> None:
-            inputs = list(d.get("inputs") or [])
-            ports = list(d.get("input_ports") or ([""] * len(inputs)))
-            if len(ports) < len(inputs):
-                ports = ports + [""] * (len(inputs) - len(ports))
-            new_inputs: List[str] = []
-            new_ports: List[str] = []
-            for inp, port in zip(inputs, ports, strict=False):
-                # The producer is the ref less the port the ref declares
-                # (`input_ports`), not less whatever follows its last dot:
-                # a parameter named `hc_norm.weight` is not port `weight`
-                # of a member named `hc_norm`.
-                pid_internal = (inp[:-len(port) - 1]
-                                if port and inp.endswith(f".{port}") else inp)
-                if pid_internal in internal:
-                    new_inputs.append(f"{sid}/{inp}")
-                    new_ports.append(port)
+            rewritten: List[Dict[str, Any]] = []
+            for operand in _operands.of(d):
+                # Which output the operand reads is its own field, so none
+                # of the three rewrites below has to take an id apart —
+                # and a parameter named `hc_norm.weight` can no longer be
+                # mistaken for port `weight` of a member `hc_norm`.
+                producer = operand["producer"]
+                if producer in internal:
+                    rewritten.append({**operand,
+                                      "producer": f"{sid}/{producer}"})
                     continue
-                pid_abs = _producer_id(inp, absorbed_to_port)
-                if pid_abs in absorbed_to_port:
-                    anchor_sid, anchor_port = absorbed_to_port[pid_abs]
-                    new_inputs.append(
-                        f"{anchor_sid}.{anchor_port}" if anchor_port
-                        else anchor_sid)
-                    new_ports.append(anchor_port)
+                if producer in absorbed_to_port:
+                    anchor_sid, anchor_port = absorbed_to_port[producer]
+                    rewritten.append({**operand, "producer": anchor_sid,
+                                      **({"port": anchor_port} if anchor_port
+                                         else {})})
+                    if not anchor_port:
+                        rewritten[-1].pop("port", None)
                     continue
                 # A copied pre-fusion member can name a COMPONENT wrapper as
                 # its producer. Building the full tree would drop that wrapper
@@ -730,24 +749,19 @@ def serialize_post_tree(post_tree, resolved_spec, *,
                 # ancestor; building only `matched` roots has no parent to do
                 # that. Ask the block's complete pre-tree which producer the
                 # unfused graph would show, so the fused copy does not dangle.
-                pid_pre = _producer_id(inp, pre_idx)
-                producer = pre_idx.get(pid_pre)
-                while (producer is not None
-                       and producer.parent is not None
-                       and producer.module_name is None
-                       and producer.provenance == "spec"
-                       and producer.children):
-                    producer = producer.parent
-                if producer is not None:
-                    visible = producer.aggregation_id
-                    if visible != pid_pre:
-                        new_inputs.append(visible + inp[len(pid_pre):])
-                        new_ports.append(port)
-                        continue
-                new_inputs.append(inp)
-                new_ports.append(port)
-            d["inputs"] = new_inputs
-            d["input_ports"] = new_ports
+                visible_of = pre_idx.get(producer)
+                while (visible_of is not None
+                       and visible_of.parent is not None
+                       and visible_of.module_name is None
+                       and visible_of.provenance == "spec"
+                       and visible_of.children):
+                    visible_of = visible_of.parent
+                if visible_of is not None and visible_of.aggregation_id != producer:
+                    rewritten.append({**operand,
+                                      "producer": visible_of.aggregation_id})
+                    continue
+                rewritten.append(operand)
+            _operands.set_(d, rewritten)
             d["id"] = f"{sid}/{d['id']}"
             for c in (d.get("children") or ()):
                 rewrite(c)
@@ -767,13 +781,12 @@ def serialize_post_tree(post_tree, resolved_spec, *,
         the duplicates: expand clicks resolve to the wrong node and edges
         route to a sibling block. Prefixing id AND inputs uniformly keeps
         every intra-block edge intact (both endpoints get the same
-        prefix) while making ids globally unique. Ports ride in the
-        parallel `input_ports` array, so prefixing the whole `inputs`
-        string is safe."""
+        prefix) while making ids globally unique. An operand names its
+        producer and its port separately, so prefixing the producer is
+        all there is to do."""
         def rewrite(d: Dict[str, Any]) -> None:
             d["id"] = f"{prefix}/{d['id']}"
-            if d.get("inputs"):
-                d["inputs"] = [f"{prefix}/{inp}" for inp in d["inputs"]]
+            _operands.rewrite_producers(d, lambda p: f"{prefix}/{p}")
             for c in (d.get("children") or ()):
                 rewrite(c)
         for d in dicts:
@@ -971,7 +984,7 @@ def serialize_post_tree(post_tree, resolved_spec, *,
     # boundary input each, read by name like any stage. Not an IR node — its
     # tensor is the one its readers' input ports carry (`_stamp_read_ports`).
     nodes.extend({"id": name, "op": "input", "label": name,
-                  "style": "io", "inputs": [], "input_ports": [],
+                  "style": "io", _operands.KEY: [],
                   "_model_input": True}
                  for name in program.walked_inputs)
     # What an encoder hands the language model (`Program.handoffs`): the
@@ -979,7 +992,7 @@ def serialize_post_tree(post_tree, resolved_spec, *,
     # at the boundary, as it receives a model input.
     nodes.extend({"id": handoff.name, "op": "input",
                   "label": f"{handoff.name} (from the {handoff.stack} encoder)",
-                  "style": "io", "inputs": [], "input_ports": [],
+                  "style": "io", _operands.KEY: [],
                   "_model_input": True}
                  for handoff in handed)
 
@@ -1006,8 +1019,10 @@ def serialize_post_tree(post_tree, resolved_spec, *,
 
     def _drawn_from_writers(d: Dict[str, Any],
                             writers: Dict[str, str]) -> None:
-        d["inputs"] = [writers.get(inp, inp) for inp in d.get("inputs") or ()]
-        d["input_ports"] = [""] * len(d["inputs"])
+        # Only the producer moves to the writer that appends the stream;
+        # which output it reads, and the part it plays, are the operand's
+        # and stay with it.
+        _operands.rewrite_producers(d, lambda producer: writers.get(producer, producer))
         for child in d.get("children") or ():
             _drawn_from_writers(child, writers)
 
@@ -1063,8 +1078,9 @@ def serialize_post_tree(post_tree, resolved_spec, *,
             "count": meta.count,
             "aux_kind": meta.aux_kind,
             "is_moe": _block_is_moe(roots),
-            "inputs": inp,
-            "input_ports": [""] * len(inp),  # backbone refs are main outputs
+            # A stack reads the backbone: main outputs, no declared part.
+            _operands.KEY: [_operands.make(ref, position=position)
+                            for position, ref in enumerate(inp)],
             "children": _namespace(
                 _prepend_block_input_nodes(
                     _absorb_view_ops(
@@ -1129,14 +1145,25 @@ def serialize_post_tree(post_tree, resolved_spec, *,
                                 for name in _through(entry.inputs)]
                 joined_readers.extend([*joins, d])
             if is_side_buffer(node.declaration):
-                d["inputs"] = []  # standalone source, off the backbone
-                d["input_ports"] = []
+                # standalone source, off the backbone
+                _operands.set_(d, [])
             else:
                 # An op that declares no input reads its sequential
-                # predecessor; one that declares inputs reads them.
-                d["inputs"] = (layer_inputs if attached
-                               else [backbone[-1]] if backbone else [])
-                d["input_ports"] = [""] * len(d["inputs"])
+                # predecessor; one that declares inputs reads them. Either
+                # way these are the spine's refs — main outputs, in the
+                # order the stage names them.
+                spine = (layer_inputs if attached
+                         else [backbone[-1]] if backbone else [])
+                # Replacing which node each operand reads does not change
+                # what it plays to this one: a part the declaration named
+                # for a slot (`_node_build` stamped it) rides along, keyed
+                # by that slot and not by where it lands in this list.
+                declared = {op["position"]: op.get("role")
+                            for op in _operands.of(d)} if attached else {}
+                _operands.set_(d, [
+                    _operands.make(ref, role=declared.get(position),
+                                   position=position)
+                    for position, ref in enumerate(spine)])
                 backbone.append(node.display_path)
             nodes.append(d)
         # else: spine entry with no matching node (skip)
@@ -1239,7 +1266,7 @@ def serialize_post_tree(post_tree, resolved_spec, *,
     for n in nodes:
         if n.get("op") != "block_stack":
             continue
-        producer = (n.get("inputs") or [None])[0]
+        producer = next(iter(_operands.producers(n)), None)
         residual_shape = (
             (by_id.get(producer) or {}).get("tensor_out")
             or n.get("tensor_out")
@@ -1268,27 +1295,23 @@ def serialize_post_tree(post_tree, resolved_spec, *,
     def _settle_refs(ns: List[Dict[str, Any]], scope: Dict[str, str]) -> None:
         for n in ns:
             names = {**endpoints, **group_scope.get(n["id"], scope)}
-            ins = n.get("inputs") or []
-            ports = list(n.get("input_ports") or [""] * len(ins))
-            ports += [""] * (len(ins) - len(ports))
-            settled = []
-            for ref, port in zip(ins, ports, strict=True):
-                suffix = f".{port}" if port and ref.endswith(f".{port}") else ""
-                base = ref[: len(ref) - len(suffix)]
-                if base not in all_ids:
-                    # A block's refs carry its namespace; the name after it
-                    # is the one the reader wrote.
-                    local = base.split("/", 1)[1] if base.startswith(
-                        "__block__") and "/" in base else base
-                    if local not in names:
-                        raise ValueError(
-                            f"{n['id']}: input {ref!r} names no node of the "
-                            f"graph and no stack, group, stream or model "
-                            f"input (endpoints: {sorted(names)!r})")
-                    base = names[local]
-                settled.append(base + suffix)
-            if ins:
-                n["inputs"] = settled
+
+            def settle(producer: str, reader: str = n["id"],
+                       names: Dict[str, str] = names) -> str:
+                if producer in all_ids:
+                    return producer
+                # A block's refs carry its namespace; the name after it
+                # is the one the reader wrote.
+                local = producer.split("/", 1)[1] if producer.startswith(
+                    "__block__") and "/" in producer else producer
+                if local not in names:
+                    raise ValueError(
+                        f"{reader}: input {producer!r} names no node of the "
+                        f"graph and no stack, group, stream or model "
+                        f"input (endpoints: {sorted(names)!r})")
+                return names[local]
+
+            _operands.rewrite_producers(n, settle)
             _settle_refs(n.get("children") or [],
                          group_scope.get(n["id"], scope))
 
@@ -1329,18 +1352,6 @@ def slice_pipeline_fragment(graph: Dict[str, Any], stage: Any
     placement = stage.placement
     program = placement.program
 
-    def producers(node: Dict[str, Any]) -> List[tuple]:
-        """`(producer id, port suffix)` per input: a port rides in the
-        parallel `input_ports`."""
-        ins = node.get("inputs") or []
-        ports = list(node.get("input_ports") or [""] * len(ins))
-        ports += [""] * (len(ins) - len(ports))
-        out = []
-        for ref, port in zip(ins, ports, strict=True):
-            suffix = f".{port}" if port and ref.endswith(f".{port}") else ""
-            out.append((ref[: len(ref) - len(suffix)], suffix))
-        return out
-
     total: Dict[str, int] = {}
     for template in program.blocks:
         label = f"__block__{template.meta.label}"
@@ -1365,14 +1376,14 @@ def slice_pipeline_fragment(graph: Dict[str, Any], stage: Any
             elif nid in placed:
                 if placed[nid]:
                     keep.add(nid)
-            elif any(ref in keep for ref, _ in producers(node)):
+            elif any(ref in keep for ref in _operands.producers(node)):
                 keep.add(nid)
         # A model input goes where it is read.
         for node in graph["nodes"]:
             if node.get("op") == "input" and any(
                     node["id"] == ref
                     for other in graph["nodes"] if other["id"] in keep
-                    for ref, _ in producers(other)):
+                    for ref in _operands.producers(other)):
                 keep.add(node["id"])
         return keep, held
 
@@ -1398,7 +1409,7 @@ def slice_pipeline_fragment(graph: Dict[str, Any], stage: Any
             recv[ref] = {
                 "id": f"recv/{ref}", "op": "recv",
                 "label": f"recv from stage {sender(ref, reader)}",
-                "style": "io", "inputs": [], "input_ports": [],
+                "style": "io", _operands.KEY: [],
                 **{key: source[key] for key in ("tensor_out", "tensor_out_full")
                    if key in source},
             }
@@ -1409,8 +1420,10 @@ def slice_pipeline_fragment(graph: Dict[str, Any], stage: Any
         if node["id"] not in keep:
             continue
         d = dict(node)
-        d["inputs"] = [arrived(ref, d["id"]) + suffix
-                       for ref, suffix in producers(d)]
+        # An input produced on an earlier stage is read from the `recv`
+        # that stands for it; the operand's port, part and position are
+        # the same tensor's and ride along.
+        _operands.rewrite_producers(d, lambda ref, reader=d["id"]: arrived(ref, reader))
         if d.get("op") == "block_stack" and held[d["id"]] != total[d["id"]]:
             d["count"] = held[d["id"]]
             d["label"] = d["label"].replace(

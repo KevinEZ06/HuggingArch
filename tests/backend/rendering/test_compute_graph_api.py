@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.api import app
+from backend.rendering import _operands as operands
 
 # -- the endpoint's answer, once per distinct request ----------------------
 #
@@ -94,7 +95,7 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         between passes and stripped once the edges are built; at TP=2 the
         graph also holds grafted comm nodes and fused expansions, which must
         be stripped the same."""
-        TRANSPORT_KEYS = ("port_labels", "output_kind", "identity_source")
+        TRANSPORT_KEYS = ("port_kinds", "output_kind", "identity_source")
         r = self._graph(tp_attention=2, tp_dense_ffn=2)
         self.assertEqual(r.status_code, 200, r.text[:300])
         found = []
@@ -128,12 +129,44 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         # The final norm may be replaced by the launch across the last
         # layer seam (`norm__seam@...`), so its node is the producer the
         # head names — not necessarily the spine's bare spelling.
-        norm_ids = {pid for pid in next(
-            n for n in top if n["id"] == "lm_head")["inputs"]
-            if pid in ids}
+        norm_ids = {pid for pid in operands.producers(next(
+            n for n in top if n["id"] == "lm_head")) if pid in ids}
         self.assertTrue(norm_ids, "lm_head names no top-level norm producer")
         norm = next(by_id[pid] for pid in norm_ids)
-        self.assertTrue(norm["inputs"], "norm has no backbone input edge")
+        self.assertTrue(operands.producers(norm),
+                        "norm has no backbone input edge")
+
+    @staticmethod
+    def _all_edges(data):
+        """Every edge of the graph, at every depth (a compound carries the
+        edges of its own scope in `child_edges`)."""
+        out = list(data["graph"].get("edges") or ())
+        for n in TestComputeGraphEndpoint._all_nodes(data):
+            out.extend(n.get("child_edges") or ())
+        return out
+
+    def test_an_edge_is_labelled_with_the_part_it_feeds(self):
+        """An incoming edge says what the operand IS to the reader — the
+        part the declaration names (`OpSpec.input_roles`: q, k, v, …) —
+        beside the shape it carries. Nothing derives a label from a shape
+        template: a dim name next to the shape says nothing about which
+        input the arrow feeds."""
+        from backend.arch.ops_base import INPUT_ROLE_VOCABULARY
+
+        data = self._graph(tp_attention=1, tp_dense_ffn=1).json()
+        edges = self._all_edges(data)
+        labelled = {e["port_label"] for e in edges if e.get("port_label")}
+        self.assertTrue(labelled, "no edge says what it feeds")
+        self.assertLessEqual(labelled, set(INPUT_ROLE_VOCABULARY),
+                             f"labels outside the declared vocabulary: {labelled}")
+        # Llama's attention kernel reads a query, keys and values, and each
+        # of its three incoming edges says which it is.
+        kernels = [n for n in self._all_nodes(data)
+                   if {op.get("role") for op in operands.of(n)}
+                   >= {"q", "k", "v"}]
+        self.assertTrue(kernels, "no node declares q / k / v operands")
+        into = {e["port_label"] for e in edges if e["dst"] == kernels[0]["id"]}
+        self.assertEqual(into, {"q", "k", "v"})
 
     def test_emits_top_level_edges_for_renderer(self):
         # dag.js consumes `graph.edges[]` as the authoritative root-edge
@@ -162,7 +195,7 @@ class TestComputeGraphEndpoint(unittest.TestCase):
                         if n["op"] == "block_stack")
         lm_head = next(n for n in data["graph"]["nodes"]
                        if n["id"] == "lm_head")
-        norm_id = next(pid for pid in lm_head["inputs"] if pid in ids)
+        norm_id = next(pid for pid in operands.producers(lm_head) if pid in ids)
         self.assertIn(("embed_tokens", block_id), edge_pairs)
         self.assertIn((block_id, norm_id), edge_pairs)
         self.assertIn((norm_id, "lm_head"), edge_pairs)
@@ -217,8 +250,9 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         # drawn name of that final norm can be its seam launch (`norm__seam…`)
         # when fusion replaced the model-level op.
         mtp = aux[0]
-        final_norm = next(n for n in top if n["id"] == "lm_head")["inputs"][0]
-        self.assertEqual([final_norm, "input_ids"], mtp["inputs"])
+        final_norm = operands.producers(
+            next(n for n in top if n["id"] == "lm_head"))[0]
+        self.assertEqual([final_norm, "input_ids"], operands.producers(mtp))
         bound = {c["formal"]: c["id"].rsplit("/", 1)[-1]
                  for c in mtp["children"] if "formal" in c}
         self.assertEqual({0: "x", 1: "input_ids"}, bound)
@@ -226,7 +260,7 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         # must be a node the top-level graph published, or the renderer draws
         # an arrow from nothing.
         top_ids = {n["id"] for n in top}
-        for pid in mtp["inputs"]:
+        for pid in operands.producers(mtp):
             self.assertIn(pid, top_ids)
 
     def test_tp1_has_fused_no_comm(self):
@@ -348,7 +382,7 @@ class TestComputeGraphEndpoint(unittest.TestCase):
             # all_reduce) — the connectivity we're protecting.
             add = next(c for c in comp["children"] if c["op"] == "add")
             self.assertEqual(
-                len(add.get("inputs") or []), 2,
+                len(operands.of(add)), 2,
                 "fused residual add lost an input",
             )
         self.assertTrue(checked_compound,
@@ -370,12 +404,11 @@ class TestComputeGraphEndpoint(unittest.TestCase):
 
         dangling = []
         for n in nodes:
-            ins = n.get("inputs") or []
-            ports = n.get("input_ports") or [""] * len(ins)
-            for i, r in enumerate(ins):
-                p = ports[i] if i < len(ports) else ""
-                if not resolvable(r, p):
-                    dangling.append((n["op"], n["id"].split("/")[-1], r.split("/")[-1]))
+            for operand in operands.of(n):
+                producer = operand["producer"]
+                if not resolvable(producer, operands.port_of(operand)):
+                    dangling.append((n["op"], n["id"].split("/")[-1],
+                                     producer.split("/")[-1]))
         self.assertEqual(dangling, [], f"dangling input refs: {dangling}")
 
     def test_no_dangling_refs_across_architectures(self):
@@ -474,40 +507,37 @@ class TestComputeGraphEndpoint(unittest.TestCase):
                 self.assertNotIn("head_merge", child_ops)
                 self.assertNotIn("head_split", child_ops)
 
-    def test_view_absorption_preserves_input_ports(self):
-        # `inputs` and `input_ports` are parallel arrays (see
-        # rendering/_node_build.py:161-166). When _absorb_view_ops
-        # rewrites a host's `inputs` to skip absorbed views and inline
-        # their producers, it must rewrite `input_ports` in lockstep.
-        # Otherwise port info on the absorbed view's source — e.g.
-        # `kv_a_proj_with_mqa.output_0` feeding `kv_latent_slice` which
-        # feeds `kv_a_layernorm` — gets silently downgraded to '',
-        # and the frontend's `expandDst` can't route the cross-scope
-        # edge to the right multi-output port.
+    def test_view_absorption_keeps_the_port_an_operand_reads(self):
+        # An operand names the producer and which of its outputs it reads
+        # (`rendering._operands`). When `_absorb_view_ops` rewrites a host
+        # to read the absorbed views' own producers, it moves the operands,
+        # so the port rides along. It used to rebuild two parallel arrays,
+        # and the port on the absorbed view's source — e.g.
+        # `kv_a_proj_with_mqa` port `output_0` feeding `kv_latent_slice`
+        # which feeds `kv_a_layernorm` — was silently downgraded to '',
+        # leaving the frontend's `expandDst` unable to route the
+        # cross-scope edge to the right multi-output port.
         data = self._graph(model_id="deepseek-ai/DeepSeek-V3",
                             tp_attention=8, tp_dense_ffn=8).json()
+        ports_published = {
+            n["id"]: set((n.get("tensor_outs") or {}).keys())
+            for n in self._all_nodes(data)}
         for n in self._all_nodes(data):
-            ports = n.get("input_ports")
-            self.assertIsNotNone(
-                ports,
-                f"node {n['id']!r} missing input_ports parallel array",
-            )
-            self.assertEqual(
-                len(ports), len(n["inputs"]),
-                f"node {n['id']!r}: input_ports length {len(ports)} != "
-                f"inputs length {len(n['inputs'])}",
-            )
-            # Each input ref ending in `.output_<N>` (multi-output port)
-            # must carry that port string in the parallel array — the
-            # core Bug-A invariant. `_absorb_view_ops` regressed this
-            # by rewriting `inputs` without `input_ports`.
-            for ref, port in zip(n["inputs"], ports, strict=True):
-                if "." in ref and ref.rsplit(".", 1)[-1].startswith("output_"):
-                    self.assertEqual(
-                        port, ref.rsplit(".", 1)[-1],
-                        f"node {n['id']!r}: input ref {ref!r} carries "
-                        f"port suffix but input_ports has {port!r}",
-                    )
+            self.assertIsInstance(n.get(operands.KEY), list,
+                                  f"node {n['id']!r} says nothing about what it reads")
+            for operand in operands.of(n):
+                self.assertIn("producer", operand, f"{n['id']}: {operand!r}")
+                port = operands.port_of(operand)
+                if not port:
+                    continue
+                # A port an operand reads is one its producer publishes —
+                # the invariant the dropped port broke.
+                published = ports_published.get(operand["producer"])
+                if published:
+                    self.assertIn(
+                        port, published,
+                        f"node {n['id']!r} reads port {port!r} of "
+                        f"{operand['producer']!r}, which publishes {sorted(published)}")
         # And concretely: the kv_a_layernorm consumes
         # kv_a_proj_with_mqa.output_0 after kv_latent_slice absorption.
         kv_a_ln = next(
@@ -516,12 +546,49 @@ class TestComputeGraphEndpoint(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(kv_a_ln, "kv_a_layernorm missing from DSv3 graph")
-        self.assertEqual(len(kv_a_ln["inputs"]), 1)
+        self.assertEqual(len(operands.of(kv_a_ln)), 1)
+        (read,) = operands.of(kv_a_ln)
         self.assertEqual(
-            kv_a_ln["input_ports"], ["output_0"],
-            f"kv_a_layernorm must carry the kv_a_proj_with_mqa.output_0 "
-            f"port through view absorption; got {kv_a_ln['input_ports']!r}",
+            (read["producer"].rsplit(".", 1)[-1], operands.port_of(read)),
+            ("kv_a_proj_with_mqa", "output_0"),
+            f"kv_a_layernorm must read kv_a_proj_with_mqa port output_0 "
+            f"through view absorption; got {read!r}",
         )
+
+    def test_an_operand_says_what_its_reader_declared_for_that_slot(self):
+        """Second route onto the stamp: take the drawn operands and ask the
+        registry what the node's op declares at that position. The parts
+        (q / k / select / routing …) and the kinds (a `mask` operand is
+        metadata about a tensor, not the tensor) must be the declaration's,
+        since the renderer is only projecting it. A node that absorbed
+        something is excluded: its operands' answers come from the
+        absorption rule, which is what `test_compute_graph_absorption.py`
+        pins."""
+        import backend.arch.ops_registry  # noqa: F401
+        from backend.arch.ops_base import OP_REGISTRY
+
+        data = self._graph(model_id="deepseek-ai/DeepSeek-V3",
+                           tp_attention=8, tp_dense_ffn=8).json()
+        checked = {"role": 0, "kind": 0}
+        for n in self._all_nodes(data):
+            spec = OP_REGISTRY.get(n["op"])
+            if spec is None or n.get("children"):
+                continue
+            for operand in operands.of(n):
+                at = operand["position"]
+                for field, declared in (
+                        ("role", spec.input_roles), ("kind", spec.input_kinds)):
+                    says = declared[at] if at < len(declared) else None
+                    says = None if says in (None, "activation") else says
+                    self.assertEqual(
+                        operand.get(field), says,
+                        f"{n['id']}: operand {at} {field} is "
+                        f"{operand.get(field)!r}, {n['op']} declares {says!r}")
+                    checked[field] += says is not None
+        # The route is only a route if the graph exercises it: DSv3 reads
+        # keys and values against a query, and its router gathers by a mask.
+        self.assertGreater(checked["role"], 0, "no operand played a declared part")
+        self.assertGreater(checked["kind"], 0, "no operand carried a declared kind")
 
     def test_broadcast_absorbed_into_concat(self):
         # DSv3 MLA: the k_pe head-broadcast (GQA-MQA KV expansion) is
@@ -553,12 +620,13 @@ class TestComputeGraphEndpoint(unittest.TestCase):
         # At least the block stack + inner components.
         self.assertGreaterEqual(len(compounds), 2)
 
-    def test_node_inputs_are_id_lists(self):
+    def test_every_operand_names_a_producer(self):
         data = self._graph(tp_attention=8, tp_dense_ffn=8).json()
         for n in self._all_nodes(data):
-            self.assertIsInstance(n["inputs"], list)
-            for pid in n["inputs"]:
-                self.assertIsInstance(pid, str)
+            self.assertIsInstance(n[operands.KEY], list)
+            for operand in operands.of(n):
+                self.assertIsInstance(operand["producer"], str)
+                self.assertIsInstance(operands.port_of(operand), str)
 
     def test_missing_model_is_400(self):
         r = compute_graph(model_id="")
@@ -1094,10 +1162,9 @@ class TestEveryRefNamesItsProducer(unittest.TestCase):
             for fused in gated:
                 ports = {}
                 for child in fused["children"]:
-                    for ref in child.get("inputs") or ():
-                        base, _, port = ref.rpartition(".")
-                        if base in merged:
-                            ports[child["op"]] = port
+                    for operand in operands.of(child):
+                        if operand["producer"] in merged:
+                            ports[child["op"]] = operands.port_of(operand)
                 with self.subTest(model=model, node=fused["id"]):
                     self.assertEqual(ports, {"silu": "output_0",
                                              "mul": "output_1"})
@@ -1122,12 +1189,12 @@ class TestEveryRefNamesItsProducer(unittest.TestCase):
         self.assertGreater(len(stacks), 1)
         readers = [n for n in self._flat(graph["nodes"])
                    if n["id"].startswith("hc_head")
-                   and any(ref in stacks for ref in n.get("inputs") or ())]
+                   and any(ref in stacks for ref in operands.producers(n))]
         self.assertTrue(readers)
         for n in readers:
             self.assertEqual(
-                [ref for ref in n["inputs"] if ref in stacks], [stacks[-1]],
-                n["id"])
+                [ref for ref in operands.producers(n) if ref in stacks],
+                [stacks[-1]], n["id"])
 
     def test_a_later_stage_receives_what_an_earlier_one_sent(self):
         graph = self._graph("meta-llama/Llama-3.2-3B", pp=2, pp_rank=1)
@@ -1135,9 +1202,8 @@ class TestEveryRefNamesItsProducer(unittest.TestCase):
         self.assertEqual([n["label"] for n in recv], ["recv from stage 0"])
         ids = {n["id"] for n in graph["nodes"]}
         for n in graph["nodes"]:
-            for ref in n.get("inputs") or ():
-                self.assertIn(ref.rsplit(".", 1)[0] if ref not in ids else ref,
-                              ids, n["id"])
+            for producer in operands.producers(n):
+                self.assertIn(producer, ids, n["id"])
 
 
 class TestAFusedModelLevelSpanReadsItsInputs(unittest.TestCase):
@@ -1154,7 +1220,7 @@ class TestAFusedModelLevelSpanReadsItsInputs(unittest.TestCase):
         kernel = [n for n in nodes if n.get("op") == "hc_silu"
                   and n["id"].startswith(prefix)]
         self.assertEqual(len(kernel), 1, [n["id"] for n in kernel])
-        self.assertEqual(kernel[0]["inputs"],
+        self.assertEqual(operands.producers(kernel[0]),
                          [prefix + "input_mix_weight_down"])
         for n in nodes:
-            self.assertNotIn(prefix + "mix_scale", n.get("inputs") or ())
+            self.assertNotIn(prefix + "mix_scale", operands.producers(n))

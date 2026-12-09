@@ -409,6 +409,7 @@ class TestJoin:
         drawn, and the graph renders (every edge has a shape)."""
         from backend.inference.framework_bindings import get_binding
         from backend.inference.pipeline import analyze
+        from backend.rendering import _operands as operands
         from backend.rendering._compute_graph import serialize_post_tree
         from backend.rendering.kv_marks import KVMarks
 
@@ -431,8 +432,8 @@ class TestJoin:
         # The projector's rows arrive at the boundary, drawn as an input the
         # merge reads, not as the encoder's node.
         assert by_id["projector"]["op"] == "input"
-        assert by_id["projector"]["inputs"] == []
-        assert "projector" in by_id["merge"]["inputs"]
+        assert operands.producers(by_id["projector"]) == []
+        assert "projector" in operands.producers(by_id["merge"])
 
 
 class TestMismatch:

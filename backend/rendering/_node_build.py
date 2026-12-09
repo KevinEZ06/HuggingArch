@@ -40,6 +40,7 @@ from backend.arch.ops import (
 from backend.arch.schema.custom_ops import CustomOpSpec
 from backend.arch.spec_tree import iter_tree
 from backend.inference.fusion_plans import FUSION_SCHEMES
+from . import _operands
 from ._shapes import apply_report_fields, dim_glossary
 
 
@@ -86,7 +87,6 @@ def declaration_card(declared: Any, op_name: str = "") -> Optional[dict]:
     return {
         "identity": identity,
         "sigma": sigma,
-        "roles": tuple(spec.input_roles),
         "view": bool(spec.is_view_op),
     }
 
@@ -207,19 +207,13 @@ class NodeBuilder:
         # Use the IR's resolved input refs — structured (spec_id, port)
         # tuples with wrapper-input aliases walked up to their caller-
         # side source (block-scope `hc_attn_fn` for an inner `fn` ref,
-        # etc.). Emit two parallel fields:
-        #   inputs       — list of fully-qualified strings, `<spec_id>`
-        #                   for main outputs and `<spec_id>.<port>` for
-        #                   secondary ports. Kept as the legacy API the
-        #                   absorber + frontend `inputs[]` traversal +
-        #                   diagrams.py read.
-        #   input_ports  — parallel list of port strings ("" for main
-        #                   output). Frontend `expandDst` consults this
-        #                   to route cross-scope edges to the SPECIFIC
-        #                   inner consumer when the producer has
-        #                   multiple secondary outputs (e.g. `hc_pre`'s
-        #                   `.post` vs `.comb` feeding hc_combine's
-        #                   `post_exp` vs `comb_exp`).
+        # etc.). Each becomes one operand (`_operands`): the producer it
+        # reads, which of that producer's outputs (`port` — the frontend's
+        # `expandDst` routes a cross-scope edge by it when the producer
+        # publishes several, `hc_pre`'s `.post` vs `.comb` feeding
+        # hc_combine's `post_exp` vs `comb_exp`), the part it plays to
+        # this reader (`role`, stamped below from the declaration) and the
+        # position it holds in the declared signature.
         if ir.inputs_obj:
             # src=None entries are unresolved refs — typically a block-input
             # alias (e.g. `pre_norm` block's `inputs: [x]` referenced by
@@ -227,20 +221,22 @@ class NodeBuilder:
             # Emit `external_sid` so build_edges can match against the
             # virtual input pseudo-nodes prepended by builders.py for each
             # block.inputs entry. Mirrors `resolved_inputs` @property.
-            node_inputs = []
-            input_ports = []
-            for ref in ir.inputs_obj:
+            # An unresolved ref is skipped, and the operands after it keep
+            # the position they were declared at — the declared position is
+            # the enumeration index, not the index among what survives.
+            operands = []
+            for position, ref in enumerate(ir.inputs_obj):
                 # A read across a layer seam is drawn from the formal it
                 # enters through (`InputRef.crosses`), not its tensor key.
                 base = (ref.src.aggregation_id if ref.src is not None
                         else ref.crosses or ref.external_sid)
                 if not base:
                     continue
-                node_inputs.append(f"{base}.{ref.port}" if ref.port else base)
-                input_ports.append(ref.port)
+                operands.append(_operands.make(base, ref.port,
+                                               position=position))
         else:
-            node_inputs = list(ir.inputs)
-            input_ports = [""] * len(node_inputs)
+            operands = [_operands.make(name, position=position)
+                        for position, name in enumerate(ir.inputs)]
         n: dict = {
             "id": ir.aggregation_id,  # wire id — `{template}|{display_path}`
             # for block-internal nodes, bare display_path at model root.
@@ -252,8 +248,7 @@ class NodeBuilder:
             "role": ir.role,
             "tensor_name": ir.name,
             "style": style,
-            "inputs": node_inputs,
-            "input_ports": input_ports,
+            _operands.KEY: operands,
             "declaration": declaration_card(
                 None if is_comp else ir.declaration, op_name),
         }
@@ -271,18 +266,38 @@ class NodeBuilder:
                 n["op_formula"] = local_formula or op_spec.formula
             if op_spec and op_spec.description:
                 n["op_description"] = op_spec.description
+            # The part each operand plays (q / k / v / probs …), from the
+            # declaration, at the position the operand was declared at:
+            # what makes the node an anchor of the structure view, and
+            # what labels its incoming edge in the graphs
+            # (`_shapes._port_label`). `input_roles` is an `OpView`
+            # member, so a spec-scoped custom op declaring roles answers
+            # here exactly as a registered primitive does. The role rides
+            # ON the operand, so every later rewrite carries it along.
+            if op_spec is not None and op_spec.input_roles:
+                declared = op_spec.input_roles
+                for operand in n[_operands.KEY]:
+                    at = operand["position"]
+                    if at < len(declared) and declared[at]:
+                        operand["role"] = declared[at]
             if isinstance(op_spec, OpSpec):
-                # The parts its operands play (q / k / v / probs …): what
-                # makes the node an anchor of the structure view, which
-                # reads it here.
-                if op_spec.input_roles:
-                    n["input_roles"] = list(op_spec.input_roles)
                 # Edge semantics and absorption read these off the dict
                 # node later (the renderer-dict is what _shapes and the
                 # absorption pass see), so the declaration's answers are
                 # projected here, once.
                 if op_spec.output_kind != "activation":
                     n["output_kind"] = op_spec.output_kind
+                # What the reader declares it expects ON each operand
+                # (`input_kinds`): a mask / state / cache operand is
+                # something ABOUT the tensor — the rows an `unpad` keeps —
+                # and one the declaration leaves at `activation` is the
+                # tensor. Absorption reads it to tell which operand of a
+                # view it swallows takes over the slot that view fed.
+                for operand in n[_operands.KEY]:
+                    at = operand["position"]
+                    if (at < len(op_spec.input_kinds)
+                            and op_spec.input_kinds[at] != "activation"):
+                        operand["kind"] = op_spec.input_kinds[at]
                 # A collective draws as one, whatever the op table says:
                 # the declaration is the fact, and it overrides the style
                 # set from `style_by_op` above.
@@ -296,9 +311,6 @@ class NodeBuilder:
                 # folding it dropped its FLOPs from the rendered graph.
                 if op_spec.is_identity_source():
                     n["identity_source"] = True
-                labels = _port_labels(op_spec)
-                if labels:
-                    n["port_labels"] = labels
             # Whether this kernel runs an adjacent view in its own
             # prologue/epilogue (the compute graph's view absorption reads
             # it): a fused kernel answers for the ops it absorbed.
@@ -333,10 +345,17 @@ class NodeBuilder:
 
         # A sibling whose stored tensor it reads (siblings at one `module:`
         # address) is drawn as an input, as a parameter it is handed is.
+        # Reading a sibling's stored tensor is an operand the op does not
+        # declare: it holds the position after the declared ones (the
+        # declared count, not the length of what survived — an unresolved
+        # ref is skipped above and would otherwise make the two collide)
+        # and plays no named part.
+        undeclared = len(ir.inputs_obj or ir.inputs)
         for sibling in (ir.parent.children if ir.parent else ()):
             if ir.tied_to_uid == sibling.uid:
-                n["inputs"].append(sibling.aggregation_id)
-                n["input_ports"].append("")
+                n[_operands.KEY].append(_operands.make(
+                    sibling.aggregation_id, position=undeclared))
+                undeclared += 1
 
         # Detail string: linear shows "W:in→out", norm/etc. shows
         # "dim=N", activations show fn name, others fall back to
@@ -475,8 +494,8 @@ class NodeBuilder:
 
 def strip_transport_keys(nodes: List[Dict[str, Any]]) -> None:
     """End the ride of the declaration's answers that LATER passes read off
-    the renderer dict: `_shapes.build_edges` reads `port_labels`,
-    `output_kind` and `port_kinds`, the absorption passes read
+    the renderer dict: `_shapes.build_edges` reads `output_kind` and
+    `port_kinds`, the absorption passes read
     `identity_source` and `hosts_views`. They travel on
     the node dict through the rewrites the compute graph applies (namespacing,
     fused expansion), which a side table keyed by node id would not survive —
@@ -484,7 +503,6 @@ def strip_transport_keys(nodes: List[Dict[str, Any]]) -> None:
     once its edges are built, so the API payloads carry none of them.
     """
     for n in nodes:
-        n.pop("port_labels", None)
         n.pop("output_kind", None)
         n.pop("port_kinds", None)
         n.pop("identity_source", None)
@@ -493,36 +511,15 @@ def strip_transport_keys(nodes: List[Dict[str, Any]]) -> None:
             strip_transport_keys(n["children"])
 
 
-def _port_labels(op_spec: OpSpec):
-    """What the declaration says about the roles of `op_spec`'s inputs, in
-    the form `_shapes._port_label` decides with at edge time: the per-input
-    template's last dim name for a multi-template `shape_in` (a list indexed
-    by input position — `attention_score`'s two operands), or the one
-    name for a flat template (a str). A flat template's name labels an edge
-    only when the node keeps more than one visible input, and that count is
-    the edge builder's to take — after absorption has folded parameter
-    inputs away — so it is not decided here. None for compound ops (no
-    shape_in). B and S are the engine-supplied batch/sequence; the last dim
-    is the role."""
-    si = op_spec.shape_in
-    if not si:
-        return None
-    if isinstance(si[0], (list, tuple)):
-        return [tmpl[-1] if tmpl else "" for tmpl in si]
-    return si[-1]
-
-
 def _redirect_refs(nodes: List[dict], old_id: str, new_id: str) -> None:
-    """Rewrite every `inputs[i] == old_id` to `new_id` across `nodes` and
-    their descendants, in place. Used after module absorption drops a
-    node whose id was folded into its wrapper: siblings that consumed the
-    dropped node must now consume the wrapper. `input_ports` ride the
-    parallel array and are unchanged (the absorbed node's main output →
-    the wrapper's main output)."""
+    """Rewrite every operand reading `old_id` to read `new_id` across
+    `nodes` and their descendants, in place. Used after module absorption
+    drops a node whose id was folded into its wrapper: siblings that
+    consumed the dropped node must now consume the wrapper. The operand's
+    port, role and position ride along (the absorbed node's main output
+    becomes the wrapper's main output)."""
     for n in nodes:
-        ins = n.get("inputs")
-        if ins:
-            n["inputs"] = [new_id if r == old_id else r for r in ins]
+        _operands.rewrite_producers(n, lambda p: new_id if p == old_id else p)
         if n.get("children"):
             _redirect_refs(n["children"], old_id, new_id)
 
@@ -571,10 +568,10 @@ def _absorb_param_siblings(siblings: List[dict]) -> List[dict]:
     consumer_count: Dict[str, int] = {}
     consumer_of: Dict[str, str] = {}
     for n in siblings:
-        for inp in (n.get("inputs") or []):
-            if inp in ids:
-                consumer_count[inp] = consumer_count.get(inp, 0) + 1
-                consumer_of[inp] = n["id"]
+        for producer in _operands.producers(n):
+            if producer in ids:
+                consumer_count[producer] = consumer_count.get(producer, 0) + 1
+                consumer_of[producer] = n["id"]
     param_to_consumer: Dict[str, str] = {}
     param_payload: Dict[str, dict] = {}
     for n in siblings:
@@ -586,7 +583,7 @@ def _absorb_param_siblings(siblings: List[dict]) -> List[dict]:
         param_to_consumer[pid] = consumer_of[pid]
         # Snapshot the fields that actually matter for the consumer's
         # weight display. The full node dict carries renderer details
-        # (style / op / inputs / …) that are irrelevant once absorbed.
+        # (style / op / operands / …) that are irrelevant once absorbed.
         payload: Dict[str, Any] = {
             "id": pid,
             "label": n.get("label") or n.get("tensor_name") or pid,
@@ -614,21 +611,13 @@ def _absorb_param_siblings(siblings: List[dict]) -> List[dict]:
     # shows the summary on the wrapper, and the expanded view shows
     # weights on each real inner consumer.
     by_id = {n["id"]: n for n in siblings}
-    # Each absorbed entry records the input position(s) it occupied, counted
-    # in the consumer's inputs BEFORE any folding, so a reader of `inputs`
-    # (the structure view reads operand roles by position) can still tell
-    # which position each remaining input sits at.
-    declared = {cid: list(by_id[cid].get("inputs") or [])
-                for cid in set(param_to_consumer.values())}
+    # Dropping an operand takes its port, role and declared position with
+    # it, so the operands that remain still answer for themselves and no
+    # reader has to reconstruct where the folded parameter sat.
     for pid, cid in param_to_consumer.items():
         consumer = by_id[cid]
-        consumer.setdefault("absorbed_params", []).append({
-            **param_payload[pid],
-            "input_positions": [i for i, inp in enumerate(declared[cid]) if inp == pid],
-        })
-        consumer["inputs"] = [
-            inp for inp in (consumer.get("inputs") or []) if inp != pid
-        ]
+        consumer.setdefault("absorbed_params", []).append(param_payload[pid])
+        _operands.drop_producer(consumer, pid)
         if consumer.get("children"):
             _forward_param_into_children(
                 consumer["children"], pid, param_payload[pid],
@@ -647,10 +636,7 @@ def _forward_param_into_children(
     in multi-level component nesting still get the weight on display.
     """
     for child in children:
-        if param_id in (child.get("inputs") or []):
+        if _operands.drop_producer(child, param_id):
             child.setdefault("absorbed_params", []).append(payload)
-            child["inputs"] = [
-                inp for inp in child["inputs"] if inp != param_id
-            ]
         if child.get("children"):
             _forward_param_into_children(child["children"], param_id, payload)

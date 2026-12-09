@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from backend.inference.declaration_groups import declaration_key, declaration_terms
 from backend.inference.intensity import arithmetic_intensity, intensity_formula
+from backend.rendering import _operands as operands
 from backend.rendering.kv_marks import merge_kv
 
 @dataclass
@@ -166,8 +167,7 @@ def fold_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
             "count": total,
             "aux_kind": first.get("aux_kind"),
             "is_moe": any(m.get("is_moe") for m in members),
-            "inputs": list(first.get("inputs") or []),
-            "input_ports": list(first.get("input_ports") or []),
+            operands.KEY: [dict(op) for op in operands.of(first)],
             "children": members,
             "expandable": True,
             "derived_groups": {"declaration": decl, "histogram": hist,
@@ -199,12 +199,12 @@ def fold_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
             continue
         if index in replace_at:
             node = replace_at[index]
-            node["inputs"] = [outside(r) for r in node["inputs"]]
+            operands.rewrite_producers(node, outside)
             out_nodes.append(node)
             continue
-        refs = [outside(r) for r in node.get("inputs") or []]
-        if refs != list(node.get("inputs") or []):
-            node = {**node, "inputs": refs}
+        folded = operands.mapped_producers(node, outside)
+        if folded != operands.of(node):
+            node = {**node, operands.KEY: folded}
         out_nodes.append(node)
 
     # Root edges: between two groups of one fold they move inside it; one end

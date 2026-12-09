@@ -1204,6 +1204,12 @@ register_op(OpSpec("unpad",
     shape_in=(("items", "rows", "width"), ("items", "valid", "patch_width")),
     shape_out=("items", "valid", "width"),
     shape_kind="explicit",
+    # The second operand is not a tensor this op computes on: it is a
+    # selection OVER the first — which of the padded rows are real. Saying
+    # so is what lets a reader tell the tensor a view re-indexes from the
+    # metadata about it (compute-graph absorption hands the slot this view
+    # fed to the operand that carries the tensor).
+    input_kinds=("activation", "mask"),
     input_rank_is_exact=True,
     input_contract=_unpad_contract,
     formula="y[m] = x[m, valid(m)]   (the rows the processor did not pad)",

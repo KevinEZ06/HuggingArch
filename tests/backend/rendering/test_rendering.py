@@ -69,7 +69,7 @@ class TestTransportKeysStayInside(unittest.TestCase):
     payload embeds carries none of them, on a dense model and on a MoE model
     with bare parameters to absorb."""
 
-    TRANSPORT_KEYS = ("port_labels", "output_kind", "identity_source")
+    TRANSPORT_KEYS = ("port_kinds", "output_kind", "identity_source")
 
     def test_block_graph_carries_no_transport_keys(self):
         TRANSPORT_KEYS = self.TRANSPORT_KEYS

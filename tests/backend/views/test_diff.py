@@ -28,16 +28,17 @@ from backend.views.diff import (
     OUTPUT, SAME_SLOT, Alignment, DiffRefused, Entry, GraphDiff,
 )
 from backend.rendering._node_build import declaration_card
-from tests.backend.views import declared_roles
+from backend.rendering import _operands as operands
+from tests.stamped_nodes import declared_operands, declared_roles
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 # --- hand-built graphs --------------------------------------------------------
 
 def _n(nid, op, inputs=(), flops=0, params=0, **kw):
-    return {"id": nid, "op": op, "tensor_name": nid, "inputs": list(inputs),
+    return {"id": nid, "op": op, "tensor_name": nid,
             "flops": flops, "params": params, "weight_bytes": 2 * params,
-            **declared_roles(op), **kw}
+            **declared_operands(op, inputs), **declared_roles(op), **kw}
 
 
 def _entry(key, nodes, *, custom_ops=None, outputs=()):
@@ -133,11 +134,21 @@ def test_refuses_a_leaf_with_no_declaration():
         _entry("a", nodes)
 
 
-def test_refuses_inputs_folded_without_positions():
+def test_a_folded_input_keeps_the_operand_keys_it_pairs_by():
+    """Each operand carries the position it was declared at, so an operand
+    with no declared role keeps the key the diff pairs it by even where a
+    parameter was folded out from in front of it."""
     nodes = _attn()
-    nodes[5] = dict(nodes[5], absorbed_params=[{"id": "p"}])
-    with pytest.raises(DiffRefused, match="folded"):
-        _entry("a", nodes)
+    folded = dict(nodes[5])
+    q, k = operands.producers(folded)
+    # A parameter at the op's FIRST declared position: what it reads after
+    # the fold is `q, k`, but their declared positions are 1 and 2.
+    folded.update(declared_operands(folded["op"], ["p", q, k]))
+    folded["absorbed_params"] = [{"id": "p"}]
+    assert operands.drop_producer(folded, "p")
+    assert [op["position"] for op in operands.of(folded)] == [1, 2]
+    nodes[5] = folded
+    assert _entry("a", nodes).ins[folded["id"]] == {"k": q, "select": k}
 
 
 def test_refuses_a_formula_that_does_not_read_back():
@@ -626,7 +637,11 @@ def test_a_custom_op_core_pairs_through_its_declaration(loader):
     gd = GraphDiff.of([a, b])
     assert all(row[0] == row[1] for row in gd.classes)
     payload = gd.to_dict()
-    assert payload["grouping"] == BY_LAYER and payload["skeleton_boxes"] == []
+    # The custom op declares its operands' roles, so the component groups
+    # into L1 boxes exactly as a registered score's does.
+    assert payload["grouping"] == BY_BOX
+    assert [b["id"] for b in payload["skeleton_boxes"]] == [
+        "input", "q+k+v", "q", "k", "v", "core", "output", "other"]
     rec = next(c for c in payload["classes"] if a.nodes[c["members"][0]]["op"] == "gla_simple_recurrence")
     assert [b["basis"] for b in rec["basis"]] == [ANCHOR] and "because" in rec
     renamed = _renamed(b, "r_")
@@ -655,7 +670,7 @@ def _renamed(e: Entry, prefix: str) -> Entry:
         m = dict(n)
         m["id"] = ids[n["id"]] if top else f"{prefix}child{next(fresh)}"
         m["label"] = m["tensor_name"] = m["id"]
-        m["inputs"] = [ids.get(i, i) for i in n.get("inputs") or []]
+        operands.rewrite_producers(m, lambda producer: ids.get(producer, producer))
         declaration = n.get("declaration") or {}
         if isinstance(declaration.get("identity"), str):
             m["op"] = ops.setdefault(n["op"], f"{prefix}op{len(ops)}")
@@ -721,7 +736,9 @@ def test_the_diff_reads_no_component_op_or_node_names():
         "view", "partition", "src", "dst", "port", "owners", "from", "into", "class",
         "chain", "sums", "group", "present", "delta", "regrouped", "output_kind",
         # declaration-card keys
-        "identity", "sigma", "roles",
+        "identity", "sigma",
+        # what a node reads: one operand each (`rendering._operands`)
+        "operands", "producer", "role", "position",
         # CustomOpSpec.layout_family's closed vocabulary
         "geometry",
         # id prefixes

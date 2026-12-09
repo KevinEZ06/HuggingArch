@@ -99,12 +99,12 @@ export function compactFusedSubgraph(
   }
   for (const ch of children) {
     if (!ch.id) continue;
-    (ch.inputs || []).forEach((inp, i) => {
-      const port = (ch.input_ports || [])[i];
-      const producer = port && inp.endsWith(`.${port}`) ? inp.slice(0, -(port.length + 1)) : inp;
-      if (!producer || ids.has(producer)) return;
-      push(addExt(producer), ch.id!);
-    });
+    for (const operand of ch.operands || []) {
+      // The operand names its producer; which of its outputs it reads is
+      // the operand's own field, so nothing here takes an id apart.
+      if (ids.has(operand.producer)) continue;
+      push(addExt(operand.producer), ch.id!);
+    }
   }
   return { nodes, edges };
 }

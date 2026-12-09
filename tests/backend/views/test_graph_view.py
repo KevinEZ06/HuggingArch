@@ -4,7 +4,8 @@ from __future__ import annotations
 import pytest
 
 from backend.views.abstraction import Sums, abstract
-from tests.backend.views import declared_roles
+from backend.rendering import _operands as operands
+from tests.stamped_nodes import declared_operands, declared_roles
 from backend.views.graph_view import (
     diff_of_graphs, diff_representative_blocks, entry_from_graph,
     l1_of_nodes,
@@ -12,9 +13,9 @@ from backend.views.graph_view import (
 
 
 def _n(nid, op, inputs=(), flops=0, params=0, **kw):
-    return {"id": nid, "op": op, "tensor_name": nid, "inputs": list(inputs),
+    return {"id": nid, "op": op, "tensor_name": nid,
             "flops": flops, "params": params, "weight_bytes": 2 * params,
-            **declared_roles(op), **kw}
+            **declared_operands(op, inputs), **declared_roles(op), **kw}
 
 
 def _attn():
@@ -201,33 +202,38 @@ def test_stamp_l1_covers_the_component_not_the_block():
 
 def test_stamp_l1_groups_a_fused_attention_without_cost_fields():
     """The serving graph has no per-op FLOPs; L1 still boxes q / k+v / core."""
-    from backend.rendering._compute_graph import _lifted_input_roles
+    from backend.rendering._compute_graph import _lift_operand_roles
     from backend.views.graph_view import stamp_l1
     flash = {
         "id": "flash", "op": "flash_attention", "style": "fused",
-        "fused": "flash_attention", "inputs": ["q", "k", "v"],
+        "fused": "flash_attention",
+        **declared_operands("flash_attention", ["q", "k", "v"], roles=()),
         "children": [
-            {"id": "score", "op": "attention_score", "inputs": ["q", "k"],
+            {"id": "score", "op": "attention_score",
+             **declared_operands("attention_score", ["q", "k"]),
              **declared_roles("attention_score")},
-            {"id": "sm", "op": "softmax", "inputs": ["score"]},
-            {"id": "apply", "op": "attention_apply", "inputs": ["sm", "v"],
+            {"id": "sm", "op": "softmax",
+             **declared_operands("softmax", ["score"])},
+            {"id": "apply", "op": "attention_apply",
+             **declared_operands("attention_apply", ["sm", "v"]),
              **declared_roles("attention_apply")},
         ],
     }
-    # The renderer gives the fused kernel the parts its absorbed anchors
-    # play, where it builds the fused node.
-    flash["input_roles"] = _lifted_input_roles(flash)
-    assert flash["input_roles"] == ["q", "k", "v"]
+    # The renderer gives the fused kernel's operands the parts its
+    # absorbed anchors read them as, where it builds the fused node.
+    _lift_operand_roles(flash)
+    assert [op.get("role") for op in operands.of(flash)] == ["q", "k", "v"]
     attn = {
         "id": "self_attn", "op": "mla_attention",
         "children": [
             {"id": "x", "op": "input"},
-            {"id": "q", "op": "linear", "inputs": ["x"]},
-            {"id": "kv", "op": "linear", "inputs": ["x"]},
-            {"id": "k", "op": "slice", "inputs": ["kv"]},
-            {"id": "v", "op": "slice", "inputs": ["kv"]},
+            {"id": "q", "op": "linear", **declared_operands("linear", ["x"])},
+            {"id": "kv", "op": "linear", **declared_operands("linear", ["x"])},
+            {"id": "k", "op": "slice", **declared_operands("slice", ["kv"])},
+            {"id": "v", "op": "slice", **declared_operands("slice", ["kv"])},
             flash,
-            {"id": "o", "op": "linear", "inputs": ["flash"]},
+            {"id": "o", "op": "linear",
+             **declared_operands("linear", ["flash"])},
         ],
     }
     stamp_l1([attn])
@@ -242,13 +248,18 @@ def test_stamp_l1_does_not_group_a_layer_around_its_moe_component():
     decoder layer around it is not grouped as if it were one component."""
     from backend.views.graph_view import stamp_l1
     mlp = {
-        "id": "mlp", "op": "moe_ffn", "inputs": ["norm"],
+        "id": "mlp", "op": "moe_ffn",
+        **declared_operands("moe_ffn", ["norm"]),
         "children": [
-            {"id": "gate", "op": "linear", "inputs": ["norm"]},
-            {"id": "permute", "op": "permute", "inputs": ["norm", "gate"],
+            {"id": "gate", "op": "linear",
+             **declared_operands("linear", ["norm"])},
+            {"id": "permute", "op": "permute",
+             **declared_operands("permute", ["norm", "gate"]),
              **declared_roles("permute")},
-            {"id": "experts", "op": "swiglu_ffn", "inputs": ["permute"]},
-            {"id": "combine", "op": "combine", "inputs": ["experts", "gate"],
+            {"id": "experts", "op": "swiglu_ffn",
+             **declared_operands("swiglu_ffn", ["permute"])},
+            {"id": "combine", "op": "combine",
+             **declared_operands("combine", ["experts", "gate"]),
              **declared_roles("combine")},
         ],
     }
@@ -256,13 +267,14 @@ def test_stamp_l1_does_not_group_a_layer_around_its_moe_component():
         "id": "layer", "op": "decoder_layer",
         "children": [
             {"id": "x", "op": "input"},
-            {"id": "norm", "op": "rmsnorm", "inputs": ["x"]},
+            {"id": "norm", "op": "rmsnorm",
+             **declared_operands("rmsnorm", ["x"])},
             mlp,
-            {"id": "out", "op": "add", "inputs": ["x", "mlp"]},
+            {"id": "out", "op": "add", **declared_operands("add", ["x", "mlp"])},
         ],
     }
     stamp_l1([layer])
-    assert "input_roles" not in mlp
+    assert not any(op.get("role") for op in operands.of(mlp))
     assert "l1" not in layer
     assert mlp["l1"]["available"] is True, mlp["l1"].get("reason")
 

@@ -4,7 +4,7 @@
 // reasons are all computed server-side over the same nodes the detailed (L2)
 // graph shows, so the two views can never disagree on a number.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BlockElkDag, DagLegend, ENTRY_PALETTE, ScopeL1Context, textHtml, type BlockNode, type BlockEdge, type CompareRow, type InnerL1Mode, type KVMark } from "./BlockDag";
+import { BlockElkDag, DagLegend, ENTRY_PALETTE, ScopeL1Context, textHtml, type BlockNode, type BlockEdge, type CompareRow, type InnerL1Mode, type KVMark, type Operand } from "./BlockDag";
 import { DataTable, tbl, type ColumnDef } from "../DataTable";
 import { formatCount, formatGiB, formatNumber, formatSI, escapeHtml } from "../format";
 
@@ -63,7 +63,7 @@ function contents(members: BlockNode[]): string {
   const ordered: BlockNode[] = [];
   while (ordered.length < members.length) {
     const ready = members.filter((n) => !placed.has(n.id)
-      && (n.inputs || []).every((i) => !ids.has(i) || placed.has(i)));
+      && (n.operands || []).every((o) => !ids.has(o.producer) || placed.has(o.producer)));
     const next = ready.length ? ready : members.filter((n) => !placed.has(n.id));
     next.forEach((n) => { placed.add(n.id); ordered.push(n); });
   }
@@ -155,20 +155,17 @@ export function l1Graph(nodes: BlockNode[], edges: BlockEdge[], l1: L1Data, scop
   // What a box's members read from outside the component: the box lists it
   // as its own input, so an outer edge lands on the box that reads it (and,
   // opened, on the member) rather than on whichever boxes nothing feeds.
-  const outside = new Map<string, { inputs: string[]; ports: string[] }>();
+  const outside = new Map<string, Operand[]>();
   for (const n of nodes) {
     const b = boxOf(n.id);
     if (!b) continue;
-    (n.inputs || []).forEach((i, k) => {
-      const port = (n.input_ports || [])[k] || "";
-      const bare = port && i.endsWith(`.${port}`) ? i.slice(0, -(port.length + 1)) : i;
-      if (boxOf(bare)) return;
-      if (!outside.has(b)) outside.set(b, { inputs: [], ports: [] });
-      const o = outside.get(b)!;
-      if (o.inputs.includes(i)) return;
-      o.inputs.push(i);
-      o.ports.push(port);
-    });
+    for (const operand of n.operands || []) {
+      if (boxOf(operand.producer)) continue;
+      const read = outside.get(b) || [];
+      if (!outside.has(b)) outside.set(b, read);
+      if (read.some((o) => o.producer === operand.producer && (o.port || "") === (operand.port || ""))) continue;
+      read.push(operand);
+    }
   }
   const boxes = [...l1.boxes].sort((x, y) => x.rank - y.rank);
   const boxNodes: BlockNode[] = boxes.map((b) => {
@@ -178,25 +175,18 @@ export function l1Graph(nodes: BlockNode[], edges: BlockEdge[], l1: L1Data, scop
     // the score for K and the apply for V, not just the box's first node);
     // a member read from outside the box answers to its own id as the port.
     // Nested members are rewired too (an opened member may read another box
-    // from inside), and a ported input `<producer>.<port>` is looked up by its
-    // bare producer (the backend's parallel `input_ports`).
-    const rewire = (n: BlockNode): BlockNode => {
-      const inputs: string[] = [];
-      const ports: string[] = [];
-      (n.inputs || []).forEach((i, k) => {
-        const port = (n.input_ports || [])[k] || "";
-        const bare = port && i.endsWith(`.${port}`) ? i.slice(0, -(port.length + 1)) : i;
-        const other = boxOf(bare);
-        if (other && other !== b.id) {
-          inputs.push(`l1:${scopeId}:${other}`);
-          ports.push(member(bare));
-        } else {
-          inputs.push(i);
-          ports.push(port);
-        }
-      });
-      return { ...n, inputs, input_ports: ports, children: n.children?.map(rewire) };
-    };
+    // from inside). An operand names its producer, so looking the box up
+    // takes no string apart.
+    const rewire = (n: BlockNode): BlockNode => ({
+      ...n,
+      operands: (n.operands || []).map((operand) => {
+        const other = boxOf(operand.producer);
+        return other && other !== b.id
+          ? { ...operand, producer: `l1:${scopeId}:${other}`, port: member(operand.producer) }
+          : operand;
+      }),
+      children: n.children?.map(rewire),
+    });
     const children = b.members.map((m) => byId.get(m)).filter((n): n is BlockNode => !!n)
       .map((n) => ({
         ...rewire(n),
@@ -214,8 +204,10 @@ export function l1Graph(nodes: BlockNode[], edges: BlockEdge[], l1: L1Data, scop
       expandable: !leaf && children.length > 0,
       children: leaf ? undefined : children,
       child_edges: inner.get(b.id) || [],
-      inputs: [...(feeds.get(b.id) || []), ...(outside.get(b.id)?.inputs || [])],
-      input_ports: [...[...(feeds.get(b.id) || [])].map(() => ""), ...(outside.get(b.id)?.ports || [])],
+      operands: [
+        ...[...(feeds.get(b.id) || [])].map((producer) => ({ producer })),
+        ...(outside.get(b.id) || []),
+      ],
       kv: b.kv ?? undefined,
     } as BlockNode;
   });
@@ -644,7 +636,7 @@ export function diffGraph(gd: GraphDiffData, rows: DiffRow[]): { nodes: BlockNod
     const node: BlockNode = {
       id: `dc:${c.id}`, label: classLabel(c), op: ops.join(" | "),
       style: changed ? "diff-changed" : own.length === n ? (c.view ? "view" : "diff-shared") : tone(own),
-      inputs: [], input_ports: [],
+      operands: [],
     };
     if (!changed) {
       Object.assign(node, { detail: first.detail, tensor_in: first.tensor_in, tensor_out: first.tensor_out,
@@ -714,13 +706,13 @@ export function diffGraph(gd: GraphDiffData, rows: DiffRow[]): { nodes: BlockNod
     if (hs === hd) {
       if (!childEdges.has(hs)) childEdges.set(hs, []);
       childEdges.get(hs)!.push({ ...edge, src: `dc:${e.src}`, dst: `dc:${e.dst}` });
-      d.inputs!.push(`dc:${e.src}`);
-      d.input_ports!.push("");
+      d.operands!.push({ producer: `dc:${e.src}` });
       continue;
     }
     readOutside.add(e.src);
-    d.inputs!.push(hs);
-    d.input_ports!.push(`dc:${e.src}`);
+    // Read from the holder of the class, which answers to that class as its
+    // port: opened, the edge routes on to the member that produces it.
+    d.operands!.push({ producer: hs, port: `dc:${e.src}` });
     const key = `dc:${e.src}->${hd}`;
     const had = root.get(key);
     if (!had) root.set(key, { ...edge, id: `d:${key}`, src: hs, dst: hd, via: `dc:${e.src}` });
@@ -755,7 +747,7 @@ export function diffGraph(gd: GraphDiffData, rows: DiffRow[]): { nodes: BlockNod
       ].join("<br/>"),
       children: p.classes.map((c) => drawn.get(c)!),
       child_edges: childEdges.get(`dp:${p.id}`) || [],
-      inputs: [],
+      operands: [],
     };
   };
   const paths = new Map((gd.paths || []).map((p) => [p.id, pathNode(p)]));
@@ -788,7 +780,7 @@ export function diffGraph(gd: GraphDiffData, rows: DiffRow[]): { nodes: BlockNod
       subtitle: `shared · ${b.classes.length} node${b.classes.length === 1 ? "" : "s"}${changed ? ` · ${changed} differ` : ""}`,
       detail: b.chain.join(" → ") || undefined, expandable: true, partition: b.partition,
       compare: kvRows.length > MAX_ROWS ? undefined : kvRows,
-      children: kids, child_edges: childEdges.get(`db:${b.id}`) || [], inputs: [],
+      children: kids, child_edges: childEdges.get(`db:${b.id}`) || [], operands: [],
     });
   }
   // An "alternatives into one port" group is a note, not a container: its
@@ -805,7 +797,7 @@ export function diffGraph(gd: GraphDiffData, rows: DiffRow[]): { nodes: BlockNod
       label: `${g.paths.length} alternatives → ${into.slice(0, 3).join(", ")}${into.length > 3 ? ` +${into.length - 3}` : ""}`,
       style: "diff-partial",
       hoverHtml: textHtml(`paths of different entries that flow into the same port: ${into.join(", ")}`),
-      inputs: [],
+      operands: [],
     });
     const hd = g.into.length ? holder(g.into[0].class) : undefined;
     if (hd) {

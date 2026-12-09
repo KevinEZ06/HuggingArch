@@ -135,6 +135,7 @@ from backend.inference.phase_formulas import (
     enrich_module_breakdown,
 )
 from backend.inference.module_rows import physical_module_rows, served_rows
+from backend.rendering import _operands as operands
 from backend.rendering.builders import build_block_graph_data
 from backend.rendering._compute_graph import serialize_post_tree
 from backend.rendering.kv_marks import KVMarks
@@ -1616,9 +1617,8 @@ def _strip_serving_node(node: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     return {
         **node,
         "id": _strip_scope(node.get("id"), prefix),
-        "inputs": [
-            _strip_scope(ref, prefix) for ref in node.get("inputs") or []
-        ],
+        operands.KEY: operands.mapped_producers(
+            node, lambda producer: _strip_scope(producer, prefix)),
         "children": [
             _strip_serving_node(child, prefix)
             for child in node.get("children") or []
@@ -1714,15 +1714,14 @@ def _unwrap_isolated_serving_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
         }
         edges = [dict(edge) for edge in body.get("child_edges") or []]
         for node in nodes:
-            for index, ref in enumerate(node.get("inputs") or []):
-                src = _strip_scope(ref, prefix)
+            for index, operand in enumerate(operands.of(node)):
+                src = _strip_scope(operand["producer"], prefix)
                 if src not in input_ids:
                     continue
                 source = next((
                     candidate for candidate in inputs
                     if _strip_scope(candidate.get("id"), prefix) == src
                 ), None)
-                ports = node.get("input_ports") or []
                 edges.append({
                     "id": (
                         f"{src}->{_strip_scope(node.get('id'), prefix)}:{index}"
@@ -1731,7 +1730,10 @@ def _unwrap_isolated_serving_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
                     "dst": _strip_scope(node.get("id"), prefix),
                     "tensor": "",
                     "shape": (source or {}).get("tensor_out", ""),
-                    "port_label": ports[index] if index < len(ports) else "",
+                    # What the reader calls this input — the part the
+                    # operand plays, exactly as `_shapes.build_edges`
+                    # labels an edge it draws itself.
+                    "port_label": operand.get("role") or "",
                 })
     else:
         # A leaf component has no wrapper to unwrap; keep its direct nodes.

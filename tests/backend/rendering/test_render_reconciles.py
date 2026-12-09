@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from backend.rendering import _operands as operands
 from backend.arch.eval.transforms import analyze_isolated
 from backend.arch.eval.precision import AS_SHIPPED
 from tests.snapshots import bench_call
@@ -91,10 +92,11 @@ def test_no_rendered_input_points_at_a_missing_node():
             walk(entry.get("nodes", []), nodes)
             ids = {n["id"] for n in nodes}
             for n in nodes:
-                for ref in n.get("inputs") or []:
-                    if ref in ids or any(ref.startswith(i + ".") for i in ids):
+                for producer in operands.producers(n):
+                    if producer in ids:
                         continue
-                    dangling.append(f"{name}:{tmpl}:{n['id']} <- {ref}")
+                    dangling.append(
+                        f"{name}:{tmpl}:{n['id']} <- {producer}")
     assert not dangling, "\n".join(dangling[:20])
 
 

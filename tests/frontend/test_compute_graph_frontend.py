@@ -26,6 +26,11 @@ _LINK = ("/inference.html#model=deepseek-ai%2FDeepSeek-V3&gpu=B200&ep=8&dp_attn=
          "&framework=vllm&selection=latest")
 
 
+def _producers(node: dict) -> list:
+    """The node each operand of `node` reads (`rendering._operands`)."""
+    return [o["producer"] for o in node.get("operands") or []]
+
+
 def _graph(name: str) -> dict:
     return json.loads((_FIXTURES / f"compute_graph_{name}_decode.json").read_text())
 
@@ -386,11 +391,12 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
     # the producer's NAME is not what this test is about, and a literal
     # one is a name no node carries once the fusion matches.
     top_ids = {n["id"] for n in graph["nodes"]}
-    final_norm = next(n for n in graph["nodes"] if n["id"] == "lm_head")["inputs"][0]
-    assert mtp["inputs"] == [final_norm, "input_ids"]
+    final_norm = _producers(
+        next(n for n in graph["nodes"] if n["id"] == "lm_head"))[0]
+    assert _producers(mtp) == [final_norm, "input_ids"]
     # Each outer input is a node the graph actually published, so the edges
     # below land on something rather than dangling.
-    assert set(mtp["inputs"]) <= top_ids, (mtp["inputs"], sorted(top_ids))
+    assert set(_producers(mtp)) <= top_ids, (_producers(mtp), sorted(top_ids))
 
     opened = set()
     reads = []   # (outer producer, member) of each opened component
@@ -407,11 +413,11 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
                 nested.extend(f'{e["src"]}->{e["dst"]}' for e in n.get("child_edges") or []
                               if e.get("via") and e["via"] != e["src"])
                 for c in n["children"]:
-                    ports = c.get("input_ports") or []
-                    for k, ref in enumerate(c.get("inputs") or []):
-                        port = ports[k] if k < len(ports) else ""
-                        bare = ref[:-len(port) - 1] if port and ref.endswith("." + port) else ref
-                        bare = bare if bare in inside else holder.get(bare, bare)
+                    for producer in _producers(c):
+                        # An operand names its producer; a read of a node
+                        # nested in a closed sibling lands on the sibling.
+                        bare = (producer if producer in inside
+                                else holder.get(producer, producer))
                         if bare not in inside:
                             reads.append((bare, c["id"]))
             _open(s, n)

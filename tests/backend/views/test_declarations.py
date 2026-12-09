@@ -21,6 +21,7 @@ from backend.rendering._compute_graph import serialize_post_tree
 from backend.rendering.kv_marks import KVMarks
 from backend.inference import declaration_groups
 from backend.inference.declaration_groups import declaration_terms
+from backend.rendering import _operands as operands
 from backend.views import declarations
 from tests.backend.arch.test_prefix_streams import _resolved
 from tests.snapshots import resolve_snapshot, snapshot_config
@@ -200,9 +201,10 @@ def test_the_graph_folds_each_run_of_a_declaration(growing):
         {"visible": 1, "layers": 1, "layer_indices": [1]},
         {"visible": 2, "layers": 1, "layer_indices": [2]}]
     # The boxes chain in layer order.
-    assert early["inputs"] == ["__block__first"]
-    assert top["__block__start[Sar=3]"]["inputs"] == ["__declaration__1:2@1"]
-    assert late["inputs"] == ["__block__start[Sar=3]"]
+    assert operands.producers(early) == ["__block__first"]
+    assert operands.producers(top["__block__start[Sar=3]"]) == [
+        "__declaration__1:2@1"]
+    assert operands.producers(late) == ["__block__start[Sar=3]"]
     assert [(e["src"], e["dst"]) for e in late["child_edges"]] == [
         ("__block__plain[Sar=4]", "__block__plain[Sar=5]")]
     # Every root edge joins two top-level nodes; every top-level input names
@@ -211,7 +213,7 @@ def test_the_graph_folds_each_run_of_a_declaration(growing):
         assert edge["src"] in top and edge["dst"] in top, edge
         assert edge["id"].startswith(f"{edge['src']}->{edge['dst']}:")
     for node in folded["nodes"]:
-        for ref in node.get("inputs") or []:
+        for ref in operands.producers(node):
             assert ref in top, (node["id"], ref)
     # The groups inside a fold are the boxes the engine drew.
     unfolded = {n["id"]: n for n in graph["nodes"]}

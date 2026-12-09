@@ -16,16 +16,17 @@ import pytest
 import yaml
 
 from backend.views.abstraction import Sums, abstract
-from tests.backend.views import declared_roles
+from backend.rendering import _operands as operands
+from tests.stamped_nodes import declared_operands, declared_roles
 from backend.arch.eval.precision import AS_SHIPPED
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 def _n(nid, op, inputs=(), flops=0, params=0, **kw):
-    return {"id": nid, "op": op, "inputs": list(inputs), "flops": flops,
+    return {"id": nid, "op": op, "flops": flops,
             "params": params, "weight_bytes": 2 * params,
-            **declared_roles(op), **kw}
+            **declared_operands(op, inputs), **declared_roles(op), **kw}
 
 
 def _attn(shared_kv=False):
@@ -90,8 +91,8 @@ def test_a_fused_wrapper_lifts_inner_anchor_roles():
     the inner q, k, v roles so L1 can still group the component."""
     flash = {
         "id": "flash", "op": "flash_attention", "style": "fused",
-        "inputs": ["q_proj", "k", "v"],
-        "input_roles": ["q", "k", "v"],
+        **declared_operands("flash_attention", ["q_proj", "k", "v"],
+                            roles=("q", "k", "v")),
         "flops": 7, "params": 0, "weight_bytes": 0,
     }
     nodes = [
@@ -128,20 +129,17 @@ def _fused_mla():
     """What a serving framework runs for MLA: q_a and kv_a merged into one
     GEMM with two output ports, and the q/k rope fused into one kernel that
     reads Q's split heads and hands back `q_out` and `k_out`."""
-    def ported(nid, op, refs, **kw):
-        return _n(nid, op, [r if not p else f"{r}.{p}" for r, p in refs],
-                  input_ports=[p for _r, p in refs], **kw)
     nodes = [
         _n("x", "input"),
         _n("qkv_a", "merged_column_parallel_linear", ["x"], 6, 3, flops_law="6"),
-        ported("q_a_norm", "rmsnorm", [("qkv_a", "output_1")]),
+        _n("q_a_norm", "rmsnorm", [("qkv_a", "output_1")]),
         _n("q_b", "linear", ["q_a_norm"], 4, 2, flops_law="4"),
-        ported("kv_a_norm", "rmsnorm", [("qkv_a", "output_0")]),
+        _n("kv_a_norm", "rmsnorm", [("qkv_a", "output_0")]),
         _n("kv_b", "linear", ["kv_a_norm"], 4, 2, flops_law="4"),
         _n("v", "slice", ["kv_b"]),
-        ported("rope", "fused_qk_rope", [("q_b", ""), ("qkv_a", "output_0")]),
-        ported("q", "concat", [("rope", "q_out"), ("q_b", "")]),
-        ported("k", "concat", [("kv_b", ""), ("rope", "k_out")]),
+        _n("rope", "fused_qk_rope", [("q_b", ""), ("qkv_a", "output_0")]),
+        _n("q", "concat", [("rope", "q_out"), ("q_b", "")]),
+        _n("k", "concat", [("kv_b", ""), ("rope", "k_out")]),
         _n("score", "attention_score", ["q", "k"], 3, flops_law="3"),
         _n("apply", "attention_apply", ["score", "v"], 3, flops_law="3"),
         _n("o_proj", "linear", ["apply"], 10, 5, flops_law="10"),
@@ -214,8 +212,13 @@ def test_refuses_when_boxes_do_not_add_up():
 
 def test_refuses_two_independent_cores():
     a, _ = _attn()
-    b = [dict(n, id=f"b.{n['id']}", inputs=[f"b.{i}" if i != "x" else "x" for i in n["inputs"]])
-         for n in a if n["op"] != "input"]
+    def renamed(n):
+        copy = dict(n, id=f"b.{n['id']}")
+        operands.rewrite_producers(
+            copy, lambda producer: producer if producer == "x" else f"b.{producer}")
+        return copy
+
+    b = [renamed(n) for n in a if n["op"] != "input"]
     nodes = a + b
     tot = Sums(*(sum(n[k] for n in nodes) for k in ("flops", "params", "weight_bytes")))
     v = abstract(nodes, tot)
@@ -230,12 +233,16 @@ def test_an_unreadable_formula_declines_the_view_not_the_module():
     assert v.totals == tot
 
 
-def test_refuses_an_anchor_whose_inputs_were_folded():
+def test_an_anchor_whose_parameter_was_folded_still_reads_its_roles():
+    """A fold leaves the view intact: the renderer drops the parameter's
+    position from `input_roles` too, so the roles still line up with the
+    inputs the node shows."""
     nodes, tot = _attn()
     nodes = [dict(n, absorbed_params=[{"id": "p", "params": 0}]) if n["id"] == "score" else n
              for n in nodes]
     v = abstract(nodes, tot)
-    assert not v.available and "folded" in v.reason
+    assert v.available, v.reason
+    assert {b.id for b in v.boxes} >= {"q", "k"}
 
 
 # --- architectural facts on real components --------------------------------
@@ -315,28 +322,29 @@ def test_folded_parameters_keep_operand_positions():
     assert {"q", "k", "v", "decay"} <= reached
 
 
-def test_ports_skip_the_positions_folded_parameters_held():
-    from backend.views.abstraction import _ports
-    node = {"inputs": ["x", "dt", "b", "c"],
-            "absorbed_params": [{"id": "A", "input_positions": [2]},
-                                {"id": "D", "input_positions": [5]},
-                                {"id": "dt_bias", "input_positions": [6]}]}
-    assert _ports(node, {}) == [(0, "x"), (1, "dt"), (3, "b"), (4, "c")]
-    assert _ports({"inputs": ["x"], "absorbed_params": [{"id": "A"}]}, {}) is None
+def test_a_fold_takes_the_operands_part_and_position_with_it():
+    """`mamba2_scan`'s per-head parameters sit at 2, 5 and 6, between its
+    operands. Each operand carries its own part, port and declared
+    position, so dropping three of them cannot move the others' answers."""
+    node = declared_operands(
+        "mamba2_scan", ["x", ("dt", "post"), "A", "b", "c", "D", "dt_bias"])
+    for pid in ("A", "D", "dt_bias"):
+        assert operands.drop_producer(node, pid)
+    assert [(op["producer"], operands.port_of(op), op.get("role"),
+             op["position"]) for op in operands.of(node)] == [
+        ("x", "", "v", 0), ("dt", "post", "decay", 1),
+        ("b", "", "k", 3), ("c", "", "q", 4)]
 
 
 # --- stays a view ------------------------------------------------------------
 
-#: Attention components whose core op declares no operand roles yet (linear
-#: attention / state-space). Removing one from here means it gained roles.
-ANCHORLESS_ATTENTION = {
-    # core is a spec-declared custom op (`gla_simple_recurrence`), not a
-    # registry op, so it has no OpSpec to carry roles
-    "gla_qknorm_partial_rope_sigmoid_gated_attention",
-}
-
-
-def test_every_attention_component_has_an_anchor_or_is_listed():
+#: Attention components no REGISTERED op of which declares operand roles.
+def test_every_attention_component_has_an_anchor():
+    """An attention component whose graph contains no op declaring what its
+    operands play has no anchor for the L1 view to group around. A role is
+    declared either by the registry or, for an op the component defines
+    itself, by its own `custom_ops` entry — the scan asks both, so there is
+    no list of components allowed to answer neither."""
     import backend.arch.ops_registry  # noqa: F401
     from backend.arch.ops_base import OP_REGISTRY
 
@@ -357,9 +365,12 @@ def test_every_attention_component_has_an_anchor_or_is_listed():
         if doc.get("role") != "attention":
             continue
         ops = ops_in(doc.get("graph") or {}, set())
-        if not any(OP_REGISTRY[o].input_roles for o in ops if o in OP_REGISTRY):
+        scoped = doc.get("custom_ops") or {}
+        if not any((OP_REGISTRY[o].input_roles if o in OP_REGISTRY
+                    else (scoped.get(o) or {}).get("input_roles"))
+                   for o in ops):
             anchorless.add(pathlib.Path(f).stem)
-    assert anchorless == ANCHORLESS_ATTENTION
+    assert not anchorless, sorted(anchorless)
 
 
 def test_nothing_upstream_imports_the_views():
@@ -384,11 +395,11 @@ def test_the_view_reads_no_component_or_node_names():
         "attention", "experts", "recurrence",            # core kinds (from roles)
         "input", "core", "output", "other",              # box ids / the input pseudo-op
         "flops", "params", "weight_bytes",               # summed keys
-        "id", "op", "inputs", "input_ports", "absorbed_params", "input_positions", "flops_symbolic",
+        "id", "op", "operands", "producer", "port", "role", "position",
+        "absorbed_params", "flops_symbolic",
         "children",
         "flops_law",
         "flops_is_law",
-        "input_roles",
         "members", "ops", "available", "reason", "boxes", "node_box", "totals",
         "other_merges", "label", "rank", "", "kv",
         "Output", "Core",                                # display names of the fixed boxes

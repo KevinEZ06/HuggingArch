@@ -14,6 +14,12 @@ import { tipHandlers } from "../Tip";
 // state, cache — draws in its kind's style, `EDGE_STYLE`). `tone` marks an
 // edge only some compared entries have: it draws dashed in that entry's colour
 // (`ENTRY_PALETTE`).
+/** One input of a node: which producer it reads, which of that producer's
+ *  outputs, what part it plays to this reader, and the position it holds in
+ *  the declared signature. One object, not parallel arrays: a rewrite moves
+ *  or drops operands, so no field can end up answering for its neighbour. */
+export type Operand = { producer: string; port?: string; role?: string; position?: number };
+
 export type BlockEdge = {
   src?: string; dst?: string; id?: string; src_port?: string; via?: string;
   tensor?: string; shape?: string; port_label?: string; kind?: string; tone?: number;
@@ -256,8 +262,14 @@ export type BlockNode = {
   params_values?: string;
   absorbed_params?: AbsorbedParam[];
   children?: BlockNode[];
-  inputs?: string[];
-  input_ports?: string[];
+  /** What the node reads — one object per operand, as the backend states it
+   *  (`backend/rendering/_operands.py`): the producer, which of its outputs
+   *  (`port`), the part the operand plays to this reader (`role`) and the
+   *  position it holds in the reader's declared signature. A graph this
+   *  page synthesizes (the L1 boxes, the diff's classes) has no declared
+   *  signature: it states the producer, and `port` as the endpoint inside
+   *  the box the edge routes on to once opened (`expandDst`). */
+  operands?: Operand[];
   output_port?: string;
   // A block's own input node: the position of the block_stack's `inputs`
   // entry bound to it.
@@ -563,9 +575,9 @@ export function BlockElkDag({ nodes, edges, legend = true, fit = false }: {
     (function markOrphans(scope: BlockNode[]) {
       const idSet = new Set(scope.map((n) => n.id));
       const consumed = new Set<string>();
-      for (const n of scope) for (const inp of n.inputs || []) {
-        if (idSet.has(inp)) consumed.add(inp);
-        else { const hit = scope.find((s) => s.id && s.id.endsWith("." + inp)); if (hit?.id) consumed.add(hit.id); }
+      for (const n of scope) for (const o of n.operands || []) {
+        if (idSet.has(o.producer)) consumed.add(o.producer);
+        else { const hit = scope.find((s) => s.id && s.id.endsWith("." + o.producer)); if (hit?.id) consumed.add(hit.id); }
       }
       for (const n of scope) {
         if (n.is_source && n.id && !consumed.has(n.id)) orphanIds.add(n.id);
@@ -623,20 +635,16 @@ export function BlockElkDag({ nodes, edges, legend = true, fit = false }: {
       const wrapper = idOf.get(id)!;
       if (src) {
         // A block names which of its input nodes each outer input binds to.
-        const at = (wrapper.inputs || []).flatMap((inp, i) => (inp === src ? [i] : []));
+        const at = (wrapper.operands || []).flatMap((o, i) => (o.producer === src ? [i] : []));
         const bound = (wrapper.children || []).filter((c) => c.formal != null && at.includes(c.formal));
         if (bound.length) return bound.flatMap((c) => expandDst(c.id!, src, srcPort));
-        const targeted = (wrapper.children || []).filter((c) => {
-          const inps = c.inputs || [];
-          const ports = c.input_ports || [];
-          return inps.some((inp, i) => {
-            const port = ports[i] || "";
-            const matches = inp === src || inp.endsWith("." + src) || (!!port && inp === `${src}.${port}`);
-            if (!matches) return false;
-            if (srcPort) return port === srcPort;
-            return !port || inp === src;
-          });
-        });
+        const targeted = (wrapper.children || []).filter((c) => (c.operands || []).some((o) => {
+          // The operand names its producer; a member of this scope reads the
+          // outer producer either by its id or by its own namespaced
+          // spelling of it.
+          if (!(o.producer === src || o.producer.endsWith("." + src))) return false;
+          return srcPort ? (o.port || "") === srcPort : !o.port;
+        }));
         if (targeted.length) return targeted.flatMap((c) => expandDst(c.id!, src, srcPort));
       }
       const { entries } = entryExitOf(wrapper);

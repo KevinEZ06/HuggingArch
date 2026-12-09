@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.arch import dims as dims_mod
 from backend.arch.eval.dim import algebra, value_of
 
+from . import _operands
+
 
 
 # ---- Virtual-input shape inference ---------------------------------------
@@ -350,18 +352,18 @@ def apply_report_fields(
 # ---- Edge construction ---------------------------------------------------
 
 
-def _port_label(dst_node: dict, input_idx: int, n_inputs: int) -> str:
-    """The i-th input's role label, from what `_node_build` projected off
-    the leaf's declaration (`port_labels`): a list is indexed by input
-    position; a str is a flat template's one role, shown only when the node
-    keeps more than one visible input (`n_inputs`, counted by the edge
-    builder after absorption), where a lone input's role would be redundant."""
-    labels = dst_node.get("port_labels")
-    if not labels:
-        return ""
-    if isinstance(labels, str):
-        return labels if n_inputs > 1 else ""
-    return labels[input_idx] if input_idx < len(labels) else ""
+def _port_label(dst_node: dict, input_idx: int) -> str:
+    """What the reader calls the input this edge feeds: the part the
+    operand plays to the op (`q` / `k` / `v` / `probs` / `routing` / …),
+    as the declaration states it and the operand carries it
+    (`_operands`, stamped by `_node_build`).
+
+    `""` where the declaration names no part for this operand — one a
+    reader of the graph does not tell apart (the two addends of an `add`,
+    a per-head parameter wired between `mamba2_scan`'s operands). The
+    shape beside it already says how big the tensor is, so nothing is
+    derived here to stand in for a part nobody declared."""
+    return _operands.role_at(dst_node, input_idx) or ""
 
 
 def build_edges(nodes_list: List[dict]) -> List[dict]:
@@ -409,14 +411,14 @@ def build_edges(nodes_list: List[dict]) -> List[dict]:
 
     _index(nodes_list, [])
 
-    def _resolve_input(inp: str, reader: str) -> str:
-        """The producer id a bare parent ref names (port info rides in the
-        parallel `input_ports[]` set by `_node_build`). Exact, graph-wide:
-        the builder settled every ref to an id before edges are drawn."""
-        if inp not in global_by_id:
+    def _resolve_input(producer: str, reader: str) -> str:
+        """The producer an operand names, checked against the graph. Exact,
+        graph-wide: the builder settled every operand to a node id before
+        edges are drawn (which output it reads is the operand's `port`)."""
+        if producer not in global_by_id:
             raise ValueError(
-                f"{reader}: input {inp!r} names no node of the graph")
-        return inp
+                f"{reader}: input {producer!r} names no node of the graph")
+        return producer
 
     def _anchor(producer: str, reader: str) -> Optional[str]:
         """The node of the READER's scope this edge leaves from, or None
@@ -447,7 +449,7 @@ def build_edges(nodes_list: List[dict]) -> List[dict]:
     # `parent_id is None` = root-level edges.
     edges_at: Dict[Optional[str], List[dict]] = {None: []}
 
-    def _emit_edge(src: str, dst: str, idx: int, n_inputs: int,
+    def _emit_edge(src: str, dst: str, idx: int,
                    op: str, src_port: str, producer: str) -> None:
         # The edge leaves `src` — the anchor in the reader's scope — but
         # the tensor on it is `producer`'s, so the label, the port and the
@@ -493,7 +495,7 @@ def build_edges(nodes_list: List[dict]) -> List[dict]:
             "dst": dst,
             "tensor": "",
             "shape": edge_shape,
-            "port_label": _port_label(dst_node, idx, n_inputs),
+            "port_label": _port_label(dst_node, idx),
         }
         # Edge semantics (7.1): a non-activation producer (a selection /
         # state / cache) marks the edge so the frontend can draw it
@@ -525,23 +527,18 @@ def build_edges(nodes_list: List[dict]) -> List[dict]:
 
     def _walk(nodes: List[dict]) -> None:
         for n in nodes:
-            inputs = n.get("inputs", []) or []
-            input_ports = n.get("input_ports") or [""] * len(inputs)
-            for idx, inp in enumerate(inputs):
-                # Structurally split parent from port using the parallel
-                # `input_ports[]`. When port is "" we use `inp` as-is
-                # (bare parent); when port is set, strip the suffix to
-                # get the bare parent id to look up.
-                src_port = input_ports[idx] if idx < len(input_ports) else ""
-                parent_ref = inp[: -(len(src_port) + 1)] if src_port and inp.endswith("." + src_port) else inp
-                producer = _resolve_input(parent_ref, n["id"])
+            for idx, operand in enumerate(_operands.of(n)):
+                # The operand says which producer and which of its outputs
+                # it reads; nothing here parses an id to find out.
+                src_port = _operands.port_of(operand)
+                producer = _resolve_input(operand["producer"], n["id"])
                 # Drawn from whatever the reader's own scope holds for
                 # this producer; an outer-scope ref has nothing there and
                 # rides the wrapper's input edge + frontend `expandDst`.
                 src = _anchor(producer, n["id"])
                 if src is None:
                     continue
-                _emit_edge(src, n["id"], idx, len(inputs),
+                _emit_edge(src, n["id"], idx,
                            n.get("op", ""), src_port, producer)
             if n.get("children"):
                 _walk(n["children"])
