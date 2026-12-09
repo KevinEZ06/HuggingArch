@@ -25,8 +25,9 @@ outcome, which the run reports beside its verdict.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence
 
 import httpx
 
@@ -68,10 +69,11 @@ class SpecGenerationsUnavailable(Exception):
         #: it was reading: an admin opening a contributor's record is not
         #: told about "your saved specs"
         self.subject = subject
-        #: True when no retry can help — this deployment cannot serve records
-        #: at all (no store configured, or a schema this build is ahead of),
-        #: so the move is the operator's and not the user's
+        #: True when no retry can help — this deployment cannot serve
+        #: records at all (no store configured, or a schema this build is
+        #: ahead of), so the move is the operator's and not the user's
         self.by_operator = by_operator
+
 
 #: The record fields every full read returns: the bundle, where the record
 #: stands, and — for a pending record — why (0003 `pending_detail`).
@@ -285,20 +287,28 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _lacks_agent_model(r: httpx.Response) -> bool:
-    """PostgREST's answer to a write naming `agent_model` before migration
-    0041 is deployed."""
-    return r.status_code == 400 and "agent_model" in (r.text or "")
+def _get(client, base, params, headers, select: str,
+         ahead_ok: str) -> httpx.Response:
+    """GET `select` plus `ahead_ok`, the one column this read may be ahead of
+    the schema on; the same read without it when the answer says this
+    database has not got THAT column.
 
-
-def _get(client, base, params, headers, select: str) -> httpx.Response:
-    """GET `select` plus `agent_model`; the same read without it while
-    migration 0041 is undeployed."""
-    r = client.get(base, params={**params, "select": f"{select},agent_model"},
-                   headers=headers)
-    if _lacks_agent_model(r):
-        r = client.get(base, params={**params, "select": select}, headers=headers)
-    return r
+    Two questions, each asked of its owner: whether the answer means "the
+    schema has not got what this build named" is
+    `supabase_rest.is_schema_behind`, said in one place for every reader of a
+    PostgREST failure; WHICH column it was about is the answer's own, and it
+    is matched against the one this read declared it can live without. Any
+    other column raises instead, with `by_operator` (`_read`): dropping
+    `offers_component` from a read would answer a question about somebody's
+    module with silence, and silence is what this whole entry exists to
+    stop."""
+    if ahead_ok:
+        r = client.get(base, params={**params, "select": f"{select},{ahead_ok}"},
+                       headers=headers)
+        if not (supabase_rest.is_schema_behind(r.status_code, r.text)
+                and ahead_ok in (r.text or "")):
+            return r
+    return client.get(base, params={**params, "select": select}, headers=headers)
 
 
 #: PostgREST filters on a record's status against the pending set: the
@@ -308,105 +318,149 @@ _NOT_PENDING = f"not.in.({','.join(sorted(s.value for s in PENDING))})"
 _IS_PENDING = f"in.({','.join(sorted(s.value for s in PENDING))})"
 
 
-def _svc() -> tuple[str, dict]:
+class _Rows(NamedTuple):
+    """A table a read below answers from: its name, and the one column this
+    build may be ahead of the schema on (`_get`).
+
+    One value and not two arguments, because the pair belongs together: a
+    reader that passed a table with another table's droppable column would
+    spend a round trip per read discovering that, or drop a column the
+    schema does have."""
+    table: str
+    ahead_ok: str = ""
+
+
+#: A record is overwritten in place by every turn, hand edit and fix;
+#: `change`-keyed copies of every content it has held are rows of the second
+#: table (migration 0028). Both are read through `_read`, so what a read
+#: that could not be made IS has one decider, said once.
+_RECORDS = _Rows("spec_generations", ahead_ok="agent_model")
+_VERSIONS = _Rows("spec_generation_versions")
+
+
+def _svc(table: str = _RECORDS.table) -> tuple[str, dict]:
     """(rest_base_url, service-role headers)."""
     url, key = supabase_env.service_role()
-    return f"{url}/rest/v1/spec_generations", supabase_rest.service_headers(key)
+    return f"{url}/rest/v1/{table}", supabase_rest.service_headers(key)
 
 
-def list_for_user(user_id: str, *, strict: bool = False) -> list[dict]:
+def _read(what: str, params: dict, columns: str,
+          subject: str = "your saved specs",
+          rows: _Rows = _RECORDS) -> list[dict]:
+    """The rows a read of this table answers, or
+    `SpecGenerationsUnavailable` — never an empty answer standing in for a
+    read that did not happen.
+
+    A miss here is a 200 with no rows: PostgREST says so, and it is the only
+    thing that means "there is no such record". Anything else — a transport
+    error, a 5xx, a rotated key's 401/403, a gateway's 429, a column this
+    deployment selects and the database has not got (42703) — is the table
+    not answering, and the four readers below returned the SAME SHAPE for it
+    as for a true miss: `None`, or `[]`.
+
+    WHOSE move it then is comes off the answer too, and that is the half this
+    read used to leave unsaid: a schema behind this build
+    (`supabase_rest.is_schema_behind`) is the operator's to fix and nobody
+    else's, so it does not reach a person as "try again in a moment" about a
+    database that is perfectly well. Here, because the column lists above are
+    declared HERE: this module is what names a column the database may not
+    have got yet.
+
+    Which is why this is not a flag. The readers used to take `strict`,
+    default off, and a caller got the truth by remembering to ask for it:
+    "could not ask" reached the account page as "you have written no specs",
+    reached `/repair` as "No such generation", and reached a PR run as "the
+    record is gone". Every caller that ever passed the flag passed it TRUE,
+    because every one of them goes on to tell a person something definite —
+    so the tolerant default served nobody and cost whoever forgot it. The
+    rule has one home now, and a caller that means to carry on through an
+    outage says so where a reader can see it, by catching the exception.
+
+    A deployment with no store raises too, rather than reporting an empty
+    table. Nobody reaches here that way by design — `records._hosted()`
+    gates on this same predicate and serves files instead — so the one way
+    to arrive is a deployment that is half configured, and that case used to
+    be the whole bug over again: `jwt_verification_available()` needs only
+    the URL, so a server whose service key went missing still logged people
+    in and still told them they had written no specs."""
+    if not supabase_env.configured():
+        raise SpecGenerationsUnavailable(
+            f"{rows.table} {what}: no records store is configured",
+            subject=subject, by_operator=True)
+    base, headers = _svc(rows.table)
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            r = _get(client, base, params, headers, columns, rows.ahead_ok)
+    except httpx.RequestError as e:
+        logger.warning(f"{rows.table} {what} errored: {e}")
+        raise SpecGenerationsUnavailable(f"{rows.table} {what}: {e}",
+                                         subject=subject) from e
+    if r.status_code >= 400:
+        logger.warning(
+            f"{rows.table} {what} failed: {r.status_code} {r.text[:200]}")
+        raise SpecGenerationsUnavailable(
+            f"{rows.table} {what} {r.status_code}", subject=subject,
+            by_operator=supabase_rest.is_schema_behind(r.status_code, r.text))
+    return [_project_pending(row) for row in (r.json() or [])]
+
+
+def list_for_user(user_id: str) -> list[dict]:
     """Summary of a user's own generation records (newest first) for the
     account 'My spec generations' view. Omits the heavy spec_yaml payload.
 
-    `strict` tells an outage from an empty list, as it does on `get` and
-    `get_for_user`: a caller that would otherwise draw "you have none" from
-    a database that could not be read asks for it (`SpecGenerationsUnavailable`)."""
-    if not supabase_env.configured():
-        return []
-    base, headers = _svc()
+    Empty means the user owns none; a table that could not be read raises
+    (`_read`), because this list IS the page and an empty one is a sentence
+    about the user's work."""
+    return _read("list", {"user_id": f"eq.{user_id}",
+                          "order": "created_at.desc"}, _SUMMARY_COLUMNS)
+
+
+def _by_id(what: str, record_id: str, scope: dict,
+           subject: str) -> Optional[dict]:
+    """The one row of this table with that id (within `scope`), or None.
+
+    `spec_generations.id` is a uuid (`supabase/init.sql`), so a value that is
+    not one names no row, and that is decided from the column's declared type
+    instead of by asking: PostgREST answers `id=eq.undefined` with
+    400 / 22P02 `invalid input syntax for type uuid`, which is the table
+    saying "that is not an id" — a miss, not an outage. Reading it as an
+    outage is what sent a stale bookmark to "the database could not be read,
+    retry in a moment", about a database that was perfectly well and a
+    retry that could never succeed. Deciding it here also leaves `_read`
+    with ONE meaning for a 400, rather than a second table of error codes
+    inside it."""
     try:
-        with httpx.Client(timeout=10.0) as client:
-            r = _get(client, base, {
-                "user_id": f"eq.{user_id}",
-                "order": "created_at.desc",
-            }, headers, _SUMMARY_COLUMNS)
-        if r.status_code >= 400:
-            logger.warning(f"spec_generations list failed: {r.status_code} {r.text[:200]}")
-            if strict:
-                raise SpecGenerationsUnavailable(f"spec_generations list {r.status_code}")
-            return []
-        return [_project_pending(row) for row in (r.json() or [])]
-    except httpx.RequestError as e:
-        logger.warning(f"spec_generations list errored: {e}")
-        if strict:
-            raise SpecGenerationsUnavailable(f"spec_generations list: {e}") from e
-        return []
+        rid = uuid.UUID(str(record_id))
+    except ValueError:
+        return None
+    # The PARSED value, not the text: `uuid.UUID` is a strict superset of
+    # what Postgres accepts — it strips a `urn:uuid:` prefix and surrounding
+    # braces, which PG rejects — so passing the text on would let
+    # `urn:uuid:<valid>` through this gate and straight back into the 400
+    # it exists to prevent. Sending `rid` closes both sides at once: what
+    # this function accepts is exactly what the column accepts.
+    rows = _read(what, {"id": f"eq.{rid}", **scope}, _RECORD_COLUMNS, subject)
+    return rows[0] if rows else None
 
 
-def get(record_id: str, *, strict: bool = False) -> Optional[dict]:
+def get(record_id: str) -> Optional[dict]:
     """Fetch one generation record (full payload incl. spec_yaml / components /
-    snapshot) by id. Returns None on miss / error / unconfigured; with
-    `strict`, any failed read (transport, 4xx such as 401/403, 5xx) raises
-    SpecGenerationsUnavailable instead — PostgREST answers a missing row
-    with 200 and no rows — so a caller can tell "gone" from "could not
-    ask"."""
-    if not supabase_env.configured():
-        return None
-    base, headers = _svc()
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            r = _get(client, base, {
-                "id": f"eq.{record_id}",
-            }, headers, _RECORD_COLUMNS)
-        if r.status_code >= 400:
-            logger.warning(f"spec_generations get failed: {r.status_code} {r.text[:200]}")
-            if strict:
-                raise SpecGenerationsUnavailable(f"spec_generations get {r.status_code}")
-            return None
-        rows = r.json() or []
-        return _project_pending(rows[0]) if rows else None
-    except httpx.RequestError as e:
-        logger.warning(f"spec_generations get errored: {e}")
-        if strict:
-            raise SpecGenerationsUnavailable(str(e)) from e
-        return None
+    snapshot) by id. `None` is a record that is not there; a read that could
+    not be made raises (`_read`)."""
+    # Unscoped: its callers are the admin routes and a PR run, acting on
+    # somebody else's record as often as their own.
+    return _by_id("get", record_id, {}, "this record")
 
 
-def get_for_user(record_id: str, user_id: str, *,
-                 strict: bool = False) -> Optional[dict]:
+def get_for_user(record_id: str, user_id: str) -> Optional[dict]:
     """Fetch one of the caller's OWN generation records (full payload incl.
-    spec_yaml / components / snapshot), scoped by user_id. Returns None on miss,
-    wrong owner, or unconfigured — so the account detail route answers a
-    single 404 for both "no such record" and "not yours" (never leaks a record's
-    existence to a non-owner). A Supabase timeout or 5xx raises
-    SpecGenerationsUnavailable instead of pretending the row is gone.
-
-    `strict` is the same "tell an outage from a miss" its two siblings
-    (`get`, `list_for_user`) declare: with it, a 4xx (a rotated key's 401/403,
-    a gateway's 429) raises too, because a caller whose next move is to tell
-    the owner their record is GONE must not be told "none" when the answer is
-    "could not ask". Mirrors get()'s columns with an owner filter."""
-    if not supabase_env.configured():
-        return None
-    base, headers = _svc()
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            r = _get(client, base, {
-                "id": f"eq.{record_id}",
-                "user_id": f"eq.{user_id}",
-            }, headers, _RECORD_COLUMNS)
-        if r.status_code >= 500 or (strict and r.status_code >= 400):
-            logger.warning(f"spec_generations get_for_user failed: {r.status_code} {r.text[:200]}")
-            raise SpecGenerationsUnavailable(
-                f"spec_generations get_for_user {r.status_code}")
-        if r.status_code >= 400:
-            logger.warning(f"spec_generations get_for_user failed: {r.status_code} {r.text[:200]}")
-            return None
-        rows = r.json() or []
-        return _project_pending(rows[0]) if rows else None
-    except httpx.RequestError as e:
-        logger.warning(f"spec_generations get_for_user errored: {e}")
-        raise SpecGenerationsUnavailable(str(e)) from e
+    spec_yaml / components / snapshot), scoped by user_id. `None` covers both
+    a miss and a record owned by somebody else, so the account detail route
+    answers one 404 for the two and never leaks a record's existence to a
+    non-owner. A read that could not be made raises (`_read`). Mirrors
+    get()'s columns with an owner filter."""
+    return _by_id("get_for_user", record_id, {"user_id": f"eq.{user_id}"},
+                  "this spec of yours")
 
 
 #: The records the Inspector analyses and a Refine starts from.
@@ -444,26 +498,13 @@ def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
     payload), or None when the user has no record of the model at all. Which
     row that is, is `served_row`'s rule.
 
-    A read that fails (transport, any HTTP error) raises
-    SpecGenerationsUnavailable: an outage is not "no record", which would
-    start a paid generation."""
-    if not supabase_env.configured():
-        return None
-    base, headers = _svc()
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            r = _get(client, base, {
-                "user_id": f"eq.{user_id}",
-                "model_id": f"eq.{model_id}",
-                "order": "created_at.desc",
-            }, headers, _RECORD_COLUMNS)
-    except httpx.RequestError as e:
-        logger.warning(f"spec_generations serving errored: {e}")
-        raise SpecGenerationsUnavailable(str(e)) from e
-    if r.status_code >= 400:
-        logger.warning(f"spec_generations serving failed: {r.status_code} {r.text[:200]}")
-        raise SpecGenerationsUnavailable(f"spec_generations serving {r.status_code}")
-    return served_row([_project_pending(row) for row in (r.json() or [])])
+    A read that fails raises SpecGenerationsUnavailable (`_read`, like every
+    read of this table): an outage is not "no record", which would start a
+    paid generation."""
+    return served_row(_read("serving", {"user_id": f"eq.{user_id}",
+                                        "model_id": f"eq.{model_id}",
+                                        "order": "created_at.desc"},
+                            _RECORD_COLUMNS))
 
 
 def set_status(
@@ -600,33 +641,34 @@ def delete_for_user(record_id: str, user_id: str) -> bool:
         return False
 
 
-def _versions_read(params: dict) -> list[dict]:
-    """A read of `spec_generation_versions` (migration 0028). A failed read
-    raises SpecGenerationsUnavailable: an outage is not "no history"."""
-    url, key = supabase_env.service_role()
-    with httpx.Client(timeout=10.0) as client:
-        r = client.get(f"{url}/rest/v1/spec_generation_versions", params=params,
-                       headers=supabase_rest.service_headers(key))
-    if r.status_code >= 400:
-        logger.warning(f"spec_generation_versions read failed: {r.status_code} {r.text[:200]}")
-        raise SpecGenerationsUnavailable(f"spec_generation_versions {r.status_code}")
-    return r.json() or []
+#: What the versions of one spec are read for: the subject that read names
+#: when it could not be made (`SpecGenerationsUnavailable.subject`). The
+#: person who asked for the history of one spec is not told about all of
+#: their saved specs.
+_VERSIONS_SUBJECT = "the versions of this spec of yours"
 
 
 def versions(user_id: str, model_id: str) -> list[dict]:
-    """The user's versions of a model, newest first, without their content."""
-    return _versions_read({
+    """The user's versions of a model, newest first, without their content.
+
+    The same read entry as the records themselves (`_read`), because "could
+    this read be made" is one question: a version read of its own answered a
+    transport failure and an unconfigured deployment by letting whatever it
+    hit out raw, and `/api/spec/describe/versions` was a bare 500 instead of
+    the one sentence."""
+    return _read("versions", {
         "user_id": f"eq.{user_id}", "model_id": f"eq.{model_id}",
-        "select": "id,created_at,change",
-        "order": "id.desc"})
+        "order": "id.desc"}, "id,created_at,change",
+        _VERSIONS_SUBJECT, _VERSIONS)
 
 
 def version(user_id: str, model_id: str, version_id: int) -> Optional[dict]:
     """One of the user's versions of a model with its content, or None."""
-    rows = _versions_read({
+    rows = _read("version", {
         "id": f"eq.{int(version_id)}",
-        "user_id": f"eq.{user_id}", "model_id": f"eq.{model_id}",
-        "select": "id,created_at,change,spec_yaml,snapshot_json,new_component_yamls"})
+        "user_id": f"eq.{user_id}", "model_id": f"eq.{model_id}"},
+        "id,created_at,change,spec_yaml,snapshot_json,new_component_yamls",
+        _VERSIONS_SUBJECT, _VERSIONS)
     return rows[0] if rows else None
 
 

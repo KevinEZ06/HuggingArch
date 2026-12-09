@@ -35,12 +35,67 @@ def is_missing_rpc(status_code: int, text: str = "") -> bool:
 
 
 def is_unknown_column(status_code: int, text: str = "") -> bool:
-    """PostgREST / Postgres: the request named a column that is not there."""
+    """PostgREST / Postgres: the request named a column that is not there.
+
+    The status is the first word here for the same reason it is in
+    `is_schema_behind`, which is the wider half of this same sentence: only
+    a FAILED answer can say the schema is missing something, and a success
+    cannot be told from one by its body (PostgREST hands back the selected
+    column names as each row's JSON keys, and five digits of any large
+    integer read as a SQLSTATE). Every caller already asks inside a
+    `>= 400` branch, so this reads the argument all of them were passing
+    instead of leaving the gate a convention among them — the mechanism by
+    which the wider half came to answer "yes" to a 200."""
+    if status_code < 400:
+        return False
     t = text or ""
     if "PGRST204" in t or "42703" in t:
         return True
     low = t.lower()
     return "column" in low and ("schema cache" in low or "does not exist" in low)
+
+
+def is_schema_behind(status_code: int, text: str = "") -> bool:
+    """Whether this answer says the request named something the database has
+    not got — a column (Postgres SQLSTATE 42703, PostgREST's own PGRST204
+    for a write) or a table (42P01 / PGRST205).
+
+    One question with one answer, because every caller does the same sum with
+    it: nothing a user can retry made the column appear, so a deployment
+    that answers this is one whose schema is behind the build asking, and the
+    move belongs to whoever runs it
+    (`SpecGenerationsUnavailable.by_operator`). Said here, beside the other
+    two readings of a PostgREST failure, so a caller does not test the body
+    for a column name of its own and get a different answer: that is how the
+    records read came to tell a person "try again in a moment" about a
+    migration only an operator can apply.
+
+    Only a FAILED answer can say it, which is why the status is the first
+    word here rather than a condition each caller adds. A 200 is the database
+    having answered the request as asked, so nothing in that body is a
+    statement about the schema — and a body test cannot tell: PostgREST
+    echoes the selected column names as the rows' JSON keys, and five digits
+    of a byte count (`"size": 5342703104`) read as a SQLSTATE. The one caller
+    that asks this before testing the status (`spec_generations._get`, which
+    re-asks without the single column that read declared it can live without)
+    was therefore throwing away a SUCCESSFUL read whose snapshot happened to
+    carry those digits and re-asking without that column — `agent_model`
+    silently absent, and the same shape with `offers_component` would answer
+    a question about somebody's module as a plain model.
+
+    `is_unknown_column` is the narrow half, kept apart because its callers
+    need to know the missing thing is a COLUMN: a column is the only one of
+    the two whose recovery can name it, either by asking again without it
+    (the reviews insert, `_select_with_admission`, `runtime`,
+    `spec_generation_logs` behind its flag) or by carrying on without what it
+    carried (`set_admission` leaves the admission report in the job log; the
+    log-verdicts read answers no verdicts rather than an outage). A missing
+    table leaves nothing to drop and nothing to ask again."""
+    if status_code < 400:
+        return False
+    t = text or ""
+    return (is_unknown_column(status_code, t)
+            or "42P01" in t or "PGRST205" in t)
 
 
 def service_headers(key: str, *, json_body: bool = True,

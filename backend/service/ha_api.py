@@ -64,19 +64,20 @@ def serving_overlay_of(authorization: Optional[str], cookie: Optional[str],
     estimate of a model the library does not serve. The same resolution the
     Inspector's analyze and the Playground use
     (`routes.spec.user_model_overlay`), so one model is one answer wherever
-    it is opened; a record that cannot be served (unreadable, needs repair)
-    is that function's refusal, raised here as the status it carries."""
+    it is opened; a record that stands but cannot be served (needs repair,
+    rejected, a bundle that will not load) is that function's refusal."""
     from backend.service.routes.spec import user_model_overlay
     user_id = owner_of(authorization, cookie)
     if user_id is None:
         return None
     overlay, _served, refusal = user_model_overlay(user_id, model_id)
     if refusal is not None:
-        # Not knowing is not "no model": a records outage is a 503, a record
-        # that stands but may not be served (needs repair, rejected) a 409.
-        raise HTTPException(
-            status_code=503 if refusal.get("status") == "records_unavailable" else 409,
-            detail=refusal["message"])
+        # Every refusal that reaches here is a record this caller owns and
+        # may not be served from: 409. "Could not ask" is NOT one of them —
+        # it leaves `user_model_record` by raising and is answered once,
+        # below — which is why this reads the exception's absence and not
+        # the refusal's `status` text.
+        raise HTTPException(status_code=409, detail=refusal["message"])
     return overlay
 
 

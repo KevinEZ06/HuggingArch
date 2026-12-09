@@ -130,6 +130,11 @@ def test_a_filtered_list_does_not_answer_about_own_graph_modules(
 
 
 def test_list_failure_is_502_not_a_fake_empty(client, user_token, httpx_mock):
+    """Today's behaviour of the variants half, not the rule both halves are
+    meant to share: this 502 is the asymmetry the plan's follow-up list
+    records (`docs/proposals/own_modules.md`, "My modules still answers two
+    statuses for one outage"), and the step that unifies it has to change
+    this expectation to the 503 the test below asserts."""
     httpx_mock.add_response(url=_MV_RE, method="GET", status_code=500, json={})
     r = client.get("/api/account/modules", headers=_auth(user_token))
     assert r.status_code == 502
@@ -139,11 +144,24 @@ def test_a_records_outage_is_said_not_drawn_as_having_no_modules(
         client, user_token, httpx_mock):
     """The same rule for the other half of the list: an answer whose
     variants half refuses to fake an empty cannot have its own-graph half
-    quietly report "you have none" when the records could not be read."""
+    quietly report "you have none" when the records could not be read.
+
+    The records half is answered by the app's one 503 and its one sentence,
+    which is what the route says it leaves unhandled for
+    (`list_module_variants`: "the same outage behind two doors is one status
+    and one sentence"). This test asked for the 502 the route used to raise
+    itself, so it was red on main for the real reason — the read answered
+    200 with no modules of yours at all — and would have stayed red for a
+    stale one. The variants half still answers 502, because
+    `module_variants.list_for_user` reports a failed read as `None`; that is
+    the same shape this entry removed from the records read, one module
+    over, and it is listed as a follow-up rather than changed here."""
     httpx_mock.add_response(url=_MV_RE, method="GET", json=[_ROW])
     httpx_mock.add_response(url=_REC_RE, method="GET", status_code=500, json={})
     r = client.get("/api/account/modules", headers=_auth(user_token))
-    assert r.status_code == 502
+    assert r.status_code == 503
+    assert r.json()["status"] == "records_unavailable"
+    assert "own" not in r.json()
 
 
 def test_create_rejects_unknown_component(client, user_token):

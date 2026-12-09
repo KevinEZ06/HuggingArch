@@ -270,7 +270,9 @@ def test_a_records_outage_is_said_not_drawn_as_a_library_compare(
         client, user_token, mine, monkeypatch):
     """Not knowing which modules are mine is not "none of them are": it
     would quietly bench the entry as a library component. Same rule the
-    list half already keeps (`/api/account/modules` answers 502)."""
+    list half already keeps. WHICH status says it is pinned too: an outage
+    answers 503 like every other one in the app, not the 200 this door used
+    to answer with the refusal in its body."""
     from backend.service import spec_generations as gens
     monkeypatch.setattr(
         "backend.spec_worker.records.list_for_owner",
@@ -283,6 +285,7 @@ def test_a_records_outage_is_said_not_drawn_as_a_library_compare(
     body = r.json()
     assert body["success"] is False and calls == []
     assert body["status"] == "records_unavailable"
+    assert r.status_code == 503
 
 
 def test_an_edited_record_is_a_new_call_not_a_served_stale_one():
@@ -381,3 +384,6 @@ def test_a_records_outage_inside_the_job_is_raised_and_never_memoised(
     body = r.json()
     assert body["success"] is False and calls == []
     assert body["status"] == "records_unavailable"
+    # WHICH status says it: the app's one 503, not the 200 this door
+    # answered with the refusal in its body.
+    assert r.status_code == 503
