@@ -107,7 +107,7 @@ GENERATE_AGENT_SEC = _int_env(GENERATE_TIMEOUT_KNOB, 5 * 60 * 60)
 #: One round's own timer (the first turn, or one repair turn).
 ROUND_BUDGET_SEC = _int_env(ROUND_TIMEOUT_KNOB, 2 * 60 * 60)
 FIX_AGENT_SEC = _int_env(FIX_TIMEOUT_KNOB, GENERATE_AGENT_SEC)
-REVIEW_AGENT_SEC = _int_env(REVIEW_TIMEOUT_KNOB, 20 * 60)
+REVIEW_AGENT_SEC = _int_env(REVIEW_TIMEOUT_KNOB, 30 * 60)
 REVIEW_AGENT_MAX_SEC = max(_int_env(REVIEW_MAX_KNOB, 3 * REVIEW_AGENT_SEC),
                            REVIEW_AGENT_SEC)
 MODEL_INFO_SEC = _int_env(MODEL_INFO_TIMEOUT_KNOB, 120)
@@ -132,11 +132,20 @@ def review_budget_sec(source_bytes: int, n_components: int, *,
 
         base + 6 s per KiB of forward source + 90 s per component file,
 
-    never below `floor` (`HA_SPEC_REVIEW_TIMEOUT_SECONDS`, 20 min) and never
+    never below `floor` (`HA_SPEC_REVIEW_TIMEOUT_SECONDS`, 30 min) and never
     above `ceiling` (`HA_SPEC_REVIEW_MAX_SECONDS`, 3x the floor). A dense
     transformers model (~20-30 KiB of source, no new components) gets the
     floor; DeepSeek-V4.1-Flash (103 KiB across five files, 13 components)
-    gets 300 + 618 + 1170 = 2088 s."""
+    gets 300 + 618 + 1170 = 2088 s.
+
+    The floor is what a review of a BIG model gets today, not a small one:
+    neither term grows with a spec that reuses the component library rather
+    than bringing components of its own, so Kimi-K3.1-pro — 93 layers across
+    two attention families, 2 draft components — estimates below it. Three
+    of that record's last five reviews were stopped at a 20-minute floor
+    without reaching a verdict, which is a verdict nobody can act on. Raised
+    to 30 so those reviews finish; the term that should grow with the
+    components a spec READS is still missing."""
     estimate = (REVIEW_BASE_SEC
                 + REVIEW_SEC_PER_SOURCE_KIB * (max(source_bytes, 0) // 1024)
                 + REVIEW_SEC_PER_COMPONENT * max(n_components, 0))

@@ -29,7 +29,7 @@ def test_fix_and_op_continue_match_generate():
     assert ROUND_BUDGET_SEC == 2 * 60 * 60
     assert FIX_AGENT_SEC == GENERATE_AGENT_SEC
     assert OP_CONTINUE_SEC == GENERATE_AGENT_SEC
-    assert REVIEW_AGENT_SEC == 20 * 60
+    assert REVIEW_AGENT_SEC == 30 * 60
     assert MODEL_INFO_SEC == 120
     assert _AGENT_HARD_CAP_SEC == GENERATE_AGENT_SEC
     assert default_lock_ttl_sec() == _LOCK_TTL_SECONDS
@@ -115,13 +115,15 @@ def test_lock_ttl_env_cannot_go_below_the_required_budget():
 
 def test_review_budget_is_the_floor_for_a_small_spec():
     # modeling_qwen2.py is ~21 KiB and a library spec brings no components.
-    assert review_budget_sec(21_608, 0) == REVIEW_AGENT_SEC == 20 * 60
+    assert review_budget_sec(21_608, 0) == REVIEW_AGENT_SEC == 30 * 60
 
 
 def test_review_budget_grows_with_source_and_components():
     # DeepSeek-V4.1-Flash: five staged files, 105,633 bytes; 13 draft
     # components. 300 + 6 * 103 + 90 * 13.
-    assert review_budget_sec(105_633, 13) == 2088
+    # above the floor, so the terms are what the budget is — raise the floor
+    # past this and the formula stops telling these specs apart at all
+    assert review_budget_sec(105_633, 13) == 2088 > REVIEW_AGENT_SEC
     assert review_budget_sec(105_633, 14) == 2088 + 90
     assert review_budget_sec(105_633 + 1024, 13) == 2088 + 6
 
