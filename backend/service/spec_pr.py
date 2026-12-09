@@ -207,7 +207,14 @@ class SpecPRJob:
         newer = _reviews.newer_than(rows, self.review["id"])
         if newer:
             return f"a newer review ({newer[0].get('verdict')}) was written"
-        current = _gens.get(self.record["id"])
+        try:
+            current = _gens.get(self.record["id"])
+        except _gens.SpecGenerationsUnavailable as e:
+            # The same answer as the unreadable reviews table above, for the
+            # same reason: "the record is gone" is a thing this run would
+            # state as fact, and it would be stating it about a read that
+            # never happened.
+            return f"the record could not be read ({e})"
         if current is None:
             return "the record is gone"
         if record_fingerprint(current) != self.review.get("bundle_fingerprint"):

@@ -560,7 +560,14 @@ def my_described_models(user: dict = Depends(_auth.require_user)):
     under "my modules" (`/api/account/modules`). The record says which it is
     (`offers_component`, migration 0029) — nothing here reads it off the
     spec, where a host looks like any other model."""
-    rows = records.list_for_owner(_caller(user))
+    # Not "you have described none": the page draws this list as the models
+    # the caller owns, and an empty one invites them to write a model they
+    # already have. One sentence for the outage, the same as every other
+    # read on this router (`_records_unavailable`).
+    try:
+        rows = records.list_for_owner(_caller(user))
+    except SpecGenerationsUnavailable:
+        raise _Refused(_records_unavailable()) from None
     return {"models": [
         {"model_id": r.get("model_id"), "status": r.get("status"),
          "updated_at": r.get("updated_at") or r.get("created_at")}

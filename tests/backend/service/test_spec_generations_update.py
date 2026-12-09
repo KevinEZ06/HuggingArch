@@ -144,10 +144,22 @@ def test_a_failed_read_of_the_records_is_an_outage_not_no_record(httpx_mock, ans
         G.serving_generation("u", "o/m")
 
 
-def test_a_strict_read_refused_with_401_is_an_outage_not_a_missing_record(httpx_mock):
-    httpx_mock.add_response(method="GET", url=_GENS, status_code=401, text="JWT expired")
+@pytest.mark.parametrize("read", [
+    lambda: G.get("rec-1"),
+    lambda: G.get_for_user("rec-1", "u"),
+    lambda: G.list_for_user("u"),
+])
+def test_a_read_refused_with_401_is_an_outage_not_a_missing_record(httpx_mock, read):
+    """Every reader of this table, not the ones that remembered to ask: a
+    4xx used to come back as `None` / `[]` unless the caller passed
+    `strict=True`, and the caller who forgot told a person their record was
+    gone. The one that must stay red if the rule is ever made opt-in again
+    goes first — `get` is the read behind every admin route and the PR
+    run's "is this record still here"."""
+    httpx_mock.add_response(method="GET", url=_GENS, status_code=401,
+                            text="JWT expired", is_reusable=True)
     with pytest.raises(G.SpecGenerationsUnavailable):
-        G.get("rec-1", strict=True)
+        read()
 
 
 def test_update_spec_owner_scope_in_params(httpx_mock):

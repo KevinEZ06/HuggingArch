@@ -138,7 +138,7 @@ def _own_graph_modules(user_id: str) -> list[dict]:
     — this list a 502, the comparison a refusal in its payload."""
     library = reusable_components(get_default_loader())
     by_host: dict[str, list[dict]] = {}
-    for row in _records.list_for_owner(user_id, strict=True):
+    for row in _records.list_for_owner(user_id):
         by_host.setdefault(row["model_id"], []).append(row)
     served = [_gens.served_row(rows) for rows in by_host.values()]
     return [{"kind": KIND_OWN_GRAPH, "component": row["offers_component"],

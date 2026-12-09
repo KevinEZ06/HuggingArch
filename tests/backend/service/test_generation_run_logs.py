@@ -236,3 +236,23 @@ class TestListRoute:
 
     def test_anonymous_401(self, client):
         assert client.get("/api/account/generations").status_code == 401
+
+    def test_records_that_could_not_be_read_are_not_an_empty_list(
+            self, client, user_token, monkeypatch):
+        """The page draws this list as "the specs you have written", and
+        every run of a record it did not get is drawn as a run that produced
+        nothing (`orphan_logs`). So the one thing it must never answer for a
+        database it could not read is the shape of a true emptiness.
+
+        It did: a user whose records were all there read "no spec
+        generations yet" beside 131 orphan runs, because the read tolerated
+        a failure by default and this caller never asked otherwise."""
+        def down(uid):
+            raise _gens.SpecGenerationsUnavailable("spec_generations list 400")
+        monkeypatch.setattr(_gens, "list_for_user", down)
+        monkeypatch.setattr(_genlogs, "list_for_user", lambda uid, limit=50: [
+            _l("l1", "m", "2026-09-13T22:00:05+00:00", record_id="g1")])
+        r = client.get("/api/account/generations",
+                       headers={"Authorization": f"Bearer {user_token}"})
+        assert r.status_code == 503
+        assert "items" not in r.json()

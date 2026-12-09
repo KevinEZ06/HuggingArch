@@ -288,15 +288,15 @@ def get_for_owner(record_id: str, user_id: str) -> Optional[dict]:
     with no reader left; it was the way around this one.)
 
     On the hosted tier a failed read RAISES rather than reporting a miss
-    (`get_for_user(strict=True)`), because this caller's answer for "no row"
-    is to tell the owner their record is gone: "could not ask" said that way
-    would send them to generate it again. The local store reads a file,
-    where a miss is a miss — and a file it cannot parse reads as one too
-    (`_read_leaf`), the same way the local `serving_generation` already
+    (every read of that table does), because this caller's answer for "no
+    row" is to tell the owner their record is gone: "could not ask" said
+    that way would send them to generate it again. The local store reads a
+    file, where a miss is a miss — and a file it cannot parse reads as one
+    too (`_read_leaf`), the same way the local `serving_generation` already
     behaves."""
     hosted = _hosted()
     if hosted is not None:
-        return hosted.get_for_user(record_id, user_id, strict=True)
+        return hosted.get_for_user(record_id, user_id)
     owner = run_overlay_owner(user_id)
     row = next((r for r in _iter_local() if r.get("id") == record_id), None)
     return row if row and row.get("user_id") in (user_id, owner) else None
@@ -313,15 +313,14 @@ def serving_generation(user_id: str, model_id: str) -> Optional[dict]:
     return _read_leaf(_leaf(run_overlay_owner(user_id), model_id))
 
 
-def list_for_owner(user_id: str, *, strict: bool = False) -> list[dict]:
+def list_for_owner(user_id: str) -> list[dict]:
     """The (owner)'s records, newest first, without their bundles. Hosted:
-    `spec_generations.list_for_user`; local: the owner's record files.
-
-    `strict` is the hosted tier's "tell an outage from an empty list"; the
-    local store reads a directory, where empty is empty."""
+    `spec_generations.list_for_user`, which raises rather than reporting an
+    empty list for a table it could not read; local: the owner's record
+    files, where empty is empty."""
     hosted = _hosted()
     if hosted is not None:
-        return hosted.list_for_user(user_id, strict=strict)
+        return hosted.list_for_user(user_id)
     owner = run_overlay_owner(user_id)
     rows = [{k: v for k, v in row.items()
              if k not in ("spec_yaml", "new_component_yamls", "snapshot_json")}

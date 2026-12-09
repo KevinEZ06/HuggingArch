@@ -747,7 +747,16 @@ def list_my_generations(
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
-    items = _gens.list_for_user(user_id)
+    # Strict: this list IS the page. An empty one reads "you have written no
+    # specs", and every record the user owns would be drawn as a run that
+    # produced nothing (an orphan log), so a database that could not be read
+    # must say that and not answer with the shape of a true emptiness.
+    try:
+        items = _gens.list_for_user(user_id)
+    except _gens.SpecGenerationsUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not load your generations: {e}") from None
     logs = _genlogs.list_for_user(user_id, limit=1000)
     # Pair logs over every record first: an archived record's logs are its
     # own, not orphans of the default view.
@@ -835,14 +844,7 @@ def review_my_generation(
     """Start an agent review of the caller's own generation. Uses the caller's
     BYOK creds (mirrors generation); a non-admin with no stored key is rejected.
     Returns {status:"started", run_key}; poll GET /api/spec/review-status."""
-    user_id = user.get("sub")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="No user_id in token")
-    rec = _gens.get(record_id)
-    if not rec:
-        raise HTTPException(status_code=404, detail="No such generation")
-    if rec.get("user_id") != user_id:
-        raise HTTPException(status_code=403, detail="Not your generation")
+    user_id, rec = _owned_record(record_id, user)
     library_spec = superseded_by(rec)
     if library_spec:
         return superseded_refusal(rec["model_id"], library_spec, "Review")
@@ -880,8 +882,14 @@ def list_my_generation_reviews(
     if rows:
         try:
             rec = _gens.get_for_user(record_id, user_id)
-        except _gens.SpecGenerationsUnavailable:
-            rec = None
+        except _gens.SpecGenerationsUnavailable as e:
+            # For the same reason the reviews themselves are 503 above: a
+            # record that could not be read leaves every row
+            # `bundle_current: false`, which the drawer states as "this
+            # verdict judged an older bundle" and the PR button obeys.
+            raise HTTPException(
+                status_code=503,
+                detail=f"Reviews are unavailable: {e}") from None
         current = record_fingerprint(rec) if rec else None
         for row in rows:
             row["bundle_current"] = bool(current) and row.get("bundle_fingerprint") == current
@@ -937,7 +945,17 @@ def delete_my_generation(
     # spec would leave those transcripts behind as orphan logs. Reuses the
     # exact pairing the list view shows; a log that names no record is never
     # deleted here.
-    items = _gens.list_for_user(user_id)
+    # Strict for the same reason the list view is, with teeth: the pairing
+    # decides which transcripts go WITH the record, and a list read as empty
+    # pairs none — so the delete below would go through and leave every one
+    # of this spec's logs behind as an orphan, which is the state this
+    # pairing exists to prevent.
+    try:
+        items = _gens.list_for_user(user_id)
+    except _gens.SpecGenerationsUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not delete this generation: {e}") from None
     logs = _genlogs.list_for_user(user_id, limit=1000)
     _attach_run_logs(items, logs)
     target = next((it for it in items if it.get("id") == record_id), None)
@@ -1206,14 +1224,7 @@ def fix_my_generation(
     open is still fixable on what its reviewers asked for. An engine-blocked
     record has nothing to fix ({status:"blocked_by_engine"}); a record
     nothing names a defect in answers {status:"no_work_order"}."""
-    user_id = user.get("sub")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="No user_id in token")
-    rec = _gens.get(record_id)
-    if not rec:
-        raise HTTPException(status_code=404, detail="No such generation")
-    if rec.get("user_id") != user_id:
-        raise HTTPException(status_code=403, detail="Not your generation")
+    user_id, rec = _owned_record(record_id, user)
     seed = fix_seed_bundle(rec)       # opened once for this request
     offer = repair_offer_for(rec, seed=seed)
     if offer["kind"] == "":
@@ -1256,7 +1267,12 @@ def repair_my_generation(
     stored then — including `note`, what the caller typed when they asked
     for the repair."""
     user_id = _auth.uid(user, detail="No user_id in token")
-    rec = _gens.get_for_user(record_id, user_id)
+    try:
+        rec = _gens.get_for_user(record_id, user_id)
+    except _gens.SpecGenerationsUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not read this generation: {e}") from None
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     return _start_repair(rec, user_id, body.note if body else "")
@@ -1280,10 +1296,26 @@ class CreatePRBody(BaseModel):
 
 
 def _owned_record(record_id: str, user: dict) -> tuple[str, dict]:
+    """The caller and the record they own, or the one answer that says why
+    not — 401 for no caller, 404 for a record that is not there, 403 for
+    somebody else's, and 503 when the database could not be asked.
+
+    Every route that acts ON one of the caller's records comes through here,
+    so "is this mine" is one question with one set of answers. Strict,
+    because the three a page shows a person are different sentences and the
+    fourth used to borrow the second's: a key rotation, a gateway's 429 or a
+    column the deployment has and the database does not all read back as
+    "no such generation", which sent a person looking for a record of theirs
+    that had never gone anywhere."""
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
-    rec = _gens.get(record_id)
+    try:
+        rec = _gens.get(record_id)
+    except _gens.SpecGenerationsUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not read this generation: {e}") from None
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     if rec.get("user_id") != user_id:

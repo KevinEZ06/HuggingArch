@@ -78,7 +78,7 @@ class RecordRecheck:
 
     def _judge(self) -> tuple[RecheckOutcome, dict]:
         try:
-            rec = _gens.get(self.record_id, strict=True)
+            rec = _gens.get(self.record_id)
         except _gens.SpecGenerationsUnavailable as exc:
             # Could not ask: not the same as a record that moved on.
             return RecheckOutcome.FAILED, {

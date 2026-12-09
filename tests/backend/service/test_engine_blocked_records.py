@@ -492,8 +492,7 @@ def test_plain_status_and_bundle_writes_never_match_a_pending_record(httpx_mock)
 
 
 def test_recheck_that_cannot_read_the_record_is_failed_not_conflict(recheck, monkeypatch):
-    def outage(rid, strict=False):
-        assert strict
+    def outage(rid):
         raise _gens.SpecGenerationsUnavailable("503")
     monkeypatch.setattr(_gens, "get", outage)
     done = _done(recheck)

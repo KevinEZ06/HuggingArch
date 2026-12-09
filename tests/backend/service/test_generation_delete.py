@@ -48,12 +48,17 @@ class TestDeleteRoute:
         def fake_delete(rid, uid):
             seen["args"] = (rid, uid)
             return True
+        # The route reads the owner's records to pair this spec's transcripts
+        # with it; that read has to be answered, because an unanswered one is
+        # now an outage and not "this owner has no records".
+        monkeypatch.setattr(_gens, "list_for_user", lambda uid: [])
         monkeypatch.setattr(_gens, "delete_for_user", fake_delete)
         r = client.delete("/api/account/generations/rec-1", headers=_auth(user_token))
         assert r.status_code == 200 and r.json()["deleted"] is True
         assert seen["args"] == ("rec-1", "user-uuid-1")
 
     def test_not_found_or_protected_404(self, client, user_token, monkeypatch):
+        monkeypatch.setattr(_gens, "list_for_user", lambda uid: [])
         monkeypatch.setattr(_gens, "delete_for_user", lambda rid, uid: False)
         r = client.delete("/api/account/generations/rec-1", headers=_auth(user_token))
         assert r.status_code == 404
