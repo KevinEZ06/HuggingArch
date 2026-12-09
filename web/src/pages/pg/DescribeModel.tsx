@@ -362,12 +362,24 @@ export type FirstTurn = { name: string; description: string; base?: string; atta
 /** The agent drawer. `modelId`: the described model on screen, null before
  *  the first turn. `pendingEdits`: the editor's unsaved swaps and dim
  *  changes, as words the next turn carries. */
-export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onClose }: {
+export function DescribeDrawer({ modelId, firstTurn, pendingEdits, openTab, openSeq = 0,
+  collapsed = false, onModel, onRunning, onOpen, onClose }: {
   modelId: string | null;
   /** A first turn the source card started: name, description, base. */
   firstTurn: FirstTurn | null;
   pendingEdits: string;
+  /** Which tab the page asked for, and when (`openSeq` rises each ask, so
+      asking for the tab the reader has since left still opens it). */
+  openTab?: "chat" | "files" | "history";
+  openSeq?: number;
+  /** Shown as a one-line bar instead of the panel: the page closed the
+      drawer while a turn is running, and this stays MOUNTED so the turn
+      keeps being watched and can still be stopped. */
+  collapsed?: boolean;
   onModel: (modelId: string) => void;
+  /** Whether a turn is running, for the page to keep this mounted. */
+  onRunning?: (running: boolean) => void;
+  onOpen?: () => void;
   onClose: () => void;
 }) {
   const [conv, setConv] = useState<Conversation | null>(null);
@@ -378,12 +390,14 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
   const [now, setNow] = useState(Date.now());
   const [filesReload, setFilesReload] = useState(0);
   const stopped = useRef(false);
-  // the model the running turn writes — not necessarily the one on screen
-  const runningId = useRef<string | null>(null);
+  // The model the LIVE turn writes — not necessarily the one on screen. A
+  // stored conversation can still say "running" after a tab died; that is
+  // history, not something this component can stop.
+  const [liveRun, setLiveRun] = useState<string | null>(null);
   // the model the drawer shows: a turn on another model keeps writing its
   // own conversation, and stops drawing into this one
   const shown = useRef<string | null>(modelId);
-  const running = conv?.turns.some((t) => t.state === "running") ?? false;
+  const running = liveRun !== null;
 
   useEffect(() => {
     shown.current = modelId;
@@ -394,6 +408,8 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [running]);
+  useEffect(() => { onRunning?.(running); }, [running, onRunning]);
+  useEffect(() => { if (openSeq && openTab) setTab(openTab); }, [openSeq, openTab]);
 
   const runTurn = useCallback(async (id: string, base: Conversation, ask: string, attached: Attachment[],
     body: Record<string, unknown>) => {
@@ -412,10 +428,11 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
         body: JSON.stringify({ ...body, ...attachmentFields(attached) }) });
       if (start.status !== "started") {
         put({ ...t, state: "err", message: start.message || `Not started (${start.status}).`, endedAt: Date.now() });
+        setLiveRun(null);
         return;
       }
       stopped.current = false;
-      runningId.current = id;
+      setLiveRun(id);
       const result = await pollSpecJob(id, {
         authed: true, kind: "generate", stopped: () => stopped.current,
         onLog: (line, author) => {
@@ -426,10 +443,12 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
       put({ ...t, state: result.success ? "ok" : "err",
         message: stopped.current ? "Stopped — the model was not changed." : result.message,
         checks: result.checks, endedAt: Date.now() });
+      setLiveRun(null);
       if (result.success) { setFilesReload((n) => n + 1); onModel(id); }
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
       put({ ...t, state: "err", message: msg, endedAt: Date.now() });
+      setLiveRun(null);
     }
   }, [onModel]);
 
@@ -459,11 +478,27 @@ export function DescribeDrawer({ modelId, firstTurn, pendingEdits, onModel, onCl
   };
   // Stop the run itself, not only the watching: a stopped turn writes nothing.
   const stop = () => {
-    const id = runningId.current;
-    if (!id) return;
+    if (!liveRun) return;
     stopped.current = true;
-    void stopSpecJob(id, true, "generate").catch(alertError);
+    void stopSpecJob(liveRun, true, "generate").catch(alertError);
   };
+
+  // Closed while a turn runs: the panel is gone, the watching is not. A page
+  // that unmounted this would leave the turn "running" in the browser for
+  // ever (nothing reads the job again) and take Stop away with the panel.
+  if (collapsed) {
+    return (
+      <div id="pg-describe-bar"
+        className="fixed bottom-4 right-4 z-30 card px-3 py-2 flex items-center gap-3 text-sm shadow-lg">
+        <span className="text-gray-700">
+          {running ? <>Agent is writing <span className="font-mono">{liveRun}</span>…</> : "Agent"}
+        </span>
+        {running && <button type="button" onClick={stop}
+          className="text-xs px-2 py-0.5 rounded border border-red-200 text-red-600 hover:bg-red-50">■ Stop</button>}
+        <button type="button" onClick={onOpen} className="text-xs text-gray-600 underline">Open</button>
+      </div>
+    );
+  }
 
   return (
     <aside id="pg-describe-drawer" className="card flex flex-col min-h-[32rem] max-h-[calc(100vh-6rem)] sticky top-4">
@@ -576,26 +611,28 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
   );
 }
 
+/** The caller's described models, plus whether the list is known. */
+export type MyModels = { models: string[]; unread: boolean; why: string };
+
 /**
- * The caller's described models, for the "My models" source — or `null`
- * when their records could not be read.
+ * The caller's described models, for the "My models" source.
  *
- * Three answers and not two, because an empty list is a sentence: the panel
- * states it as "No models yet — describe one in words", which invites a
- * person to write a model they may already have. The route refuses with
- * `{success: false, status: "records_unavailable"}` and no `models` key; the
- * reader used to call `.map` on that, throw, and land in the same `catch`
- * that drew an empty list — so every outage read as "you have none".
+ * An empty list is a sentence ("you have none"), so a read that failed keeps
+ * the last known list and says it failed. The route answers an outage with a
+ * 503 whose sentence the hook carries; it must not turn that into an empty
+ * list, which would invite a person to describe a model they already have.
  */
 export function useMyModels(
-  signedIn: boolean, reload: number,
-): { models: string[] | null; why: string } {
-  const [state, setState] = useState<{ models: string[] | null; why: string }>(
-    { models: [], why: "" });
+    signedIn: boolean, reload: number,
+): MyModels {
+  const [state, setState] = useState<MyModels>(
+    { models: [], unread: false, why: "" });
   useEffect(() => {
-    if (!signedIn) { setState({ models: [], why: "" }); return; }
+    if (!signedIn) { setState({ models: [], unread: false, why: "" }); return; }
     let dead = false;
-    const unread = (why: string) => { if (!dead) setState({ models: null, why }); };
+    const unread = (why: string) => {
+      if (!dead) setState((prev) => ({ ...prev, unread: true, why }));
+    };
     fetchSpecJson<{ models?: { model_id: string }[]; message?: string }>(
       "/api/spec/describe/mine")
       .then((d) => {
@@ -604,10 +641,48 @@ export function useMyModels(
         // repeating it here would be a second author for it, and the two
         // would drift the first time one of them learned something — such
         // as whose move it is when no store is configured.
-        if (Array.isArray(d.models)) setState({ models: d.models.map((m) => m.model_id), why: "" });
+        if (Array.isArray(d.models)) {
+          setState({ models: d.models.map((m) => m.model_id),
+                     unread: false, why: "" });
+        }
         else unread(d.message || "");
       })
       .catch((e: unknown) => unread(e instanceof Error ? e.message : ""));
+    return () => { dead = true; };
+  }, [signedIn, reload]);
+  return state;
+}
+
+/** One module of the caller's own: the component its record offers, and the
+    host model that record IS. */
+export type MyModule = { component: string; host_model_id: string };
+export type MyModules = { modules: MyModule[]; unread: boolean };
+
+/** The caller's own-graph modules, for the "My models" source.
+ *
+ *  A module record is deliberately not among `useMyModels`
+ *  (`/api/spec/describe/mine` leaves it out: what it holds is a component
+ *  plus a host, and `/api/account/modules` is the one producer of "which
+ *  modules are mine, and at which host"). Reading that producer here is
+ *  what makes a module of mine reachable from the editor: it is changed by
+ *  asking the agent about its HOST, which is the model its record is.
+ */
+export function useMyModules(
+    signedIn: boolean, reload: number,
+): MyModules {
+  const [state, setState] = useState<MyModules>({ modules: [], unread: false });
+  useEffect(() => {
+    if (!signedIn) { setState({ modules: [], unread: false }); return; }
+    let dead = false;
+    fetchSpecJson<{ own?: MyModule[] }>("/api/account/modules")
+      .then((d) => {
+        if (!dead) setState({ modules: d.own ?? [], unread: false });
+      })
+      .catch(() => {
+        // Keep the last known list: "could not ask" is not "you have none",
+        // and the panel decides ownership from this list.
+        if (!dead) setState((prev) => ({ ...prev, unread: true }));
+      });
     return () => { dead = true; };
   }, [signedIn, reload]);
   return state;

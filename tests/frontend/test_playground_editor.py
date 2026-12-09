@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 
-from tests.frontend.test_pages_smoke import Session, _FIXTURES, browser_base  # noqa: F401  (fixture)
+from tests.frontend.test_pages_smoke import (  # noqa: F401  (fixture)
+    Refusal, Session, _FIXTURES, browser_base,
+)
 from tests.frontend.test_playground_frontend import _COMPONENTS
 
 _SKELETON = "/api/playground/model-skeleton"
@@ -521,4 +523,154 @@ def test_an_empty_model_id_is_not_loaded(browser_base):  # noqa: F811
     s.page.fill("input[list=pg-models]", "   ")
     assert s.page.locator("#pg-load").is_disabled()
     assert s.count(_SKELETON) == 0
+    s.assert_clean()
+
+
+def test_a_module_of_mine_opens_the_agent_panel_on_its_own_record(browser_base):  # noqa: F811
+    """A module of the caller's own is reachable and changeable from the
+    editor, like a model of theirs.
+
+    What a module record holds is a component plus the host that exercises
+    it, so the record IS that host — and the way to change either is to ask
+    the agent about the record. Two gaps made that unreachable: a module
+    record is deliberately absent from "my models"
+    (`/api/spec/describe/mine` leaves it out, `/api/account/modules` is its
+    producer), and the panel was pointed at a model the editor had LOADED,
+    so a record whose spec does not load — the one its owner most needs the
+    agent and the history for — had no panel at all.
+
+    So the skeleton here FAILS on purpose: picking the module must still
+    open the panel on that record, with its Files and History, and the
+    page must offer its History without the panel being open first.
+    """
+    browser, base = browser_base
+    s = Session(browser, base, {
+        "/api/playground/components": _COMPONENTS,
+        "/api/auth/me": {"authEnabled": True,
+                         "user": {"id": "u1", "email": "e2e@example.com",
+                                  "user_metadata": {}},
+                         "profile": {"username": None}, "isAdmin": False},
+        # A caller with no described models and one module of their own.
+        "/api/spec/describe/mine": {"models": []},
+        "/api/account/modules": {
+            "success": True, "variants": [],
+            "own": [{"kind": "own_graph", "component": "sliding_window_gate",
+                     "name": "sliding_window_gate",
+                     "host_model_id": "custom:gate-probe",
+                     "status": "generated", "servable": True}]},
+        "/api/account/playground/model-skeleton": {
+            "success": False, "message": "stub: this spec does not load"},
+        "/api/spec/describe/versions": {"versions": [
+            {"id": 7, "created_at": "2026-12-08T00:00:00Z", "change": {"kind": "ask"}},
+            {"id": 6, "created_at": "2026-12-07T00:00:00Z", "change": {"kind": "describe"}}]},
+    })
+    s.goto("/playground.html")
+    s.page.click("text=Model editor")
+    s.page.click('#pg-source button[data-source=mine]')
+    chip = s.page.locator("button", has_text="sliding_window_gate").first
+    chip.wait_for(timeout=15000)
+    assert "custom:gate-probe" in chip.inner_text()
+    chip.click()
+
+    panel = s.page.locator("#pg-describe-drawer")
+    panel.wait_for(timeout=15000)
+    # it knows WHICH record: the tabs that need one are live
+    history_tab = panel.locator("button", has_text="History")
+    assert not history_tab.is_disabled()
+    history_tab.click()
+    panel.get_by_text("v7", exact=True).wait_for(timeout=10000)
+
+    # and the page offers the same history without the panel open first
+    panel.locator('button[title="Close"]').click()
+    s.page.click("#pg-open-history")
+    panel.wait_for(timeout=10000)
+    panel.get_by_text("v7", exact=True).wait_for(timeout=10000)
+    s.assert_clean()
+
+
+def test_the_running_bar_names_the_live_turn_not_the_model_on_screen(browser_base):  # noqa: F811
+    """A closed panel stays mounted for the turn it started.
+
+    Switching the editor to a library model must not unmount it or relabel
+    the bar: the run is still writing the custom model it was started with.
+    """
+    browser, base = browser_base
+    data = _fixture()
+    own = json.loads(json.dumps(data["skeleton"]["moonshotai/Kimi-K3"]))
+    own.update({"model_id": "custom:live", "served_from": "user_generation",
+                "stored_without_checkpoint": True})
+    s = Session(browser, base, {
+        "/api/playground/components": _COMPONENTS,
+        "/api/auth/me": {"authEnabled": True,
+                         "user": {"id": "u1", "email": "e2e@example.com",
+                                  "user_metadata": {}},
+                         "profile": {"username": None}, "isAdmin": False},
+        "/api/spec/describe/mine": {
+            "models": [{"model_id": "custom:live"}]},
+        "/api/account/modules": {"success": True, "variants": [], "own": []},
+        "/api/account/playground/model-skeleton": own,
+        "/api/account/playground/compose-model": _idle_compose(),
+        "/api/spec/describe": {"status": "started"},
+        "/api/spec/status": {
+            "state": "running", "events": [], "next_cursor": 0,
+        },
+    })
+    s.goto("/playground.html")
+    s.page.click("text=Model editor")
+    s.page.click('#pg-source button[data-source=mine]')
+    s.page.locator("button", has_text="custom:live").first.wait_for(timeout=15000)
+    s.page.locator("button", has_text="custom:live").first.click()
+    panel = s.page.locator("#pg-describe-drawer")
+    panel.wait_for(timeout=15000)
+    s.page.locator("textarea[placeholder^='Ask for a change']").fill("make it smaller")
+    s.page.locator("button", has_text="Send").click()
+    assert s.wait_for(lambda: s.count("/api/spec/describe") > 0, timeout_ms=15000)
+
+    panel.locator('button[title="Close"]').click()
+    bar = s.page.locator("#pg-describe-bar")
+    bar.wait_for(timeout=15000)
+    assert "custom:live" in bar.inner_text()
+
+    # The editor moves to a library model; the live turn does not.
+    s.page.click('#pg-source button[data-source=library]')
+    s.page.fill("input[list=pg-models]", "zai-org/GLM-5.2")
+    assert "custom:live" in bar.inner_text()
+    s.assert_clean()
+
+
+def test_a_records_outage_does_not_take_the_agent_away_from_a_loaded_record(browser_base):  # noqa: F811
+    """The loaded skeleton is also an answer to “is this model mine”.
+
+    Both account lists can be unread during an outage; a record the account
+    route just served from `user_generation` still has an agent and a history.
+    """
+    browser, base = browser_base
+    data = _fixture()
+    own = json.loads(json.dumps(data["skeleton"]["moonshotai/Kimi-K3"]))
+    own.update({"model_id": "custom:known",
+                "served_from": "user_generation"})
+    outage = Refusal(503, {
+        "success": False, "status": "records_unavailable",
+        "message": "Could not read your saved specs. Try again in a moment.",
+    })
+    s = Session(browser, base, {
+        "/api/playground/components": _COMPONENTS,
+        "/api/auth/me": {"authEnabled": True,
+                         "user": {"id": "u1", "email": "e2e@example.com",
+                                  "user_metadata": {}},
+                         "profile": {"username": None}, "isAdmin": False},
+        "/api/spec/describe/mine": outage,
+        "/api/account/modules": outage,
+        "/api/account/playground/model-skeleton": own,
+        "/api/account/playground/compose-model": _idle_compose(),
+    })
+    s.goto("/playground.html")
+    s.page.click("text=Model editor")
+    assert s.wait_for(lambda: s.count("/api/auth/me") > 0, timeout_ms=15000)
+    s.page.wait_for_timeout(200)
+    s.page.fill("input[list=pg-models]", "custom:known")
+    s.page.click("#pg-load")
+    s.page.locator("#pg-open-history").wait_for(timeout=15000)
+    s.page.click('#pg-source button[data-source=mine]')
+    s.page.get_by_text("Could not read your saved specs.", exact=False).wait_for(timeout=15000)
     s.assert_clean()

@@ -21,7 +21,7 @@ import { GraphDiffView, GraphShell, type DiffRow, type GraphDiffData, type L1Dat
 import { JumpBar } from "./pg/JumpBar";
 import { LatencySection } from "./pg/LatencySweep";
 import { PicksBar } from "./pg/PicksBar";
-import { DescribeDrawer, DescribeForm, useMyModels, type FirstTurn } from "./pg/DescribeModel";
+import { DescribeDrawer, DescribeForm, useMyModels, useMyModules, type FirstTurn } from "./pg/DescribeModel";
 import { Section } from "./pg/Section";
 import { SummaryTable, type MetricCol, type SummaryRow } from "./pg/SummaryTable";
 import type { ModuleFoldRow, OpTableTotal, PerOpRow } from "./ResultSummary";
@@ -3356,9 +3356,25 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
   const [source, setSource] = useState<"library" | "describe" | "mine">("library");
   const [signedIn, setSignedIn] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // Which tab of the agent panel the page asked for last, and when: the
+  // page's links open the panel ON something (History), and the seq rises
+  // so asking twice works after the reader has moved tabs.
+  const [drawerTab, setDrawerTab] = useState<{ tab: "chat" | "files" | "history"; seq: number }>(
+    { tab: "chat", seq: 0 });
+  const openDrawer = useCallback((tab: "chat" | "files" | "history") => {
+    setDrawerOpen(true);
+    setDrawerTab((d) => ({ tab, seq: d.seq + 1 }));
+  }, []);
+  // A turn the agent is running, reported by the panel: the page keeps the
+  // panel mounted while one runs even when it is closed, as a bar with its
+  // Stop — unmounting it would stop the watching and not the run.
+  const [agentRunning, setAgentRunning] = useState(false);
   const [firstTurn, setFirstTurn] = useState<FirstTurn | null>(null);
   const [myReload, setMyReload] = useState(0);
-  const { models: myModels, why: myModelsUnread } = useMyModels(signedIn, myReload);
+  const { models: myModels, unread: myModelsUnread, why: myModelsWhy } =
+    useMyModels(signedIn, myReload);
+  const { modules: myModules, unread: myModulesUnread } =
+    useMyModules(signedIn, myReload);
   // A signed-in caller's requests go to the account routes, which answer
   // with the caller's own model where they keep one and as the library
   // otherwise; refs, since the loaders are stable callbacks.
@@ -3559,9 +3575,24 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
   }, [bodyJson, skel, runCompose]);
 
   const statusClass = statusKind === "ok" ? "text-sm text-green-600" : statusKind === "err" ? "text-sm text-red-500" : "text-sm text-gray-500";
-  // a model the caller keeps and the agent writes: their own record, stored
-  // without a checkpoint (a described model, not a generated Hub spec)
-  const ownLoaded = !!skel?.success && skel.served_from === "user_generation" && !!skel.stored_without_checkpoint;
+  // the model the editor just loaded from one of the caller's own records.
+  // Not `stored_without_checkpoint`: a record imported from a Hub spec is
+  // still the caller's and still has an agent and a history.
+  const ownLoadedRecord = !!skel?.success
+    && loadedModelId === baseModel && skel.served_from === "user_generation";
+  // WHICH of the caller's own models the agent panel is about: the one in the
+  // box when either producer says it is theirs — the account lists, or the
+  // skeleton the account route just served from `user_generation` — else the
+  // one a first turn is writing. The second producer matters while a list is
+  // stale or unread: a model whose spec fails to load is exactly the one its
+  // owner needs the agent and its history for.
+  // A module's record IS its host model, so a host is one of the caller's
+  // records exactly as a described model is.
+  const ownModel = (myModels.includes(baseModel)
+    || myModules.some((m) => m.host_model_id === baseModel)
+    || ownLoadedRecord)
+    ? baseModel
+    : (firstTurn ? `custom:${firstTurn.name}` : null);
   // the editor's unsaved changes on a model the caller keeps, as words the
   // next agent turn carries (writing them into the spec is the agent's)
   const pendingEdits = [
@@ -3610,7 +3641,7 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
       <div className="min-w-0">
       <section className="card p-4 sm:p-6 mb-6">
         <div id="pg-source" className="inline-flex rounded-lg border border-gray-300 p-0.5 text-sm mb-4">
-          {([["library", "From the library"], ["describe", "Describe in words"], ["mine", `My models (${myModels === null ? "–" : myModels.length})`]] as const).map(([k, label]) => (
+          {([["library", "From the library"], ["describe", "Describe in words"], ["mine", `Mine (${myModelsUnread || myModulesUnread ? "–" : myModels.length + myModules.length})`]] as const).map(([k, label]) => (
             <button key={k} type="button" data-source={k} onClick={() => { setSource(k); if (k === "describe") setDrawerOpen(true); }}
               className={`px-3 py-1 rounded-md ${source === k ? "bg-gray-800 text-white" : "text-gray-500 hover:text-gray-800"}`}>{label}</button>
           ))}
@@ -3623,16 +3654,51 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
           </div>
         )}
         {source === "mine" && (
-          myModels === null
-            // Not "you have none": that sentence invites writing a model
-            // the person may already have. The words are the server's.
-            ? <p className="text-sm text-gray-500">{myModelsUnread || "Could not read your models."}</p>
-            : myModels.length
-            ? <div className="flex flex-wrap gap-2">{myModels.map((m) => (
-                <button key={m} type="button" onClick={() => { setBaseModel(m); void loadSkeleton(m); }}
+          <div className="space-y-3">
+            {(myModelsUnread || myModulesUnread) && (
+              // Not "you have none": that sentence invites writing a model
+              // the person may already have. Use the server's words when it
+              // sent them; the generic one is only for a fetch that failed
+              // before the backend could say anything.
+              <p className="text-sm text-gray-500">
+                {myModelsWhy || "Could not read your models."}
+              </p>
+            )}
+            {myModels.length > 0 && (
+              <div className="flex flex-wrap gap-2">{myModels.map((m) => (
+                <button key={m} type="button"
+                  onClick={() => { setBaseModel(m); openDrawer("chat"); void loadSkeleton(m); }}
                   className={`px-2.5 py-1 rounded-lg border text-sm font-mono ${loadedModelId === m ? "border-gray-800" : "border-gray-300 hover:border-gray-500"}`}>{m}</button>
               ))}</div>
-            : <p className="text-sm text-gray-500">{signedIn ? "No models yet — describe one in words." : "Sign in to keep models of your own."}</p>
+            )}
+            {/* A module of mine is changed the same way its model is —
+                by asking the agent about the record — and that record IS
+                its host, so opening one loads the host. Listed from its
+                own producer (`/api/account/modules`), because a module
+                record is deliberately not in "my models". */}
+            {myModules.length > 0 && (
+              <div>
+                <div className="text-xs text-gray-500 mb-1">My modules</div>
+                <div className="flex flex-wrap gap-2">{myModules.map((m) => (
+                  <button key={`${m.component}@${m.host_model_id}`} type="button"
+                    title={`the module ${m.component}, in its host ${m.host_model_id}`}
+                    onClick={() => {
+                      setBaseModel(m.host_model_id); openDrawer("chat");
+                      void loadSkeleton(m.host_model_id);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg border text-sm ${loadedModelId === m.host_model_id ? "border-gray-800" : "border-gray-300 hover:border-gray-500"}`}>
+                    <span className="font-mono">{m.component}</span>
+                    <span className="text-gray-400"> · in </span>
+                    <span className="font-mono text-xs">{m.host_model_id}</span>
+                  </button>
+                ))}</div>
+              </div>
+            )}
+            {!myModelsUnread && !myModulesUnread
+              && !myModels.length && !myModules.length && (
+              <p className="text-sm text-gray-500">{signedIn ? "No models yet — describe one in words." : "Sign in to keep models of your own."}</p>
+            )}
+          </div>
         )}
         {source === "describe" && (
           <DescribeForm models={models} signedIn={signedIn} busy={false}
@@ -3647,13 +3713,25 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
             <button id="pg-load" type="button" onClick={() => loadSkeleton(baseModel)} disabled={!baseModel.trim()}
               className="px-4 py-2 bg-gray-700 hover:bg-gray-800 text-white rounded-lg text-sm font-medium transition disabled:opacity-40 disabled:cursor-not-allowed">Load model</button>
           )}
-          {ownLoaded && <span className="font-mono text-sm font-semibold">{loadedModelId}</span>}
+          {ownLoadedRecord && <span className="font-mono text-sm font-semibold">{loadedModelId}</span>}
           {skel?.success && skel.stored_without_checkpoint && (
               <span id="pg-hypothetical" className="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200"
                 title="Written from a description: structure and costs come from the spec, but there is no checkpoint to check the weights against.">
                 Hypothetical · not checked against a checkpoint</span>
           )}
-          {ownLoaded && !drawerOpen && <button type="button" onClick={() => setDrawerOpen(true)} className="text-xs text-gray-600 underline">Agent &amp; files</button>}
+          {/* The agent panel is where a model of your own is changed and
+              where its versions are, so the page says so on the model
+              itself rather than leaving both inside a panel nobody
+              opened. `ownModel`, not `ownLoadedRecord`: a model whose spec no
+              longer loads is the one its owner most needs them for. */}
+          {ownModel && !drawerOpen && (
+            <>
+              <button type="button" onClick={() => openDrawer("chat")}
+                className="text-xs text-gray-600 underline">Agent &amp; files</button>
+              <button type="button" id="pg-open-history" onClick={() => openDrawer("history")}
+                className="text-xs text-gray-600 underline">History</button>
+            </>
+          )}
           {/* The model as it STANDS — the editor's unsaved swaps and dim
               changes are this page's; Inference prices the stored model. */}
           {skel?.success && loadedModelId && (
@@ -3785,10 +3863,13 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
         </>
       )}
       </div>
-      {drawerOpen && (
-        <DescribeDrawer modelId={ownLoaded ? loadedModelId : (firstTurn ? `custom:${firstTurn.name}` : null)}
-          firstTurn={firstTurn} pendingEdits={ownLoaded ? pendingEdits : ""}
+      {(drawerOpen || agentRunning) && (
+        <DescribeDrawer modelId={ownModel}
+          firstTurn={firstTurn} pendingEdits={ownModel ? pendingEdits : ""}
+          openTab={drawerTab.tab} openSeq={drawerTab.seq} collapsed={!drawerOpen}
           onModel={(id) => { setBaseModel(id); setMyReload((n) => n + 1); void loadSkeleton(id); }}
+          onRunning={setAgentRunning}
+          onOpen={() => setDrawerOpen(true)}
           onClose={() => setDrawerOpen(false)} />
       )}
       </div>
