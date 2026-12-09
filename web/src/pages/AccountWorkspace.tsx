@@ -8,11 +8,11 @@ import { ACCOUNT_PANELS, AccountNav, WORKSPACE_PANELS } from "../AccountNav";
 import { SpecFiles } from "../SpecFiles";
 import { MarkdownReport } from "../Markdown";
 import { specStatusLabel } from "../specGen";
-import { RUN_ENDING_TONE, runEnding, type RunTone } from "../runEnding";
+import { RUN_ENDING_TONE, runEnding, runSaid, type RunTone } from "../runEnding";
 import { fixButton, noteSentWith, noteWasSpent, workOrderRead,
   type WorkOrderOrigin,
          type WorkOrderPayload, type WorkOrderRead } from "../repairButton";
-import { isPendingStatus, type EngineGap } from "../specStatus";
+import { isPendingStatus, RUN_ERROR_KIND_BADGE, type EngineGap } from "../specStatus";
 import { EngineBlockedBadge, EngineGapTable } from "../EngineGaps";
 import { AdmissionLine, admissionView, prGate, type AdmissionRow } from "../Admission";
 import { DataTable, sortRows, type ColumnDef, type SortState } from "../DataTable";
@@ -158,6 +158,10 @@ type JobStatus = {
   success?: boolean | null;
   message?: string | null;
   started_at?: number | null;
+  //: why the run could not do its work, when that was its agent and not the
+  //: spec (`outcome.RunErrorKind`) — a spent quota window, a rotated key, a
+  //: deadline. The words to say it are the badge table's, said once.
+  error_kind?: string | null;
 };
 
 // A run's tone (`runEnding.ts`): it did what it was asked, it broke, or it
@@ -1504,6 +1508,14 @@ export function AccountWorkspace() {
   const flash = (id: string, text: string, tone: ActionMsg["tone"] = "ok") =>
     setActionMsg((p) => ({ ...p, [id]: { text, tone } }));
 
+  // What a finished run is told, for every kind of run this page starts
+  // (`runSaid`): a run its agent service stopped — a spent quota window, a
+  // rotated key, a deadline — says that first, in the badge table's words,
+  // so nobody has to find "5-hour usage limit" at the end of a tail of the
+  // CLI's standard error.
+  const toldAbout = (s: JobStatus, fallback: string) =>
+    runSaid(s, fallback, (kind) => RUN_ERROR_KIND_BADGE[kind]?.title);
+
   const dropJob = (id: string) =>
     setJobs((p) => {
       if (!p[id]) return p;
@@ -1588,7 +1600,7 @@ export function AccountWorkspace() {
           void loadGens();
           reloadDetail(id);
           if (s.success) flash(id, done?.draft ? `Draft PR ready: ${s.message || ""}` : (s.message || "PR ready."));
-          else flash(id, s.message || "The PR could not be opened.", "err");
+          else flash(id, toldAbout(s, "The PR could not be opened."), "err");
           return true;
         }
         if (kind === "review") {
@@ -1598,14 +1610,14 @@ export function AccountWorkspace() {
           // change what Fix would repair: read the record's work order again
           // rather than tracking it here.
           loadWorkOrder(id);
-          if (s.success === false) flash(id, s.message || "The review did not complete — try again.", "err");
+          if (s.success === false) flash(id, toldAbout(s, "The review did not complete — try again."), "err");
           return true;
         }
         if (kind === "recheck") {
           void loadGens();
           reloadDetail(id);
           loadWorkOrder(id);
-          flash(id, s.message || "Re-check finished.", s.success === false ? "err" : "ok");
+          flash(id, toldAbout(s, "Re-check finished."), s.success === false ? "err" : "ok");
           return true;
         }
         if (kind === "repair") {
@@ -1623,13 +1635,13 @@ export function AccountWorkspace() {
           // and not from the `campaign` event: events are the live log, and
           // a reload mid-campaign starts polling a run whose earlier events
           // are already gone.
-          flash(id, s.message || "The repair finished.", RUN_ENDING_TONE[runEnding(s)]);
+          flash(id, toldAbout(s, "The repair finished."), RUN_ENDING_TONE[runEnding(s)]);
           return true;
         }
         // a single fix finished (admin / local driver; the browser starts
         // campaigns, which verify themselves)
         if (s.success === false) {
-          flash(id, s.message || "The fix did not complete — see the review report.", "err");
+          flash(id, toldAbout(s, "The fix did not complete — see the review report."), "err");
           return true;
         }
         // A pending record's fix lands on the working candidate, which may be

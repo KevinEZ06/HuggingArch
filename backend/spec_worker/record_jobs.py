@@ -693,19 +693,22 @@ def launch_repair(record: dict, *, actor_id: str, actor_role: str = "user",
 
         Returns `(what this run said as it ended, its result)`: the campaign
         reports the stop, so the words of the run that stopped it travel back
-        WITH its outcome instead of being read off the shared stream."""
+        WITH its outcome instead of being read off the shared stream — its
+        message AND whatever cause that run published as it ended
+        (`campaign.Said`)."""
         outcome: dict = {}
         with _sw.nested_run_row(key, model_id=model_id, user_id=actor_id,
                                 kind=kind, outcome=outcome):
             result = yield from _as_step(run, phase, outcome)
-        return str(outcome.get("message") or ""), result
+        return _campaign.Said(str(outcome.get("message") or ""),
+                              str(outcome.get("error_kind") or "")), result
 
     def _one_fix(standing: _campaign.Standing):
         key = fix_run_key(actor_id, record_id)
         held, ran, why = _round_slot(key, RecordJob.FIX)
         if ran is not None:
             yield {"type": "log", "text": why}
-            return ran, why, Answers()
+            return ran, _campaign.Said(why), Answers()
         said, (ok, answers) = yield from held.run_here(_round(
             key, RecordJob.FIX.value, fix_run(
                 standing.record, fixer_id=actor_id, fixer_role=actor_role,
@@ -719,7 +722,7 @@ def launch_repair(record: dict, *, actor_id: str, actor_role: str = "user",
         held, ran, why = _round_slot(key, RecordJob.REVIEW)
         if ran is not None:
             yield {"type": "log", "text": why}
-            return ran, why, "error"
+            return ran, _campaign.Said(why), "error"
         said, (ok, verdict) = yield from held.run_here(_round(
             key, RecordJob.REVIEW.value, review_run(
                 standing.record, reviewer_id=actor_id,
@@ -755,7 +758,13 @@ def launch_repair(record: dict, *, actor_id: str, actor_role: str = "user",
                    # the campaign itself read (the refusal, the producer that
                    # could not be read, what the failing run said) — joined
                    # there and nowhere else.
-                   "message": campaign.message, "stop": campaign.stop.key}
+                   "message": campaign.message, "stop": campaign.stop.key,
+                   # Why the run that ended this campaign could not do its
+                   # work: the same field, with the same vocabulary, that
+                   # every single run already ends on, so a repair gets the
+                   # badge its own last round got.
+                   **({"error_kind": campaign.error_kind}
+                      if campaign.error_kind else {})}
         finally:
             _sw.release(run_key)
 

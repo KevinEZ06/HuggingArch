@@ -81,26 +81,28 @@ class Script:
     def fix(self, standing):
         if not self._take_a_run():
             yield {"type": "log", "text": "out of runs"}
-            return campaign.Ran.NO_ALLOWANCE, "No runs left this hour.", Answers()
+            return (campaign.Ran.NO_ALLOWANCE,
+                    campaign.Said("No runs left this hour."), Answers())
         ok, answers, edit = self.fixes[len(self.rounds_run())]
         self.seen.append(("fix", standing.record["spec_yaml"],
                           tuple(it.tag for it in standing.order.items)))
         yield {"type": "log", "text": "fixing"}
         if edit:
             self.record["spec_yaml"] = edit
-        return ok, "", answers
+        return ok, campaign.Said(), answers
 
     def review(self, standing):
         if not self._take_a_run():
             yield {"type": "log", "text": "out of runs"}
-            return campaign.Ran.NO_ALLOWANCE, "No runs left this hour.", ""
+            return (campaign.Ran.NO_ALLOWANCE,
+                    campaign.Said("No runs left this hour."), "")
         self.seen.append(("review", standing.record["spec_yaml"]))
         yield {"type": "log", "text": "reviewing"}
         done = len([s for s in self.seen if s[0] == "review"]) - 1
         ran = self.verdicts[done]
         if isinstance(ran, campaign.Ran):
-            return ran, "", ""
-        return campaign.Ran.DONE, f"Review: {ran.upper()}", ran
+            return ran, campaign.Said(), ""
+        return campaign.Ran.DONE, campaign.Said(f"Review: {ran.upper()}"), ran
 
     def alive(self):
         return len(self.rounds_run()) < self.stopped_after
@@ -475,7 +477,8 @@ def test_a_failed_campaign_says_what_the_run_said():
             yield {"type": "step", "phase": "fix", "success": False,
                    "message": "some earlier line of the log"}
             return (campaign.Ran.FAILED,
-                    "The forward source for acme/Foo is unavailable.",
+                    campaign.Said("The forward source for acme/Foo is "
+                                  "unavailable."),
                     Answers())
 
     done = Talker([_order(CLAIM)] * 2, [None]).run()
@@ -495,7 +498,7 @@ def test_a_run_that_never_started_says_so_and_not_what_the_last_one_said():
             if self.rounds_run():
                 yield {"type": "log", "text": "no room"}
                 return (campaign.Ran.FAILED,
-                        "A fix is already running on this record.",
+                        campaign.Said("A fix is already running on this record."),
                         Answers())
             return (yield from super().fix(standing))
 
@@ -597,3 +600,52 @@ def test_a_campaign_that_repaired_everything_says_no_such_thing():
     done = clean.run()
     assert done.stop is campaign.Stop.VERIFIED and done.repaired
     assert not done.waiting and "reply to them" not in done.message
+
+
+def test_a_campaign_its_agent_stopped_carries_the_cause_not_just_the_words():
+    """A run the model service refused — a spent quota window, a rotated
+    key, a 5xx — ends the campaign on its agent and not on the spec, and the
+    campaign says which in the vocabulary every other run uses
+    (`done.error_kind`). Without it the one fact that decides what the
+    person does next (wait, rather than edit their spec) reached them only
+    as a sentence at the end of a tail of the CLI's standard error."""
+    class Refused(Script):
+        def fix(self, standing):
+            assert self._take_a_run()
+            self.seen.append(("fix", standing.record["spec_yaml"],
+                              tuple(it.tag for it in standing.order.items)))
+            yield {"type": "log", "text": "fixing"}
+            return (campaign.Ran.FAILED,
+                    campaign.Said("Exit code 1: … provider.api_error: 429 "
+                                  "You've reached your 5-hour usage limit.",
+                                  "agent_unavailable"),
+                    Answers())
+
+    done = Refused([_order(CLAIM)] * 2, [None]).run()
+    assert done.stop is campaign.Stop.FAILED
+    assert done.error_kind == "agent_unavailable"
+    assert "5-hour usage limit" in done.message
+
+
+def test_a_review_stopped_at_its_budget_says_so_and_not_only_that_it_stopped():
+    """A review cut off by its time budget ends ITS OWN WAY — it reports
+    `error` rather than failing — so it leaves the campaign through
+    `Stop.UNVERIFIED` and not through `Stop.FAILED`. That is the ending that
+    most needs its words: "it ran out of time, give it more" and "the PASS
+    it wrote does not check out" are different things for a person to do,
+    and the stop's own sentence is the same for both."""
+    class Cut(Script):
+        def review(self, standing):
+            assert self._take_a_run()
+            self.seen.append(("review", standing.record["spec_yaml"]))
+            yield {"type": "log", "text": "reviewing"}
+            return (campaign.Ran.DONE,
+                    campaign.Said("Agent execution exceeded 30 minutes and "
+                                  "was stopped.", "timed_out"),
+                    "error")
+
+    done = Cut([_order(CLAIM)] * 2,
+               [(campaign.Ran.DONE, Answers(), "n_layers: 62")]).run()
+    assert done.stop is campaign.Stop.UNVERIFIED
+    assert done.error_kind == "timed_out"
+    assert done.message.startswith("Agent execution exceeded 30 minutes")

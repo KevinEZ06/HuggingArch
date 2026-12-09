@@ -609,6 +609,11 @@ def test_a_blocked_runs_error_kind_and_gaps_reach_its_log_row(monkeypatch):
         time.sleep(0.01)
     assert rows["row-1"]["error_kind"] == "blocked_by_engine"
     assert rows["row-1"]["engine_gaps"] == gaps
+    # The live job answers with them too, not only the row and not only the
+    # store a restart reads: that is the hop the page takes while the run is
+    # still in this process, and it is where the kind used to be dropped.
+    assert status["error_kind"] == "blocked_by_engine"
+    assert status["engine_gaps"] == gaps
     runtime._jobs.clear()
     runtime._job_store.clear()
     after_restart = runtime.job_status("u|org/m")

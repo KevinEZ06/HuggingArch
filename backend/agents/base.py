@@ -186,6 +186,18 @@ class AgentEnd(str, Enum):
         continuation starts a new session on the task and the draft."""
         return self is not AgentEnd.CONTEXT_EXHAUSTED
 
+    @property
+    def names_a_cause(self) -> bool:
+        """Whether this end says WHY a failed run could not do its work, and
+        so is worth publishing as the run's cause (`done.error_kind`).
+
+        `OK` is not a failure, and `FAILED` is the CLI reporting one it
+        could not name — neither tells a reader anything the run's own
+        verdict does not. The rest are the agent's infrastructure, not the
+        spec: a person reading them waits for a quota window or retries,
+        rather than editing their spec."""
+        return self not in (AgentEnd.OK, AgentEnd.FAILED)
+
 
 def service_status(status: int) -> bool:
     """Whether an HTTP status a CLI quotes is the service's answer rather

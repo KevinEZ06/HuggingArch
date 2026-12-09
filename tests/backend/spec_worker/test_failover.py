@@ -12,6 +12,7 @@ import time
 
 import pytest
 
+import backend._agent_runner.runner as R
 from backend.spec_worker import failover as FO
 from backend.spec_worker import limits
 from backend.spec_worker import overlay
@@ -23,9 +24,13 @@ MODEL = "meta/Foo"
 
 
 def test_every_infrastructure_ending_is_a_run_error_kind():
-    """The run's error kind for an agent ending is the agent's own word."""
+    """The run's error kind for an agent ending is the agent's own word.
+
+    Read from the one place that declares which ends name a cause
+    (`AgentEnd.names_a_cause`, what the runner publishes by), so the set
+    is not written down a second time here to drift against it."""
     from backend.agents.base import AgentEnd
-    infra = {e.value for e in AgentEnd} - {AgentEnd.OK.value, AgentEnd.FAILED.value}
+    infra = {e.value for e in AgentEnd if e.names_a_cause}
     assert infra <= {k.value for k in RunErrorKind}
     assert infra == {"agent_unavailable", "timed_out", "killed",
                      "context_exhausted"}
@@ -121,7 +126,15 @@ class _Agents:
             prep["_run_deadline_at"] = time.time() + self.deadline_in
         if self.session:
             prep["_session_id"] = self.session
-        done = self.dones.pop(0)
+        # This file's subject is failover — which backend a run moves to and
+        # what the worker then does — so the stand-in has to emit the dones
+        # the real stream emits, cause and all, or the worker under test is
+        # reading a stream that does not exist. It applies the real rule
+        # rather than restating it; the rule's own gate is in
+        # tests/backend/_agent_runner/test_runner_names_its_cause.py, and the
+        # `error_kind` assertions below therefore check what the WORKER does
+        # with a cause, not that one was stamped.
+        done = R._with_its_cause(self.dones.pop(0))
         yield 'data: {"type": "log", "text": "working"}\n\n'
         yield f"data: {json.dumps(done)}\n\n"
 

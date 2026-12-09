@@ -70,6 +70,25 @@ def format_usage_log(data: dict) -> str:
     return "usage: " + ", ".join(parts) if parts else ""
 
 
+def _with_its_cause(done: dict) -> dict:
+    """A failed terminal `done` whose agent ended without judging the task
+    says so as the run's `error_kind`, the same word as its `agent_end`.
+
+    Every `done` this module emits passes through one place
+    (`_log_and_yield`), so this is asked once rather than at each of the
+    four sites that build one — and every run driven from here publishes
+    it, not just the one stream that remembered to ask. Without it a fix or
+    review run that died because the model service refused (a quota window,
+    a rotated key, a 5xx) reached its reader as a failure with no cause but
+    a tail of the CLI's standard error, and a repair campaign built on top
+    of it had nothing to carry."""
+    end = done.get("agent_end")
+    if done.get("success") or end is None:
+        return done
+    kind = AgentEnd(end)
+    return {**done, "error_kind": kind.value} if kind.names_a_cause else done
+
+
 def stream_agent_core(
     *,
     key: str,
@@ -227,6 +246,7 @@ def stream_agent_core(
             done_seen[0] = True
             if not text:
                 text = f"success={data.get('success', False)}"
+            data = _with_its_cause(data)
         if text:
             log_file.write(f"[{etype}] {text}\n")
             log_file.flush()

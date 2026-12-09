@@ -33,7 +33,6 @@ from typing import IO, Callable, Generator, Optional, Literal, Tuple
 
 from backend._agent_runner import scrub_paths, stream_agent_core
 from backend._agent_runner.runner import sse as _sse
-from backend.agents.base import AgentEnd
 from backend.custom_id import is_custom_id
 from backend.hf.metadata import stored_without_checkpoint
 from backend.playground.module_bench import bench_in_host
@@ -1682,19 +1681,6 @@ def generation_job(model_id: str, prep_fn, *, stamp: Optional[dict] = None,
     return _run
 
 
-def _ends_on_agent(event: dict) -> dict:
-    """A failed terminal `done` whose agent ended without judging the spec
-    (`agent_end`: unavailable, timed out, killed, context exhausted) names
-    that as the run's `error_kind`: the run did not fail on its spec.
-    `failed` names no cause and leaves the event as it is; a run error kind
-    is the agent's own word for the rest (`RunErrorKind(end)` raises on
-    drift)."""
-    end = event.get("agent_end")
-    if event.get("success") or end in (None, AgentEnd.FAILED.value):
-        return event
-    return {**event, "error_kind": RunErrorKind(end).value}
-
-
 def stream_agent(model_id: str, prep_result: dict, *,
                  run_key: Optional[str] = None,
                  failover=None) -> Generator[str, None, None]:
@@ -1713,7 +1699,8 @@ def stream_agent(model_id: str, prep_result: dict, *,
     the service was unavailable, or from the draft when a round timed out —
     under the same lock, log and overall deadline. Only the last `done`
     leaves this generator; one that ended on the agent's side names it as
-    its `error_kind` (`_ends_on_agent`).
+    its `error_kind` (`_agent_runner.runner._with_its_cause`, which every
+    agent-backed run passes through).
     """
     run_key = run_key or model_id
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1813,7 +1800,6 @@ def stream_agent(model_id: str, prep_result: dict, *,
                     break
                 if evt.get("success") and prep_result.get("done_message"):
                     evt = {**evt, "message": prep_result["done_message"]}
-                evt = _ends_on_agent(evt)
                 final_success = bool(evt.get("success"))
                 yield _sse(evt)
             if continued is None:

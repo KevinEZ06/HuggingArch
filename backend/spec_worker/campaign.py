@@ -188,6 +188,26 @@ class Standing:
 
 
 @dataclass(frozen=True)
+class Said:
+    """What one of a round's runs said as it ended, and the cause it named
+    as it did — whatever ended it, in the one vocabulary that names those
+    (`outcome.RunErrorKind`, published by every run as `done.error_kind`:
+    the agent's own ending, or the verdict a deterministic gate reached
+    about the spec).
+
+    The two travel together because a reader acts on them together: "the
+    model service refused this run" and a tail of the CLI's error output
+    answer different halves of "what do I do now", and the half that
+    decides it was the one being dropped. A refusal that kept a run from
+    starting at all names no cause here — it is already in the words of
+    whoever refused it."""
+
+    message: str = ""
+    #: `RunErrorKind` the run published, "" when it named none
+    error_kind: str = ""
+
+
+@dataclass(frozen=True)
 class Round:
     """One fix and the review that checked it."""
 
@@ -233,6 +253,12 @@ class Campaign:
     #: told "it was deleted, it is waiting on a re-check, or a library spec
     #: replaced it" when one round already knew which.
     reason: str = ""
+    #: Why the run that ended this campaign could not do its work, when the
+    #: cause was its agent and not the spec (`Said.error_kind`). The page
+    #: draws it as the badge every other run with that cause gets, instead
+    #: of leaving a person to find "5-hour usage limit" at the end of a
+    #: thousand characters of standard error.
+    error_kind: str = ""
 
     @property
     def waiting(self) -> tuple:
@@ -306,7 +332,8 @@ class Steps:
     the verdict the review recorded — the reviewer's own word, "error" when
     it reached none. The middle value is that run's own last message,
     returned WITH its outcome rather than read off the shared event stream,
-    so "why did my repair stop" always comes from the run that stopped it.
+    so "why did my repair stop" always comes from the run that stopped it
+    (`Said`: its words, and the cause it named as it ended).
     """
 
     standing: Callable[[frozenset], Standing]
@@ -338,8 +365,14 @@ class _Ledger:
     #: The unread-producer sentences already said in the log.
     told: set = field(default_factory=set)
 
-    def done(self, stop: Stop, reason: str = "") -> Campaign:
-        return Campaign(stop, tuple(self.rounds), reason)
+    def done(self, stop: Stop, said: Said | str = "") -> Campaign:
+        """The campaign, as it ended. `said` is the run that ended it, or
+        the plain words of whoever refused — one of the two, never a third
+        thing the caller assembles."""
+        if isinstance(said, str):
+            said = Said(said)
+        return Campaign(stop, tuple(self.rounds), said.message,
+                        said.error_kind)
 
 
 def run(steps: Steps, *, rounds: int) -> Generator[dict, None, Campaign]:
@@ -408,7 +441,7 @@ def run(steps: Steps, *, rounds: int) -> Generator[dict, None, Campaign]:
         # stored stands; the review is what is skipped.
         stopped = not steps.alive()
         verdict = ""
-        review_ran, review_said = Ran.DONE, ""
+        review_ran, review_said = Ran.DONE, Said()
         fixed = standing
         if fix_ran is Ran.DONE:
             # The review judges what the fix STORED, so the record is read
@@ -446,9 +479,10 @@ def run(steps: Steps, *, rounds: int) -> Generator[dict, None, Campaign]:
             leaves the spec as it was, while a review that never started
             leaves a fix's edits stored and unchecked — the record's latest
             review is still the one from before them."""
-            return ledger.done(stop, (
-                review_said + " The fix before it ran, and what it changed "
-                "is stored; nothing has reviewed it yet."
+            return ledger.done(stop, Said(
+                review_said.message + " The fix before it ran, and what it "
+                "changed is stored; nothing has reviewed it yet.",
+                review_said.error_kind,
             ) if review_ran is which else fix_said)
 
         for which, stop in ((Ran.TAKEN, Stop.TAKEN),
@@ -479,7 +513,14 @@ def run(steps: Steps, *, rounds: int) -> Generator[dict, None, Campaign]:
             # spec this round stored, and the next round would repair on top
             # of it — so the campaign stops and says so, rather than spending
             # its budget building on text nobody checked.
-            return ledger.done(Stop.UNVERIFIED)
+            #
+            # With the review's own words and cause: a review STOPPED AT ITS
+            # TIME BUDGET comes through here and not through `Stop.FAILED`
+            # (it ends on its own terms, reporting `error`), so the ending
+            # that most needs them is this one. "Give it more time" and "the
+            # PASS it wrote does not check out" are different things to do,
+            # and the stop's own sentence tells them apart for nobody.
+            return ledger.done(Stop.UNVERIFIED, review_said)
 
 
 def _nothing_left(ledger: "_Ledger", standing: Standing) -> Stop:

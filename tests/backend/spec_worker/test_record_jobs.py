@@ -13,7 +13,7 @@ import pytest
 import backend.spec_worker as _sw
 from backend.spec_worker import (campaign, overlay, record_jobs, records,
                                  run_claim)
-from backend.spec_worker.outcome import GenerationStatus
+from backend.spec_worker.outcome import GenerationStatus, RunErrorKind
 from backend.spec_worker.work_order import WorkOrder
 from tests.work_orders import review_order
 
@@ -343,6 +343,36 @@ def test_the_job_row_calls_only_a_repaired_spec_a_success(
     done = list(run_fn())[-1]
     assert done["type"] == "done" and done["stop"] == stop.key
     assert done["success"] is success
+
+
+def test_the_job_row_says_why_a_campaign_could_not_do_its_work(
+        offline, stub_agent, monkeypatch):
+    """The last hop of the cause: a repair whose round ended on its agent —
+    the model service refused it, its deadline was spent — publishes that
+    round's `error_kind` on the campaign's own `done`, in the vocabulary
+    every other run ends on.
+
+    Without it the page had the whole story except the half a person acts
+    on: "your repair stopped" and a tail of a CLI's standard error, where
+    the answer was "wait for your quota window, do not touch the spec".
+    Driven through the launcher because the field has to survive the hop
+    from `Campaign` onto the row and the `done` the page reads."""
+    monkeypatch.setattr(record_jobs, "record_bundle", lambda *a: "BUNDLE")
+    monkeypatch.setattr(record_jobs, "fix_seed_bundle", lambda rec: "SEED")
+
+    def refused(steps, rounds=0):
+        yield {"type": "log", "text": "ran"}
+        return campaign.Campaign(
+            stop=campaign.Stop.FAILED,
+            error_kind=RunErrorKind.AGENT_UNAVAILABLE.value)
+    monkeypatch.setattr(campaign, "run", refused)
+    record = _local_record()
+    standing, _reads = _standing_of(record, [WorkOrder()])
+    record_jobs.launch_repair(record, actor_id="u", standing=standing,
+                              allowance=_FREE, on_pass=None)
+    _key, run_fn, _kw = stub_agent["jobs"][0]
+    done = list(run_fn())[-1]
+    assert done["error_kind"] == RunErrorKind.AGENT_UNAVAILABLE.value
 
 
 def test_a_repair_campaign_refuses_a_pending_record(offline, monkeypatch):

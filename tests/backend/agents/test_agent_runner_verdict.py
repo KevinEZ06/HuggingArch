@@ -364,6 +364,9 @@ def test_agent_timeout_reports_actionable_message(monkeypatch, tmp_path):
         "message": "Agent execution exceeded 1 hour and was stopped",
         "timed_out": True,
         "agent_end": "timed_out",
+        # the run ended on its agent, not on its spec, and says so in the
+        # vocabulary every reader of a run's cause uses
+        "error_kind": "timed_out",
     }
 
 
@@ -1035,6 +1038,9 @@ def test_a_timed_out_round_with_nothing_written_ends_on_the_timeout(monkeypatch,
         "message": ("An agent round exceeded its budget of 10 minutes and was "
                     "stopped. Retry, or raise HA_SPEC_ROUND_TIMEOUT_SECONDS"),
         "agent_end": "timed_out",
+        # the run ended on its agent, not on its spec, and says so in the
+        # vocabulary every reader of a run's cause uses
+        "error_kind": "timed_out",
     }]
     assert len(backend.calls) == 1
 

@@ -36,3 +36,23 @@ export const RUN_ENDING_TONE: Record<RunEnding, RunTone> = {
   outstanding: "open",
   unknown: "none",
 };
+
+/**
+ * What a finished run is told to the person who started it: the cause it
+ * named as it ended, then the run's own words.
+ *
+ * Here and not in each flash for the same reason `runEnding` is: four
+ * branches of the account page tell a person how their run ended, every one
+ * of them now carries `error_kind`, and the first one written answered it
+ * for itself. The words for a cause are the badge table's
+ * (`RUN_ERROR_KIND_BADGE`) — said once, in one place, however many readers
+ * there come to be.
+ */
+export function runSaid(
+  run: { error_kind?: string | null; message?: string | null },
+  fallback: string,
+  titleOf: (kind: string) => string | undefined,
+): string {
+  const why = run.error_kind ? titleOf(run.error_kind) : "";
+  return [why, run.message || fallback].filter(Boolean).join(" ");
+}

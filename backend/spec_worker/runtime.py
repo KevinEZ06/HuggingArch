@@ -1453,6 +1453,12 @@ def job_status(run_key: str, cursor: int = 0) -> dict:
             "poll_budget_sec": _LOCK_TTL_SECONDS,
             "agent_cli": job.get("agent_cli"),
             "agent_model": job.get("agent_model"),
+            # What this run ended on, once it has ended (`_terminal`). The
+            # answer about a finished run must not depend on whether its
+            # job is still in memory: the stored answer below carries these,
+            # and a client polling the moment it finished — which is every
+            # client — was reading the branch that did not.
+            **job.get("terminal", {}),
         }
 
     persist = _persist_lookup(run_key)
