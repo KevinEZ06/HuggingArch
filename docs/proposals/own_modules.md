@@ -500,37 +500,81 @@ not applied there yet.
   the design reviewer before anyone builds it.
 - Comparing an own component inside another model is B5; before B5 it is
   refused rather than silently bound to the wrong host.
-- **The door could be chosen by the session alone — decide before B5.**
-  The account door already answers a library-only comparison correctly
-  (`test_a_library_only_compare_asks_for_no_overlay`). If the public door
-  offloaded the same function with `own=None`, a library-only set would
-  have the SAME call key through either door (nothing would be computed
-  twice), and the page could pick its door by session instead of by what
-  is in the set — which would remove the page's three-state door, its use
-  of the library/own disjointness, and the door prefix in the posted
-  identity. "Which name is mine" would then have exactly one derivation,
-  on the server. The cost is the one the design review named: during a
-  records outage a signed-in caller's library-only comparison would be
-  refused too, where today it still runs. It is a product call, not a
-  cleanup, so it is the user's to make — and it should be made before B5
-  widens the overlay, because B5 inherits whichever shape wins. Raised by
-  B4's implementation review, third round.
-- **A serving overlay is rebuilt in place, not swapped.**
-  `overlay.materialize_user_spec` removes the directory and writes it again
-  at the same path, while a bench or an analyze may be reading it — a
-  concurrent pair can read it torn. Older than this plan (two analyses
-  already raced), but B4 adds a reader that holds it for seconds. The fix
-  is an atomic swap (write beside, rename), not a lock. Raised by B4's
-  implementation review. When it lands, it should also absorb what B4 had
-  to carry by hand: "which content is in this directory now" is the step
-  that writes it, so `(record_id, revision)` on the resolved module would
-  become that step's own identity — and the type would declare its
-  identity rather than a dataclass happening to be pickled whole
-  (`offload._call_part`'s `InferenceEstimateRequest` branch is the shape).
-  Raised by B4's design review. **Order:** B4's own review asks for this
-  one FIRST of the follow-ups, because B4 widened the window from
-  milliseconds (two analyses) to seconds (a bench walking the overlay while
-  an Inspector tab rebuilds it).
+- **The door is chosen by the session — DECIDED 2026-12-09 (the user).**
+  Signed out, nothing changes: a public, library-only comparison through
+  the public door. Signed in, the comparison is *the library plus your
+  own*, through the account door. Signing in only ADDS your own models and
+  modules on top of the library; it does not change how the public part of
+  a comparison behaves.
+
+  What that removes: the page's three-state door, its use of the
+  library/own disjointness, and the door prefix in the posted identity.
+  "Which name is mine" then has exactly one derivation, on the server. It
+  is the shape B5 inherits, so it lands before B5 widens the overlay.
+
+  **What a signed-in caller gets while the records are down**
+  (asked for with the decision; this plan's recommendation):
+
+  *Read the records only when the set needs them.* The account door
+  already resolves every entry name against the library
+  (`component_reuse.reusable_components`, the same read
+  `_own_graph_modules` makes). So:
+
+  - every name in the set resolves in the library → no records read at
+    all, `own=None`, and the comparison runs exactly as the public door
+    runs it (the same call key, so nothing is computed twice). A records
+    outage does not touch it, which is what makes "signed in = public plus
+    your own" literally true rather than "signed in = a comparison that
+    also fails when my records do".
+  - a name does not resolve in the library → it can only be one of mine,
+    so the records must be read, and an outage there is refused loudly
+    (`spec_generations.SpecGenerationsUnavailable`, now raised rather than
+    held — see the landed follow-up below). Drawing it as a library
+    component is the silent mis-resolution this plan refuses, and
+    "degrade to library-only" would be exactly that.
+
+	  Not "degrade the whole comparison to library-only" and not "refuse every
+	  signed-in comparison": each is right for one half of the sets and wrong
+	  for the other, and the set itself says which half it is in.
+
+	  This paragraph is about COMPONENT names. The host/base model name has the
+	  opposite precedence, and B5 must keep it: a signed-in caller's own record
+	  of a model wins over a library model with the same id, exactly as every
+	  other account door resolves it (`user_model_record`). So a set that names
+	  a host the caller keeps does read the records, and an outage there is
+	  refused loudly rather than silently comparing the library model.
+
+	  Two things to write down with it. First, **library wins on a name**: a
+  module of mine that has since been merged is resolved by the library,
+  so under this rule the records are not read and the comparison draws the
+  LIBRARY component — consistent with the describe door, which refuses a
+  module name the library already resolves, and with the "a merged module
+  disappears from the picker" follow-up. Second, the library scan is a
+  first-use cost already paid off the loop; the door must ask the same
+  producer the bench asks, not a copy of the name list.
+- ~~**A serving overlay is rebuilt in place, not swapped.**~~ **LANDED
+  2026-12-09** (`fix: a serving overlay a reader holds is never rewritten
+  under it`). `materialize_user_spec` publishes a generation named for its
+  CONTENT (`<model>.g-<sha256[:16]>` of model + spec + serving files +
+  snapshot + the on-disk writer layout),
+  staged in a hidden sibling and published by one `os.rename`; an earlier
+  generation is retired by AGE (`OVERLAY_READ_HOLD_S`, 900 s since it was
+  last handed to a reader), because the only reason it outlives publication
+  is a reader still walking it. The
+  same bundle is the same directory, so a re-save is a no-op rather than a
+  rewrite, and `shared_spec_miss`'s cached specs get it for free. Two
+  tests re-derived `<root>/<user>/<model>` by hand and now read the path
+  the producer returned. Every materialize stamps the hand-out, and both
+  collectors (`_retire_generations` and the root cap) read that one clock;
+  the stored-spec gate asks `iter_published_overlays` for the newest
+  generation of each model instead of re-deriving the leaf name.
+  *Not* absorbed, and still open: the identity half B4's design review
+  asked for — `(record_id, revision)` is still carried on the resolved
+  module by hand rather than being the writing step's own declared
+  identity (`offload._call_part`'s `InferenceEstimateRequest` branch is the
+  shape). The content digest is now a second, independent name for the
+  same thing, which is the argument for doing it: two names for one
+  identity is where drift starts.
 - **`served_row` and `SERVED` live in the hosted transport module.** They
   are a rule over the status vocabulary, whose home is
   `spec_worker/outcome.py` (where `SERVABLE` / `PENDING` / `MUTABLE` are),
@@ -588,7 +632,19 @@ not applied there yet.
   with one reader, so it is decided together with "the door could be chosen
   by the session alone" below — the two are the same question about how
   much the page should know about ownership. Raised by both B4 reviewers.
-- **An outage refusal must be raised, not returned as a keyed result.**
+- ~~**An outage refusal must be raised, not returned as a keyed
+  result.**~~ **LANDED 2026-12-09** (`fix: an outage is not a result, so a
+  job raises it instead of returning it`). The outage stays an exception
+  for as long as it crosses a job boundary: the rule is written on
+  `SpecGenerationsUnavailable`, the sentence has one author
+  (`routes/spec.records_unavailable`),
+  one app handler in `service/ha_api` answers it with one 503,
+  and the two mints stopped catching it. Five doors that caught it only to
+  return that same sentence are gone with it; the two doors that own a
+  status code (the module list's 502, a core estimate's 503) still say it
+  in their own language, and the estimate one now reads the exception
+  instead of sniffing a refusal's `status` string. The find as written:
+
   `_owned_module_bench` answers a records outage as its RESULT, and
   `offload` holds a result for 600s under that call's key
   (`_HOLD_S`/`_settle`) — so a caller whose read failed keeps being handed
@@ -667,6 +723,40 @@ repo) — the model a component is evaluated inside is its **host**.
 
 Appended as each batch lands: who signed, what the must-fixes were, and where
 the batch differed from this plan.
+
+### After B4 — the panel that changes it, and two follow-ups (landed)
+Asked for by the user after trying the editor on their own models: picking
+one of their models did not open the agent panel, a module of theirs was
+not in the list at all, and Stop was not to be found. Three commits, in
+this order (the first two are the follow-ups B4's reviews ranked first):
+
+1. `fix: a serving overlay a reader holds is never rewritten under it` —
+   content-named generations, published by one rename, retired by age.
+2. `fix: an outage is not a result, so a job raises it instead of
+   returning it` — the records outage stays an exception across a job
+   boundary, one author for the sentence, one handler for the answer.
+3. `feat: a model or module of your own opens the panel that changes it` —
+   the page asks which of the caller's RECORDS the box names rather than
+   which model the editor loaded; a module's record IS its host, so it is
+   listed from `/api/account/modules` and opens the same panel. History is
+   offered on the model line, and the panel stays mounted (as a bar with
+   its Stop) while a turn runs, because unmounting it stopped the watching
+   and not the run.
+
+Where this differed from what was asked: the user's note on (3) named
+`spec_generations.update_spec` carrying `offers_component`. It does not
+need to — `update_spec` PATCHes the bundle fields only, so the record's
+sticky column stands through a fix, and the keep-gate reads one producer
+on every path (`worker._offers_component`, which `record_jobs` already
+builds from the record's own column). What is still refused on a module
+record is **Agent Fix and Refine**, and the reason is the prompt, not the
+write: `prepare_fix` builds its task body before the target is attached,
+so the agent would be asked to repair the host without being told it is a
+module's. Lifting it is a prompt change plus narrowing
+`module_refusal_why` to PR/admission, and it is NOT what the drawer
+needed — a module of your own is changed in the drawer by asking the
+agent again, which carries the target already. Left as the follow-up it
+was.
 
 ### B4 — it shows up as a comparison column (landed)
 Both reviewers signed on the sixth read; four of the first five rounds
