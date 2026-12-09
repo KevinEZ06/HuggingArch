@@ -373,10 +373,10 @@ def measured_utilization(row: Mapping[str, Any]) -> Dict[str, Optional[float]]:
 
     Each ratio is None when the number it divides by is missing or zero."""
     def num(key: str) -> float:
-        try:
-            return float(row.get(key) or 0)
-        except (TypeError, ValueError):
-            return 0.0
+        # A measured row's numeric columns are numbers (`benchmarks`
+        # validates them at the file's edge): an unstated one is 0, and a
+        # value that is not a number is a bad row, not a missing peak.
+        return float(row.get(key) or 0)
     tflops, bw = num("achieved_tflops"), num("achieved_bw_gbps")
     peak_tflops, peak_bw = num("peak_tflops_at_test"), num("peak_bw_at_test")
     mfu = tflops / peak_tflops if peak_tflops > 0 else None

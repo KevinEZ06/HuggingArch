@@ -72,9 +72,13 @@ class ShapeProbe:
         """A stand-in node from ALREADY-resolved `axis` / `axes` / `out_shape`.
 
         Deliberately does not take `op`: the `axis_locked` / `permute_to`
-        fallback stays at the caller, because `op` may be `str | OpSpec |
-        CustomOpSpec` and `CustomOpSpec` has no `permute_to` — a direct read
-        would raise. Callers that want the fallback apply it themselves.
+        fallback stays at the caller, which is the side that HAS the op. `op`
+        arrives at `compute_shape_out` as `str | OpSpec | CustomOpSpec`, and
+        a name declares nothing — resolving it is that caller's own step
+        (`_lookup`, which answers None for a name no registry knows). Both
+        spec types declare both fields (`CustomOpSpec.permute_to` is None: a
+        YAML op is not a permute-axes op), so once the caller holds a spec
+        the fallback is a read.
         """
         return cls(axis=axis, axes=axes,
                    out_shape=tuple(out_shape) if out_shape else None)

@@ -1,7 +1,10 @@
 """Price arrived vs required EdgeState as named collectives."""
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from backend.arch.eval.node import Evaluable
 
 from backend.arch import dims
 from backend.arch.eval.dim import floored
@@ -17,7 +20,7 @@ from .value import ONLINE_ATTENTION, PLAIN_VALUE_REDUCERS
 
 
 def lower_diff(rule: Any, arrived: EdgeState, required: EdgeState, *,
-               node: Any = None, input_index: Optional[int] = None,
+               node: "Evaluable", input_index: Optional[int] = None,
                ) -> Tuple[Tuple[str, str], ...]:
     """The collectives one edge's state change needs.
 
@@ -25,6 +28,11 @@ def lower_diff(rule: Any, arrived: EdgeState, required: EdgeState, *,
     the same step also shards that group). A shard gathered whole is an
     `all_gather`. Replicated → sharded is a local slice priced at
     nothing. Anything else is a hard error, not a silent zero.
+
+    `node` is the node this lowering answers for — it names the site in the
+    refusal, so every caller owes one; `input_index` is the port it arrives
+    at, which a lowering with no reader port (a cache write, a stage close)
+    does not have.
     """
     if not isinstance(arrived, EdgeState) or not isinstance(required,
                                                             EdgeState):
@@ -52,7 +60,7 @@ def lower_diff(rule: Any, arrived: EdgeState, required: EdgeState, *,
             out.append((gained.group.id, "all_to_all"))
             return tuple(out)
         raise ValueError(
-            f"{getattr(node, 'display_path', '<edge>')} input "
+            f"{node.display_path} input "
             f"{input_index}: axis cut migration {lost!r} -> "
             f"{gained!r} is not a lowering row: one all_to_all exists "
             "only for the ulysses plan seam moving an identical "
@@ -267,7 +275,7 @@ def cache_write_endpoint(rule: Any, node: Any, arrived: EdgeState, shape: Any
             f"{node.display_path}: dcp crosses KV head shards; "
             "decode context parallelism may only split replica "
             "cells left by KV-head placement") from exc
-    return required, lower_cache_write(rule, 
+    return required, lower_cache_write(rule, node,
         arrived, required, position)
 
 def same_block_ownership(left: AxisLayout,
@@ -279,14 +287,19 @@ def same_block_ownership(left: AxisLayout,
             and left.replica_cells == right.replica_cells
             and left.pad_to == right.pad_to)
 
-def lower_cache_write(rule: Any, arrived: EdgeState, required: EdgeState, position: int
+def lower_cache_write(rule: Any, node: Any, arrived: EdgeState,
+                      required: EdgeState, position: int
         ) -> Tuple[Tuple[str, str], ...]:
-    """Lower a persistent write without fabricating a flow consumer."""
+    """Lower a persistent write without fabricating a flow consumer.
+
+    There is no reader port here — the producer `node` is the site the
+    refusals name.
+    """
     out: List[Tuple[str, str]] = []
     settled = arrived
     if arrived.value is not None:
         settled = arrived.finalized()
-        out.extend(lower_diff(rule, arrived, settled))
+        out.extend(lower_diff(rule, arrived, settled, node=node))
     if settled.layout == required.layout:
         return tuple(out)
     changed = [i for i, (got, need) in enumerate(

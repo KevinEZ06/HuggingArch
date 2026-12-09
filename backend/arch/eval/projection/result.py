@@ -727,8 +727,6 @@ def project_block(resolved: Any, template: str, *, batch: int = 1,
         precision=precision,
     )
 
-    try:
-        report = blocks[isolated.site.block]
-    except KeyError as exc:
-        raise KeyError(f"isolated eval omitted block/component {template!r}") from exc
-    return replace(report, template_name=template)
+    if isolated.site.block not in blocks:
+        raise KeyError(f"isolated eval omitted block/component {template!r}")
+    return replace(blocks[isolated.site.block], template_name=template)

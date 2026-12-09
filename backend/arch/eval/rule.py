@@ -61,6 +61,17 @@ class Rule:
         raise NotImplementedError(
             "the identity rule places nothing; the walk does not ask it")
 
+    @property
+    def placement_context(self) -> Any:
+        """The inputs a stored axis's persistent placement is derived
+        against — deployment, phase, process-group families, rank universe
+        (`layout.weight_endpoints.PlacementContext`; `Any` because eval does
+        not import layout). Asked only of a rule that is not trivial, as
+        `history_state` is; the identity rule distributes nothing, so there
+        is no placement for a physical artifact to read."""
+        raise NotImplementedError(
+            "the identity rule places nothing; the walk does not ask it")
+
     def stage_of(self, analysis: Any
                  ) -> Callable[[Any, int, Optional[int]], int]:
         """`(program, uid, iteration) -> stage`: the pipeline stage node
@@ -68,6 +79,12 @@ class Rule:
         it — runs on at `iteration`. The one answer to which stage a run is
         on. One stage here: nothing is cut."""
         return _one_stage
+
+    def logical_axis_owner(self, extent: Any) -> Any:
+        """The rank group that OWNS one axis rather than cutting it — the
+        request family owning `B` under DP-attention. Nothing is
+        distributed here, so no axis has an owner."""
+        return None
 
     def rank_shapes(self, analysis: Any) -> Any:
         """The rank's tensor shapes — the walk's own, undivided."""

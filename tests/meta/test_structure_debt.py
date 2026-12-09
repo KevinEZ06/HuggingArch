@@ -249,6 +249,36 @@ def test_authored_expressions_have_one_reader():
         f"{sorted(set(offenders) - allowed)}")
 
 
+#: The simplest reading of authored text — "is it a number at all" — had
+#: three spellings before it had an owner (`law_text.literal_int`), and all
+#: three were a digit test: `binding.strip().lstrip("+-").isdigit()` in
+#: `dim_resolution`, the same without the `strip()` in `document`, a bare
+#: `text.isdigit()` in `schema.weights`. Each disagreed with the `int()`
+#: beside it, and with the other two: a stride written `" 0 "` was a literal
+#: to one and an expression to another, a `parts: "+1"` slipped past a `< 2`
+#: rejection, and `"²"` passed a digit test and then raised from `int()`.
+#:
+#: Scoped to `backend/arch` — the layer that reads authored spec text. A
+#: digit test elsewhere (a checkpoint tensor-name segment, a compute
+#: capability, a pid) asks a different question of different text.
+DIGIT_TEST_READERS = {"backend/arch/law_text.py"}
+
+
+def test_asking_whether_authored_text_is_a_number_has_one_reader():
+    """Red on a fourth spelling: every one so far reached for a digit test,
+    so that is what this names. The answer belongs to the module that owns
+    the expression grammar, where it can be held to `int()`'s own."""
+    offenders = sorted(
+        str(path.relative_to(PROJECT_ROOT))
+        for path in _py_files(ARCH)
+        if any(call in path.read_text()
+               for call in ("isdigit(", "isdecimal(", "isnumeric("))
+    )
+    assert set(offenders) <= DIGIT_TEST_READERS, (
+        "ask backend.arch.law_text.literal_int whether authored text is a "
+        f"number: {sorted(set(offenders) - DIGIT_TEST_READERS)}")
+
+
 #: The `custom:` prefix is identity, not registration. Hub metadata and
 #: the CLI both need to know whether an id is one of those; they must
 #: not import each other to find out.

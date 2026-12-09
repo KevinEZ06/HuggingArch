@@ -9,7 +9,7 @@ from backend.arch.eval.analysis import Analysis
 from backend.arch.eval.refusal import node_context
 from backend.arch.eval import cache as cache_mod
 from backend.arch.eval.cache_view import CacheView, cache_view_from_analysis
-from backend.arch.eval.dim import algebra, Dim, value_of
+from backend.arch.eval.dim import algebra, Dim, value_of, varies
 from backend.arch.eval.layer import Layer
 from backend.arch.eval.values import Shape
 from backend.arch import dims as dim_registry
@@ -209,10 +209,7 @@ def _project_state(
     for index, (axis, local, global_) in enumerate(
             zip(declared, local_axes, global_axes, strict=True)):
         local_value = value_of(local)
-        if (
-            getattr(algebra(local_value), "free_symbols", None)
-            or local_value <= 0
-        ):
+        if varies(algebra(local_value)) or local_value <= 0:
             raise ValueError(
                 f"{component.display_path}: recurrent state {name!r} axis "
                 f"{index} `{axis}`, evaluated in carrier "

@@ -87,15 +87,16 @@ def kv_cache_topology(
 ) -> KVCacheTopology:
     """Cached tensors of one component, from the eval cache layer.
 
+    `source` is the resolution the component is isolated out of (a
+    `ResolvedSpec`, the host the component was injected into).
     `site` is the model's call the component is evaluated at
     (`CallSite.of`); None takes its only call, and a component the model
     calls more than once is refused until the caller names one.
     `dim_overrides` rebind model dims before isolation (hybrid templates
     that thin a head count). Resolution failures raise.
     """
-    resolved = getattr(source, "resolved", source)
     entry = cache_of_component(
-        analyze_isolated(resolved, component_name, dim_overrides, site),
+        analyze_isolated(source, component_name, dim_overrides, site),
         component_name,
     )
     tensors = entry.tensors if entry is not None else ()

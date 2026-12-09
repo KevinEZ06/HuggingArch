@@ -134,17 +134,18 @@ class UnknownValue:
     reason: str = ""
 
 
-def join_orthogonal_partials(a: Partial, b: Partial) -> Partial:
+def join_orthogonal_partials(a: Partial, b: Partial) -> Optional[Partial]:
     """Two pending reductions merge into one join-group Partial iff same
-    reducer/schema and ORTHOGONAL groups; anything else finalizes first.
+    reducer/schema and ORTHOGONAL groups; `None` when they never merge, and
+    the caller finalizes the earlier Partial instead. Not raising is the
+    point: every caller has that second legal path, and an exception made
+    the ordinary case look like a failure.
     The join family's groups are the connected joint_components of the union
     linkage — the coarsest family both reductions refine."""
     if a.reducer != b.reducer or a.schema != b.schema:
-        raise ValueError("mixed reducers/schemas never merge — finalize "
-                         "the earlier Partial first")
+        return None
     if not orthogonal(a.group, b.group):
-        raise ValueError("non-orthogonal pending groups never merge — "
-                         "finalize the earlier Partial first")
+        return None
     # Order each joined group by the COORDINATE pair, not by physical
     # rank id: rank-sorted groups lose the product structure and fail
     # orthogonality against a third independent family (the join must be

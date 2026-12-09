@@ -496,13 +496,13 @@ def resolve_symbols(ir, symbols) -> frozenset:
         return out
 
     syms = set(symbols)
-    node, outermost = getattr(ir, "parent", None), ir
+    node, outermost = ir.parent, ir
     while node is not None:
         binding = node.dims_raw or {}
         if binding:
             syms = _substitute(syms, binding)
         node, outermost = node.parent, node
-    block = getattr(outermost, "block_dims_raw", None) or {}
+    block = outermost.block_dims_raw or {}
     if block:
         syms = _substitute(syms, block)
     return frozenset(syms)
@@ -571,6 +571,6 @@ def ir_count_symbols(ir) -> frozenset:
     syms: set = set()
     node = ir
     while node is not None:
-        syms |= symbols_in(getattr(node, "repeat_raw", None))
-        node = getattr(node, "parent", None)
+        syms |= symbols_in(node.repeat_raw)
+        node = node.parent
     return frozenset(syms)

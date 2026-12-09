@@ -1101,16 +1101,13 @@ def parallel_signature(parallel: Any) -> str:
         "pp", "tp_attention", "tp_dense_ffn", "tp_moe_expert",
         "ep_moe", "cp", "dp_attention", "dp_replicas",
     ):
-        v = getattr(parallel, knob, None)
-        if v is None:
-            continue
-        # ParallelConfig declares every knob `int`, so int(v) is a no-op
-        # coercion here. Don't swallow a coercion failure: this string is
-        # the CSV benchmark *identity*, and a silently-dropped knob would
-        # corrupt it into a wrong-but-plausible match (§1).
-        iv = int(v)
-        if iv > 1:
-            pairs.append((knob, iv))
+        # Every knob is a declared `int` on ParallelConfig: read it, and let
+        # a missing one raise. This string is the CSV benchmark *identity*,
+        # and a silently-dropped knob would corrupt it into a
+        # wrong-but-plausible match (§1).
+        v = getattr(parallel, knob)
+        if v > 1:
+            pairs.append((knob, v))
     if not pairs:
         return "tp=1"
     pairs.sort()

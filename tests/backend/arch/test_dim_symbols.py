@@ -96,6 +96,44 @@ def test_floor_division_stays_floor_division():
     assert read_law("a // b") == sp.sympify("a // b")
 
 
+def test_a_literal_is_the_number_int_would_read():
+    """`literal_int` answers "is this text a number, and which one" for the
+    layers that resolve a binding, validate a selector's sign and hold a
+    count of copies. Its answer has to be `int()`'s, in both directions: a
+    text it accepts and `int()` refuses would raise where the caller was
+    told it had a number, and a text `int()` would read and it declines goes
+    down the expression path, where `-1_0` became the number −10 with no
+    sign check left to hold it.
+
+    The oracle is `int()` itself — a different route to the same answer —
+    over every decimal code point Unicode has (`int()` reads those: Arabic
+    and fullwidth digits included) in the positions a sign and a digit
+    separator put them in. The four code points `str.strip()` removes and
+    `int()` does not accept (`\\x1c`-`\\x1f`, the C0 separators) are the one
+    place the two differ, and there this reads the digits the author wrote
+    where the predicate it replaced raised an uncaught ValueError."""
+    from backend.arch.law_text import literal_int
+
+    def by_int(text):
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
+    decimals = [chr(cp) for cp in range(0x110000) if chr(cp).isdecimal()]
+    assert len(decimals) > 600 and "１" in decimals     # fullwidth, not ASCII
+    for digit in decimals:
+        for text in (digit, f"+{digit}", f"-{digit}", f"1{digit}",
+                     f"{digit}1", f"1_{digit}", f"{digit}_1", f" {digit} "):
+            assert literal_int(text) == by_int(text), text
+    # The written forms the three spellings disagreed on, and the shapes a
+    # digit separator makes. Each is what `int()` says, or no number at all.
+    for text in ("0", " 0 ", "+1", "-1", "-0", "007", "1_0", "-1_0",
+                 "1_000_000", "--3", "1__0", "_1", "1_", "", " ", "1 0",
+                 "0x10", "1e3", "1.5", "²", "L - 1", "n_heads"):
+        assert literal_int(text) == by_int(text), text
+
+
 def test_the_schema_and_the_engine_read_alike():
     """`arch.schema` sits below `eval` and compares authored axis text; it
     used to carry its own four-line reader, which bound `Min` as an axis and

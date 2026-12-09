@@ -14,12 +14,18 @@ package, so both `eval.dim` (which builds these laws) and `arch.schema`
 (which sits below `eval` and compares authored axis text) read through it
 rather than each writing the rule out. `tests/backend/arch/test_dim_symbols.py` asserts
 the rule; `tests/meta/test_structure_debt.py` asserts there is one reader.
+
+The simplest reading of such a text is also here (`literal_int`): whether it
+is a number rather than an expression at all. A binding that is a literal is
+resolved without a config and a selector that is a literal is held to its
+sign while the document is validated, so two layers ask it — and asking it
+is still reading authored expression text.
 """
 from __future__ import annotations
 
 import keyword
 import re
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Mapping, Optional
 
 import sympy as sp
 from sympy.core.logic import fuzzy_and
@@ -182,6 +188,51 @@ def read_law(text: str, *, operators: Mapping[str, Any] = LAW_OPERATORS,
         return parse_expr(body, local_dict=local, evaluate=True)
     except Exception as exc:
         raise ValueError(f"cannot read expression {text!r}: {exc}") from exc
+
+
+def literal_int(text: str) -> Optional[int]:
+    """The whole number an authored expression IS, or None where it is an
+    expression over axes (`L - 1`, `d_model // n_heads`) — or nothing at all.
+
+    The one question about this text whose answer is "no names in it": a
+    `dims:` binding that is just `"128"` resolves to 128 without consulting
+    the config or the other dims, a `per_layer` `stride:` of `"2"` can be
+    held to being positive while the document is validated, and a count of
+    copies written `"0"` is no count whichever model it is bound against,
+    where `"n_hash_layers"` is none of those things until a config is in
+    hand. Three layers asked it, each with its own spelling — one
+    `binding.strip().lstrip("+-").isdigit()`, one the same without the
+    `strip()` (so a stride written `" 0 "` was a literal to one reader and
+    an expression to the other), one `text.isdigit()` with no sign peeled at
+    all (so `"+1"` was an expression to it).
+
+    The grammar is `int()`'s own, because the answer is what `int()` would
+    say: an optional sign, then decimal digits in groups a single underscore
+    apart (`1_000`, which is the same thousand to a reader of Python). The
+    predicate has to agree with the `int()` it stands in front of, in both
+    directions —
+
+      * `isdecimal` rather than `isdigit`: `int("²")` raises on a digit that
+        is not a decimal, and `"²".isdigit()` is True;
+      * the sign peeled once rather than stripped: `int("--3")` raises on a
+        string `lstrip("+-")` reads as `"3"`;
+      * the underscores read as digit separators rather than refused:
+        `isdecimal()` alone answered None to `"-1_0"`, which the expression
+        path then read as `-10` — a number, past the sign check that was the
+        point of asking.
+
+    A text this answers None to is read as the expression it is, which is
+    where `"--3"` was read before — SymPy makes it 3.
+    """
+    body = text.strip()
+    digits = body[1:] if body[:1] in ("+", "-") else body
+    # Every group non-empty and decimal: that is exactly the text `int()`
+    # reads, so nothing this accepts can raise from the `int()` below
+    # (`tests/backend/arch/test_dim_symbols.py` checks the two agree over
+    # every decimal code point there is).
+    if not all(group.isdecimal() for group in digits.split("_")):
+        return None
+    return int(body)
 
 
 def as_written(extremum: Any, *args: Any) -> Any:

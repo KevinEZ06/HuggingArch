@@ -65,7 +65,7 @@ def extract_spec_ops(block: Any) -> List[StructOp]:
     A synthetic "return" is appended pointing at `block.outputs` so the
     tail matches the forward-side shape.
     """
-    if block is None or not getattr(block, "graph", None):
+    if not block.graph:
         return []
 
     graph = dict(block.graph)
@@ -75,8 +75,8 @@ def extract_spec_ops(block: Any) -> List[StructOp]:
 
     for name in order:
         node = graph[name]
-        inputs = list(getattr(node, "inputs", []) or [])
-        op = getattr(node, "op", "")
+        inputs = list(node.inputs or [])
+        op = node.op or ""
         if op == "add":
             ops.append(StructOp(kind="add", inputs=inputs, output=name))
         elif op in _TENSOR_MATH_OPS:
@@ -92,5 +92,5 @@ def extract_spec_ops(block: Any) -> List[StructOp]:
             ops.append(StructOp(kind="call", name=name, inputs=inputs, output=name))
 
     ops.append(StructOp(kind="return",
-                        inputs=list(getattr(block, "outputs", []) or [])))
+                        inputs=list(block.outputs or [])))
     return ops

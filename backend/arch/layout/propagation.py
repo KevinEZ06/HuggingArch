@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 from backend.arch import dims
 from backend.arch.schema.custom_ops import CustomOpSpec
 from backend.arch.eval.analysis import TensorRow
-from backend.arch.eval.dim import (algebra, exact, require_equal,
+from backend.arch.eval.dim import (algebra, exact, is_, require_equal,
                                    require_multiple, same_law, value_of)
 from backend.arch.eval.refusal import SpecRefusal
 from backend.arch.eval.rule import Rule
@@ -657,15 +657,20 @@ class LayoutPropagation(Rule):
                 published)
 
     def internal(self, required: Sequence[EdgeState], produced: EdgeState, *,
-                 node: Any = None,
+                 node: Any,
                  ) -> List[Tuple[str, EdgeState, Tuple[Tuple[str, str], ...]]]:
         """Collectives that happen inside a node, not on an input edge.
 
         Ulysses restore, MoE dispatch / combine, and the cached-producer
         gather.
+
+        `node` is the node they happen inside, and every caller owes one: a
+        collective keyed off a node nobody named is one that silently does
+        not get counted, and an uncounted collective reads as a faster
+        deployment than the one being priced.
         """
-        op_name = node.op if node is not None else None
-        if node is not None and node.uid in self._producer_gathers:
+        op_name = node.op
+        if node.uid in self._producer_gathers:
             entered = self._producer_gathers.pop(node.uid)
             return [("out", entered,
                      ((self.resident_sequence_family.id, "all_gather"),))]
@@ -836,11 +841,8 @@ class LayoutPropagation(Rule):
                 False,
             ) if self.residual_sequence_family is not None else None,
         }
-        is_exact = getattr(extent, "is_", None)
-        if not callable(is_exact):
-            return None
         for name, owner in owners.items():
-            if owner is not None and is_exact(name):
+            if owner is not None and is_(extent, name):
                 return owner
         return None
 
@@ -1178,7 +1180,7 @@ class LayoutPropagation(Rule):
             if state is None:
                 continue
             src = refs[i].src if i < len(refs) else None
-            target = (weights if src is not None and is_identity_source(getattr(src, "op", ""))
+            target = (weights if src is not None and is_identity_source(src.op or "")
                       else activations)
             target.append((i, state))
         # An activation wins when there is one. Where there is none, the
@@ -1254,17 +1256,17 @@ class LayoutPropagation(Rule):
         aligned(left, right, where=node.display_path, what=what)
 
     def lower_diff(self, arrived: EdgeState, required: EdgeState, *,
-                   node: Any = None, input_index: Optional[int] = None,
+                   node: Any, input_index: Optional[int] = None,
                    ) -> Tuple[Tuple[str, str], ...]:
         return _price(self, arrived, required, node=node,
                       input_index=input_index)
 
-    def close_stage(self, state: EdgeState, *,
+    def close_stage(self, state: EdgeState, *, node: Any,
                     interface: Optional[EdgeState] = None,
                     stage_uid: Optional[int] = None,
                     ) -> Optional[Tuple[EdgeState,
                                         Tuple[Tuple[str, str], ...]]]:
-        return _close_stage(self, state, interface=interface,
+        return _close_stage(self, state, node=node, interface=interface,
                             stage_uid=stage_uid)
 
     def close_analysis(self, analysis: Any) -> Any:

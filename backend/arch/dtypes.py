@@ -274,7 +274,7 @@ def dtype_bits(dtype: str) -> float:
     return dtype_bytes(dtype) * 8
 
 
-def native_dtype(config: Any) -> Optional[str]:
+def native_dtype(config: Optional[Mapping[str, Any]]) -> Optional[str]:
     """The precision a checkpoint stores anything no scheme covers at.
 
     `config.torch_dtype` — `dtype` in newer transformers — and it is a
@@ -292,8 +292,7 @@ def native_dtype(config: Any) -> Optional[str]:
     if config is None:
         return None
     for key in ("torch_dtype", "dtype"):
-        raw = (config.get(key) if isinstance(config, Mapping)
-               else getattr(config, key, None))
+        raw = config.get(key)
         if raw:
             name = from_torch_name(raw)
             if name is None:

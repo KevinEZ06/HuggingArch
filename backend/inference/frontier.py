@@ -104,29 +104,24 @@ def parallel_mode(parallel: Any) -> str:
     """
     if parallel is None:
         return SINGLE_GPU_MODE
-    degree = max(1, int(getattr(parallel, "cluster_size", 1) or 1))
+    degree = parallel.cluster_size
     if degree == 1:
         return SINGLE_GPU_MODE
-    fields = {
-        name: int(getattr(parallel, name, 1) or 1)
-        for name in ("dp_attention", "cp", "tp_attention", "tp_dense_ffn",
-                     "tp_moe_expert", "ep_moe")
-    }
-    if (fields["dp_attention"] == degree and fields["ep_moe"] == degree
-            and fields["cp"] == 1 and fields["tp_attention"] == 1):
+    if (parallel.dp_attention == degree and parallel.ep_moe == degree
+            and parallel.cp == 1 and parallel.tp_attention == 1):
         return "dp_ep"
-    if (fields["cp"] == degree and fields["ep_moe"] == degree
-            and fields["dp_attention"] == 1
-            and fields["tp_attention"] == 1):
+    if (parallel.cp == degree and parallel.ep_moe == degree
+            and parallel.dp_attention == 1
+            and parallel.tp_attention == 1):
         return "cp_ep"
-    if (fields["tp_attention"] == degree
-            and fields["tp_dense_ffn"] == degree
-            and fields["ep_moe"] == degree):
+    if (parallel.tp_attention == degree
+            and parallel.tp_dense_ffn == degree
+            and parallel.ep_moe == degree):
         return "tp_ep"
-    if (fields["tp_attention"] == degree
-            and fields["tp_dense_ffn"] == degree
-            and fields["tp_moe_expert"] == degree
-            and fields["ep_moe"] == 1):
+    if (parallel.tp_attention == degree
+            and parallel.tp_dense_ffn == degree
+            and parallel.tp_moe_expert == degree
+            and parallel.ep_moe == 1):
         return "tp_tp"
     return "custom"
 

@@ -78,29 +78,28 @@ class TestGroupRelations(unittest.TestCase):
 
 
 class TestConstructionIsTheOnlyDoor(unittest.TestCase):
-    def test_raw_single_cell_block_rejected(self):
-        with self.assertRaises(ValueError):
-            layout.Block(group=TP8, replica_cells=(tuple(range(8)),))
-
-    def test_raw_noncovering_cells_rejected(self):
-        with self.assertRaises(ValueError):
-            layout.Block(group=TP8, replica_cells=((0, 1), (2, 3)))
+    def test_raw_block_and_segment_construction_is_rejected(self):
+        b = layout.sharded(TP8)
+        for case, bad in (
+            ("a single unpadded cell is Replicated",
+             lambda: layout.Block(group=TP8,
+                                  replica_cells=(tuple(range(8)),))),
+            ("cells do not cover the group's coordinates",
+             lambda: layout.Block(group=TP8, replica_cells=((0, 1), (2, 3)))),
+            ("a single segment is its child",
+             lambda: layout.Segmented(segments=((0, 8, b),))),
+            ("segments leave a gap instead of tiling",
+             lambda: layout.Segmented(segments=((0, 8, b), (9, 8, b)))),
+            ("a segment extent is not positive",
+             lambda: layout.Segmented(segments=((0, 8, b), (8, 0, b)))),
+        ):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                bad()
 
     def test_pad_to_must_be_a_positive_integer(self):
         for pad_to in (0, True, 1.5):
             with self.subTest(pad_to=pad_to), self.assertRaises(ValueError):
                 layout.block(TP8, SINGLETONS8, pad_to=pad_to)
-
-    def test_raw_single_segment_rejected(self):
-        with self.assertRaises(ValueError):
-            layout.Segmented(segments=((0, 8, layout.sharded(TP8)),))
-
-    def test_raw_negative_or_gapped_segments_rejected(self):
-        b = layout.sharded(TP8)
-        with self.assertRaises(ValueError):
-            layout.Segmented(segments=((0, 8, b), (9, 8, b)))
-        with self.assertRaises(ValueError):
-            layout.Segmented(segments=((0, 8, b), (8, 0, b)))
 
     def test_segment_extents_are_integral_and_valid_for_each_child(self):
         rep = layout.replicated(TP8.ranks())
@@ -478,13 +477,13 @@ class TestValueAndJoin(unittest.TestCase):
         self.assertEqual(abc.group.ranks(), frozenset(range(8)))
         self.assertEqual(len(abc.group.groups), 1)
 
-    def test_non_orthogonal_partials_refuse(self):
-        with self.assertRaises(ValueError):
-            layout.join_orthogonal_partials(layout.Partial(reducer=layout.SUM, group=TP8),
-                             layout.Partial(reducer=layout.SUM, group=TP8))
-        with self.assertRaises(ValueError):
-            layout.join_orthogonal_partials(layout.Partial(reducer=layout.SUM, group=TP4),
-                             layout.Partial(reducer=layout.MAX, group=DP2))
+    def test_non_orthogonal_partials_do_not_merge(self):
+        self.assertIsNone(layout.join_orthogonal_partials(
+            layout.Partial(reducer=layout.SUM, group=TP8),
+            layout.Partial(reducer=layout.SUM, group=TP8)))
+        self.assertIsNone(layout.join_orthogonal_partials(
+            layout.Partial(reducer=layout.SUM, group=TP4),
+            layout.Partial(reducer=layout.MAX, group=DP2)))
 
 
 class TestExpectedRoutedLoad(unittest.TestCase):
@@ -570,12 +569,8 @@ class TestReductionHomomorphism(unittest.TestCase):
         self.assertTrue(layout.may_defer_reduction(law, inputs, self.yes,
                                     frozenset({"bias_absent"})))
         self.assertFalse(layout.may_defer_reduction(law, inputs, self.yes, frozenset()))
-
-    def test_linear_needs_invariant_weight(self):
-        law = layout.HOMOMORPHISM_REGISTRY["linear"]
-        inputs = (("in", self.p),)
-        self.assertFalse(layout.may_defer_reduction(law, inputs, lambda s, c: False,
-                                     frozenset({"bias_absent"})))
+        self.assertFalse(layout.may_defer_reduction(
+            law, inputs, lambda s, c: False, frozenset({"bias_absent"})))
 
     def test_combine_needs_invariant_gate(self):
         # Real arity: (expert_out, routing) — the routing operand IS the
@@ -586,19 +581,13 @@ class TestReductionHomomorphism(unittest.TestCase):
         routing_cut = lambda s, c: s != "routing"
         self.assertFalse(layout.may_defer_reduction(law, inputs, routing_cut))
 
-    def test_add_partial_plus_complete_rejected(self):
-        law = layout.HOMOMORPHISM_REGISTRY["add"]
-        self.assertFalse(layout.may_defer_reduction(
-            law, (("a", self.p), ("b", layout.COMPLETE)), self.yes))
-
-    def test_add_matching_partials_merge(self):
-        law = layout.HOMOMORPHISM_REGISTRY["add"]
-        self.assertTrue(layout.may_defer_reduction(
-            law, (("a", self.p), ("b", self.p)), self.yes))
-
-    def test_mixed_pending_states_never_merge(self):
+    def test_add_merges_two_pending_states_iff_they_are_the_same_one(self):
         law = layout.HOMOMORPHISM_REGISTRY["add"]
         other = layout.Partial(reducer=layout.SUM, group=TP4)
+        self.assertTrue(layout.may_defer_reduction(
+            law, (("a", self.p), ("b", self.p)), self.yes))
+        self.assertFalse(layout.may_defer_reduction(
+            law, (("a", self.p), ("b", layout.COMPLETE)), self.yes))
         self.assertFalse(layout.may_defer_reduction(
             law, (("a", self.p), ("b", other)), self.yes))
 

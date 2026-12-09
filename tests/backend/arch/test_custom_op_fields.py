@@ -69,19 +69,21 @@ def test_weight_shape_declares_nonlinear_weight_leaf():
     assert resolve_shape_template(op.weight_shape, {"d_head": 4096}) == (4096,)
     # unbound dim → None (not a spurious leaf)
     assert resolve_shape_template(op.weight_shape, {"d_head": 0}) is None
-
-
-def test_embedding_shape_two_dims():
-    # `V` rather than `n_vocab`: the table's row count is an axis of THIS op's
-    # weight, and a name vocab parallelism divides would size it from the
-    # policy instead of from the call. `params` may still say `n_vocab` — a
-    # cost expression is allowed to read the model's own quantity.
-    op = build_custom_op_spec(
+    # A MULTI-axis template resolves to the matching pair — the property
+    # this asserts, and the one the deleted embedding test held.
+    #
+    # The fixture writes `V` rather than `n_vocab` as a note, not as a
+    # property: the table's row count is an axis of THIS op's weight, while
+    # `params` may read `n_vocab`, the model's own quantity. Nothing refuses
+    # the other spelling (`resolve_shape_template` substitutes by name, and
+    # `CustomOpSpec.weight_shape` offers `[n_vocab, d_model]` as its own
+    # example), so an assertion here would pass either way and claim a
+    # coverage it does not have.
+    table = build_custom_op_spec(
         "custom_embed",
         _cop(params="n_vocab * d_model", weight_shape=["V", "d_model"]))
-    from backend.arch.ops import resolve_shape_template
     assert resolve_shape_template(
-        op.weight_shape, {"V": 152064, "d_model": 4096}) == (152064, 4096)
+        table.weight_shape, {"V": 152064, "d_model": 4096}) == (152064, 4096)
 
 
 def test_axis_rewrite_without_out_key_is_rejected():
@@ -201,6 +203,7 @@ def _custom_ir(**kw):
         dim=None,
         dim_raw=None,
         dims_raw={"In": "d_model", "Out": "d_ffn"},
+        block_dims_raw={},
         multiplicity=1,
         role="ffn_moe",
         template="t",

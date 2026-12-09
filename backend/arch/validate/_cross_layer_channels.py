@@ -187,7 +187,7 @@ def run_cross_layer_checks(model_id: str, resolved) -> List[dict]:
     """Return a list of cross-layer stream warnings."""
     warnings: List[dict] = []
     source = _recorded_source(model_id)
-    spec = getattr(resolved, "spec", resolved)
+    spec = resolved.spec
 
     # Streams declared on the layer stack, and who writes and reads them.
     # An inner stream is its declaring stack's (`ArchSpec.stream_names`); a

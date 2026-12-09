@@ -131,7 +131,8 @@ def test_t1_one_send_serves_a_fan_out():
     assert analysis.input_states[(side_r.uid, 1)] == handed
     required = analysis.input_states[(side_b.uid, 1)]
     assert required != handed
-    assert lower_diff(analysis.rule, handed, required) == ()
+    assert lower_diff(analysis.rule, handed, required,
+                      node=side_b, input_index=1) == ()
     assert dict((s.uid, r) for s, r in placement.repairs(analysis, hop)) == {
         side_r.uid: (), side_b.uid: ()}
 
@@ -181,7 +182,8 @@ def test_t3_a_hop_is_a_plain_send_then_each_sink_repairs():
     handed = placement.handed_state(analysis, hop.producer)
     side_b = _named(analysis, "side_b")
     assert lower_diff(analysis.rule, handed,
-                      analysis.input_states[(side_b.uid, 1)]) == ()
+                      analysis.input_states[(side_b.uid, 1)],
+                      node=side_b, input_index=1) == ()
 
 
 def test_t4_a_value_read_on_several_later_stages_is_relayed_once_per_cut():

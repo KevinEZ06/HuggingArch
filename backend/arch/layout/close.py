@@ -1,7 +1,10 @@
 """Stage and analysis close: interface fixed point, cache write, model output."""
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from backend.arch.eval.node import Evaluable
 
 from backend.arch.eval.cache import cached_node_uids
 from backend.arch.eval.transition import Redistribute, RedistributeSite
@@ -12,7 +15,7 @@ from .lower import lower_diff
 from .stages import StagePlacement
 
 
-def close_stage(rule: Any, state: EdgeState, *,
+def close_stage(rule: Any, state: EdgeState, *, node: "Evaluable",
                 interface: Optional[EdgeState] = None,
                 stage_uid: Optional[int] = None,
                 ) -> Optional[Tuple[EdgeState,
@@ -21,6 +24,9 @@ def close_stage(rule: Any, state: EdgeState, *,
 
     Top-level stages have no such interface; they only finalize pending
     values such as the vocabulary embedding reduction.
+
+    `node` is the stage's last node, the producer of `state`: the close has
+    no reader port, and that producer is the site the lowering names.
     """
     if not isinstance(state, EdgeState):
         raise ValueError(
@@ -42,7 +48,7 @@ def close_stage(rule: Any, state: EdgeState, *,
             "interface expansion is a later increment")
     if state.value is None:
         return None
-    return exit_state, lower_diff(rule, state, exit_state)
+    return exit_state, lower_diff(rule, state, exit_state, node=node)
 
 def close_analysis(rule: Any, analysis: Any) -> Any:
     """Persistent writes and model outputs after the forward walk.
@@ -174,7 +180,7 @@ def _output_record(rule: Any, analysis: Any, node: Any) -> List[Any]:
         records.append(Redistribute(
             node=node.uid, input_index=-3, producer=node.uid,
             arrived=state, required=required,
-            collectives=rule.lower_diff(state, required),
+            collectives=rule.lower_diff(state, required, node=node),
             site=RedistributeSite.MODEL_OUTPUT))
     return records
 

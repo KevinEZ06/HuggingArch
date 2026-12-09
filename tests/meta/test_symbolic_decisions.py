@@ -159,7 +159,6 @@ ALLOWED_DECISIONS = {
     # The scan names it because `positions(cache_len, ...)` takes an `Extent`.
     "backend/arch/eval/cache.py::CachedTensor.bytes_at::bare-division",
     "backend/arch/eval/cache.py::_consumer_law.agreed::equality-decision",
-    "backend/arch/eval/cache.py::_row_split::except-TypeError",
     "backend/arch/eval/cache.py::positions_at::except-TypeError",
     # Three divisions in the Python-FLOAT display domain, which is where
     # these three functions are declared to answer: `-> Dict[Optional[int],
@@ -282,13 +281,11 @@ ALLOWED_DECISIONS = {
     "backend/arch/layout/moe.py::permute::bare-division",
     "backend/arch/layout/moe.py::permute::zero-test",
     "backend/arch/layout/persistent.py::_count::order-decision",
-    "backend/arch/layout/persistent.py::_integer::except-TypeError",
     "backend/arch/layout/persistent.py::active_parameters_by_stack::equality-decision",
     "backend/arch/layout/persistent.py::active_parameters_by_stack::equality-decision#2",
     "backend/arch/layout/physical.py::_validate_kernel_shape::equality-decision",
     "backend/arch/layout/physical_cache.py::_project_state::order-decision",
     "backend/arch/layout/physical_cache.py::_project_state::order-decision#2",
-    "backend/arch/layout/physical_cache.py::_project_state::zero-test",
     "backend/arch/layout/physical_cache.py::cache_geometry::equality-decision",
     "backend/arch/layout/physical_cost.py::_project_flops.env_guard.guard::order-decision",
     "backend/arch/layout/propagation.py::LayoutPropagation._finalize_cached_producer::order-decision",

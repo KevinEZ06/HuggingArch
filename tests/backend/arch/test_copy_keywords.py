@@ -55,12 +55,54 @@ def test_an_arrangement_needs_copies_to_arrange():
         GraphNode(op="silu", inputs=["x"], active="n_experts_active")
 
 
+def test_the_keyword_the_author_wrote_is_published_beside_the_count():
+    """A reader that refuses a count has to quote a word a spec can contain.
+    `copies` is a property name — this model is `extra="forbid"`, so no yaml
+    can carry it — and which keywords do carry a count is this class's fact,
+    not something a caller passes in."""
+    bank = GraphNode(op="blk", inputs=["x"], repeat="n_experts")
+    tower = GraphNode(op="blk", inputs=["x"], chain="n_vis_layers")
+    assert bank.copies_written == ("repeat", "n_experts")
+    assert tower.copies_written == ("chain", "n_vis_layers")
+    assert GraphNode(op="silu", inputs=["x"]).copies_written is None
+
+
+def test_a_blank_count_is_not_a_count():
+    """The other half of the silence a count that does not resolve was. The
+    reader asked `if node.copies:`, so an empty one was neither a count nor
+    an absent one: the node kept a multiplicity of 1 and its whole subtree
+    was stored and priced once. A count written `" "` got as far as the walk
+    and raised there, being truthy — the same two characters of difference,
+    the opposite outcome. Both are refused where they are written now."""
+    for keyword, extra in (("repeat", {}), ("chain", {}),
+                           ("active", {"repeat": "2"})):
+        for text in ("", " "):
+            with pytest.raises(ValueError, match="blank is not a count"):
+                GraphNode(op="blk", inputs=["x"], **{keyword: text}, **extra)
+
+
+def test_a_literal_count_is_refused_where_it_is_written():
+    """What Layer 1 can decide, Layer 1 decides: a literal is the same count
+    against every model, so a node written off in all of them is refused at
+    the place it is authored. A count that is a dim EXPRESSION says nothing
+    about its value until a config is in hand — `repeat: n_shared_experts`
+    resolves to 0 in 36 corpus sites, which is how a binding switches a node
+    off — so it passes here and is held by the walk."""
+    for text in ("0", " 0 ", "-1", "+0", "-1_0"):
+        with pytest.raises(ValueError, match="is no count"):
+            GraphNode(op="blk", inputs=["x"], repeat=text)
+    with pytest.raises(ValueError, match="is no count"):
+        GraphNode(op="blk", inputs=["x"], repeat="2", active="0")
+    assert GraphNode(op="blk", inputs=["x"],
+                     repeat="n_shared_experts").copies == "n_shared_experts"
+
+
 # --- the engine reads the keyword -------------------------------------------
 
 _SPEC = """
 match: {{ model_type: [_copy_kw] }}
 dims: {{ d_model: config.hidden_size, n_layers: config.num_hidden_layers,
-        n_vocab: config.vocab_size }}
+        n_vocab: config.vocab_size, n_shared_experts: "0" }}
 blocks:
   inner:
     graph:
@@ -69,7 +111,7 @@ blocks:
     outputs: [w]
   prod:
     graph:
-      body: {{ op: inner, in: x, {keyword}: "2" }}
+      body: {{ op: inner, in: x, {keyword}: "{count}"{active} }}
     outputs: [body]
 model_inputs:
   input_ids: {{ kind: tokens }}
@@ -85,8 +127,12 @@ model:
 """
 
 
-def _analyze(keyword: str):
-    """The same two-copy node spelled `repeat:` and spelled `chain:`."""
+def _analyze(keyword: str, count: str = "2", active: str = ""):
+    """The same two-copy node spelled `repeat:` and spelled `chain:`.
+
+    `count` is the text the author wrote the count as, and `active` any
+    extra mapping entry to put beside it (`, active: "1"`), so a test can
+    hand the walk a count that is not a count."""
     import os
     import tempfile
 
@@ -96,7 +142,7 @@ def _analyze(keyword: str):
     from backend.arch.spec_tree import iter_tree
 
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-        f.write(_SPEC.format(keyword=keyword))
+        f.write(_SPEC.format(keyword=keyword, count=count, active=active))
         path = f.name
     loader = SpecLoader()
     try:
@@ -135,6 +181,31 @@ def test_the_keyword_is_carried_and_not_yet_priced():
     _, banked = _analyze("repeat")
     assert chained.total().flops == banked.total().flops
     assert chained.total().params == banked.total().params
+
+
+def test_a_count_this_binding_leaves_a_law_is_refused_here():
+    """A count is not an extent of the walk. The IR declares it an `int`
+    (`SpecIRNode.repeat` / `active`, beside `multiplicity: int`) and
+    `Program.contributions` counts with it, so a law reaching those fields
+    is a TypeError in a consumer far from the node and with no node named
+    (`int(node.repeat) > 1`). It is refused where it resolves, quoting the
+    keyword the author wrote; the expression stays readable as
+    `repeat_raw` / `active_raw` for a consumer that re-resolves it."""
+    for keyword in ("repeat", "chain"):
+        with pytest.raises(ValueError, match=f"`{keyword}: s_ctx` resolves"):
+            _analyze(keyword, count="s_ctx")
+    with pytest.raises(ValueError, match="`active: s_ctx` resolves"):
+        _analyze("repeat", active=', active: "s_ctx"')
+
+
+def test_an_active_subset_that_is_no_count_fails_the_analyze():
+    """`active:` unwritten is every copy; a written one that resolves to no
+    count used to land on the count of copies, so a bank whose active subset
+    was a typo was priced as if every expert ran. Unlike a `repeat:` of 0,
+    which switches the node off, nothing skips a bank whose `active:` came
+    out zero — it would be a subtree priced at no FLOPs at all."""
+    with pytest.raises(ValueError, match="`active: n_shared_experts` resolv"):
+        _analyze("repeat", active=', active: "n_shared_experts"')
 
 
 # --- the corpus's sites -----------------------------------------------------

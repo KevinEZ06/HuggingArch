@@ -89,13 +89,15 @@ class MemoryBackend:
     kept in memory at all — a tier behind this one still holds it. The
     budget counts JSON bytes, not the Python objects a value is held as,
     which are several times larger: a caller sizes it with that factor in
-    mind, per process that holds one."""
+    mind, per process that holds one. A tier whose values are working
+    objects rather than JSON payloads is given its own rule instead
+    (`measure_with`, whose contract is stated at `KeyedCache.__init__`'s
+    `size_of`)."""
 
-    def __init__(self, max_entries: int = 256, max_bytes: Optional[int] = None,
-                 *, size_of: Optional[Callable[[Any], int]] = None):
+    def __init__(self, max_entries: int = 256, max_bytes: Optional[int] = None):
         self._max = max_entries
         self._max_bytes = max_bytes
-        self._size_of = size_of or _json_size_of
+        self._size_of: Callable[[Any], int] = _json_size_of
         self._store: "collections.OrderedDict[str, Any]" = collections.OrderedDict()
         self._sizes: dict[str, int] = {}
         #: Keys whose value grew since it was measured (`resize`), their
@@ -105,6 +107,36 @@ class MemoryBackend:
         self._grown: set[str] = set()
         self._bytes = 0
         self._lock = threading.Lock()
+
+    def measure_with(self, size_of: Callable[[Any], int]) -> None:
+        """Size the values this tier holds with `size_of` rather than by
+        serialising them — the rule a tier of working objects needs
+        (`deep_size_of`). The rule's contract is stated where a caller
+        supplies one (`KeyedCache.__init__`'s `size_of`); this is the
+        backend-protocol method that cache installs it through, so it stays
+        public, and the two below are what makes its invariant true rather
+        than documented.
+
+        ONE rule, and installed before the tier holds anything. An entry
+        accounted by one rule and evicted under another is a budget that
+        says nothing, so a tier that already holds entries refuses. And a
+        rule already installed is never replaced: a cache in front of this
+        tier installs its own at construction (adapted to the entry shape
+        it stores), so a hook put straight onto the tier behind it — the
+        very shape mismatch that adaptation exists for — is refused instead
+        of quietly winning."""
+        with self._lock:
+            if self._size_of is not _json_size_of:
+                raise ValueError(
+                    "this tier already has a size rule and a tier takes "
+                    "one; a cache in front of it installs its own "
+                    "(KeyedCache(size_of=...))")
+            if self._store:
+                raise ValueError(
+                    f"this tier already holds {len(self._store)} entries, "
+                    "accounted by the rule it held them under; a size rule "
+                    "is installed before the tier holds anything")
+            self._size_of = size_of
 
     def get(self, key: str) -> Optional[Any]:
         with self._lock:
@@ -648,6 +680,11 @@ class KeyedCache:
     user's private calibration) stays on the local tiers only — those requests
     neither read nor write the remote tier. Unbound (``remote=None``, e.g. OSS
     self-host without Supabase) → local-only, exactly as before.
+
+    ``size_of`` is how the local tier measures a value against its byte
+    budget, for a cache whose values are working objects rather than JSON
+    payloads (`deep_size_of`); its contract is stated at the parameter,
+    where a caller supplies one.
     """
 
     def __init__(
@@ -657,6 +694,7 @@ class KeyedCache:
         *,
         single_flight: bool = False,
         remote: Any = None,
+        size_of: Optional[Callable[[Any], int]] = None,
     ):
         self.name = name
         self._backend = backend
@@ -667,6 +705,28 @@ class KeyedCache:
         #: the table holds only keys in flight.
         self._key_locks: dict[str, list] = {}
         self._locks_guard = threading.Lock()
+        if size_of is not None:
+            # `size_of` is a rule over the VALUE this cache's caller put,
+            # and over nothing else — the one statement of that contract,
+            # which `MemoryBackend.measure_with` and the class docstring
+            # point at. An entry of this class is the value beside the id
+            # of the trace that computed it, which is this class's own
+            # shape, so the hook is adapted to it right here and that shape
+            # never leaves this module. (A hook written against the entry
+            # instead is the bug this parameter exists for: `WALK_CELLS`
+            # read a field of the value off the entry, found none, and its
+            # whole discount silently did nothing.) Every path that reaches
+            # the local tier hands it an entry — a fresh value through
+            # `_store`, a remote hit promoted as it was stored, a grown
+            # value re-accounted through `resize` — so one adaptation
+            # covers them all.
+            #
+            # The backend must be one that takes a size rule
+            # (`MemoryBackend`): a `TieredBackend` has no `measure_with`
+            # and raises here, at construction, rather than keeping JSON
+            # accounting for working objects. Installed here and nowhere
+            # else, which is also the only install that tier will accept.
+            self._backend.measure_with(lambda stored: size_of(stored["value"]))
 
     def set_remote(self, remote: Any) -> None:
         """Bind the shared remote tier AFTER construction. Lets a core cache be

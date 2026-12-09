@@ -232,13 +232,8 @@ class ResolvedSpec:
         if spec is not None:
             parts["spec_name"] = spec.name or ""
             # `mode="json"`: round-trippable JSON (tuple→list, datetime→str).
-            dump = getattr(spec, "model_dump", None)
-            if not callable(dump):
-                raise ValueError(
-                    f"{spec.name or 'spec'} has no model_dump; its identity "
-                    "cannot be hashed structurally")
             parts["spec_content"] = strip_machine_paths(
-                dump(mode="json", exclude_none=True))
+                spec.model_dump(mode="json", exclude_none=True))
         parts["dim_values"] = dict(sorted(self.dim_values.items()))
         parts["model_type"] = (self.config or {}).get("model_type", "")
         blob = json.dumps(parts, sort_keys=True,
@@ -1115,7 +1110,7 @@ class SpecLoader:
             if comp.role is None:
                 continue
             for nname, gn in comp.graph.items():
-                if not gn.copies:
+                if gn.copies is None:
                     continue
                 if gn.role:
                     continue
@@ -1803,12 +1798,11 @@ class SpecLoader:
         in under the prefill slot name at analysis time). Refuses a name
         the library does not have: asking for one is asking the loader,
         not re-globbing the directories."""
-        try:
-            return self._component_lib[name]
-        except KeyError:
+        if name not in self._component_lib:
             raise KeyError(
                 f"{name!r} is not a library component "
-                f"(known: {len(self._component_lib)})") from None
+                f"(known: {len(self._component_lib)})")
+        return self._component_lib[name]
 
     def draft_components(self) -> Dict[str, BlockGraph]:
         """Every draft this loader scanned, by name — the merged

@@ -1211,9 +1211,9 @@ class TestUnknownCollectivesRefuse(unittest.TestCase):
             program=Program(),
             states=SimpleNamespace(values=states),
             shapes=SimpleNamespace(values={
-                query.uid: SimpleNamespace(out=query_shape, ins=()),
-                apply.uid: SimpleNamespace(out=apply_shape, ins=()),
-                merge.uid: SimpleNamespace(out=apply_shape, ins=(apply_shape,)),
+                query.uid: Shape(out=query_shape, ins=()),
+                apply.uid: Shape(out=apply_shape, ins=()),
+                merge.uid: Shape(out=apply_shape, ins=(apply_shape,)),
             }),
             kernel_shapes=SimpleNamespace(values={
                 main_score.uid: Shape(

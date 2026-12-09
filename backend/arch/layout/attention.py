@@ -89,7 +89,7 @@ def indexer_heads(node: Any, binding: Mapping[str, Any]) -> bool:
     for key in ("d_head", "n_heads"):
         if names_of(binding.get(key)) & indexer:
             return True
-        raw = (getattr(node, "dims_raw", None) or {}).get(key)
+        raw = (node.dims_raw or {}).get(key)
         if raw in indexer:
             return True
     return False

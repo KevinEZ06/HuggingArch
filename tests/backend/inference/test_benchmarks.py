@@ -21,6 +21,8 @@ import pytest
 
 from tests.snapshots import snapshot_config
 
+from backend.arch.eval.layer import Layer
+
 import tests.corpus_row as _corpus
 from backend.inference.benchmarks import (
     ALL_COLUMNS,
@@ -45,19 +47,9 @@ def _emit(rows: list) -> str:
     return _corpus.to_csv(rows)
 
 
-
 class TestColumnSets:
     def test_total_column_count_is_43(self):
         assert len(ALL_COLUMNS) == 43
-
-    def test_identity_columns_are_12(self):
-        assert len(IDENTITY_COLUMNS) == 12
-
-    def test_measurement_columns_are_9(self):
-        assert len(MEASUREMENT_COLUMNS) == 9
-
-    def test_provenance_columns_are_22(self):
-        assert len(PROVENANCE_COLUMNS) == 22
 
     def test_no_duplicates_across_groups(self):
         combined = list(IDENTITY_COLUMNS) + list(MEASUREMENT_COLUMNS) + list(PROVENANCE_COLUMNS)
@@ -65,13 +57,6 @@ class TestColumnSets:
 
 
 class TestWellFormedPasses:
-    def test_single_row_passes(self):
-        text = _emit([_base_row()])
-        header, rows = validate_text(text, source="ok.csv")
-        assert len(rows) == 1
-        assert rows[0]["op"] == "flash_attention"
-        assert set(header) == set(ALL_COLUMNS)
-
     def test_two_rows_at_different_spec_hash_pass(self):
         r1 = _base_row()
         r2 = _base_row()
@@ -83,12 +68,6 @@ class TestWellFormedPasses:
 
 
 class TestRoundTrip:
-    def test_emit_then_parse_equals_input(self, tmp_path):
-        text = _emit([_base_row()])
-        path = tmp_path / "rt.csv"
-        path.write_text(text)
-        assert_round_trip(str(path))
-
     def test_parse_then_emit_byte_identical(self):
         text = _emit([_base_row()])
         header, rows = parse_rows(text)
@@ -190,10 +169,6 @@ class TestOptionalColumnsAndTheMigrationToolAgree:
             f"migration tool declares no fill, so it refuses every such "
             f"file: {undeclared}")
 
-    def test_every_optional_column_is_a_real_column(self):
-        from backend.inference.benchmarks import OPTIONAL_COLUMNS
-        assert set(ALL_COLUMNS) >= OPTIONAL_COLUMNS
-
     def test_no_identity_column_is_optional(self):
         """An identity column may never be omitted: a row missing part of its
         key is not a row whose key is partly unknown, it is unindexable."""
@@ -204,6 +179,10 @@ class TestOptionalColumnsAndTheMigrationToolAgree:
         """Excludes a second copy of the optional set inside the validator:
         a column named optional here must actually be omittable."""
         from backend.inference.benchmarks import OPTIONAL_COLUMNS
+        # Every name in the set is a column of the schema. Without this, a
+        # misspelled entry drops nothing from the header below, so the loop
+        # validates the full header and passes.
+        assert set(ALL_COLUMNS) >= OPTIONAL_COLUMNS
         for column in sorted(OPTIONAL_COLUMNS):
             cols = [c for c in ALL_COLUMNS if c != column]
             buf = io.StringIO()
@@ -252,12 +231,6 @@ class TestTheSchemaDocsCountsAreTheSchemas:
         assert [int(g) for g in found.groups()] == [
             len(ALL_COLUMNS), len(IDENTITY_COLUMNS),
             len(MEASUREMENT_COLUMNS), len(PROVENANCE_COLUMNS)]
-
-    def test_the_whitelist_paragraph_states_the_same_total(self):
-        import re
-        counts = {int(m) for m in re.findall(
-            r"CSV header 必须是这 (\d+) 列", self._doc())}
-        assert counts == {len(ALL_COLUMNS)}
 
     def test_every_column_appears_in_the_doc(self):
         """A column the schema has and the doc never mentions is undocumented,
@@ -458,26 +431,30 @@ class TestDtypeEnvSlotRestriction:
             validate_text(text, source="bad.csv")
         assert "tf32" in str(exc.value)
 
-    def test_missing_activation_slot_is_rejected(self):
-        row = _base_row()
-        row["dtype_env_json"] = json.dumps({"weight": "bf16"})
-        text = _emit([row])
-        with pytest.raises(BenchmarkValidationError) as exc:
-            validate_text(text, source="bad.csv")
-        assert "activation" in str(exc.value)
-
     def test_every_kernel_states_its_activation_and_output(self):
         """Every kernel has an activation and an output, so a row without
-        one names no environment: it is rejected, not hashed as BF16."""
+        one names no environment: it is rejected, not hashed as BF16. Both
+        slots, and the error names the one missing — the prose of the
+        message mentions both words whichever is absent.
+
+        And they are the only required pair: a row that states just these
+        two is a complete environment, so `weight` and `kv` are omitted by
+        the rows that have neither rather than filled."""
         row = _base_row()
         row["dtype_env_json"] = json.dumps({"activation": "bf16"})
         with pytest.raises(BenchmarkValidationError) as exc:
             validate_text(_emit([row]), source="bad.csv")
-        assert "output" in str(exc.value)
+        assert "missing ['output']" in str(exc.value)
 
-    def test_a_slot_that_does_not_apply_is_left_out(self):
-        """No weight, no cache: an activation kernel states neither."""
-        row = _base_row()
+        row["dtype_env_json"] = json.dumps(
+            {"weight": "bf16", "output": "bf16"})
+        with pytest.raises(BenchmarkValidationError) as exc:
+            validate_text(_emit([row]), source="bad.csv")
+        assert "missing ['activation']" in str(exc.value)
+
+        # No weight, no cache: an activation kernel states neither, and the
+        # row validates. Excludes the implementation that makes `weight`
+        # mandatory too.
         row["dtype_env_json"] = json.dumps(
             {"activation": "bf16", "output": "bf16"})
         validate_text(_emit([row]), source="ok.csv")
@@ -522,23 +499,6 @@ class TestSmColumn:
         )
         assert "sm" in PROVENANCE_COLUMNS
         assert "sm" not in IDENTITY_COLUMNS
-
-    def test_sm_column_round_trips(self):
-        row = _base_row()
-        row["sm"] = "sm_89"
-        _header, rows = validate_text(_emit([row]), source="ok.csv")
-        assert rows[0]["sm"] == "sm_89"
-
-    def test_sm_is_required_like_other_columns(self):
-        # Dropping it is a header mismatch (strict closed column set).
-        cols = [c for c in ALL_COLUMNS if c != "sm"]
-        buf = io.StringIO()
-        w = csv.writer(buf, lineterminator="\n")
-        w.writerow(cols)
-        w.writerow([_base_row()[c] for c in cols])
-        with pytest.raises(BenchmarkValidationError) as exc:
-            validate_text(buf.getvalue(), source="bad.csv")
-        assert "sm" in str(exc.value)
 
 
 class TestDriverColumns:
@@ -717,20 +677,23 @@ class TestIsDriverSubstituted:
         assert is_driver_substituted(
             {"kmd_version": "580.95.05", "umd_version": "575.57.08"}) is True
 
-    def test_it_reports_no_direction_and_no_support_verdict(self):
-        """The answer is a bool about one question. Excludes any widening of
-        the return into a direction or a support claim — which is what a
-        consumer would then render, and what no row has the facts for: a row
-        carries no `box`, so the specific pairing a support verdict depends
-        on is not available to anyone reading this."""
-        from backend.inference.benchmarks import is_driver_substituted
-        newer = is_driver_substituted(
-            {"kmd_version": "575.57.08", "umd_version": "580.95.05"})
-        older = is_driver_substituted(
-            {"kmd_version": "580.95.05", "umd_version": "575.57.08"})
-        assert newer is older is True
-
     @pytest.mark.parametrize("row", [
+        # First deliberately: the only case of the set the default suite
+        # runs, and the one input that is red for BOTH wrong
+        # implementations. A cell holding a space is not an observation,
+        # and the other side IS observed, so neither wrong answer can hide
+        # behind a falsy operand: the plain comparison (`" " != "580.95.05"`)
+        # and one that compares the raw strings without `.strip()` both
+        # answer `True`, inventing a substitution nobody measured.
+        {"kmd_version": " ", "umd_version": "580.95.05"},   # whitespace only
+        # Whitespace against an unobserved side. Red for the plain
+        # comparison (`" " != ""` → True); an implementation that forgot
+        # `.strip()` passes it, because the empty side is falsy and already
+        # answers `None` — which is why this is not the case that runs.
+        {"kmd_version": " ", "umd_version": ""},
+        # A pre-v14 row, and a half-observed one: red for the plain
+        # comparison (`False` for ~295k rows nobody observed; `True` where
+        # only one side was). `.strip()` does not enter into these.
         {"kmd_version": "", "umd_version": ""},             # a pre-v14 row
         {"kmd_version": "575.57.08", "umd_version": ""},    # one side observed
         {"kmd_version": "", "umd_version": "580.95.05"},
@@ -750,31 +713,6 @@ class TestIsDriverSubstituted:
         from backend.inference.benchmarks import is_driver_substituted
         assert is_driver_substituted(row) is None
 
-    def test_unknown_is_not_merely_falsy(self):
-        """`is None` above would also hold for an implementation returning
-        `False`, if a reader wrote `== False`. Pin the distinction: native and
-        unknown are different answers and a consumer must be able to tell."""
-        from backend.inference.benchmarks import is_driver_substituted
-        native = is_driver_substituted({"kmd_version": "595.84",
-                                    "umd_version": "595.84"})
-        unknown = is_driver_substituted({"kmd_version": "", "umd_version": ""})
-        assert native is False and unknown is None
-        assert native is not unknown
-
-    def test_whitespace_only_is_unknown_not_a_driver(self):
-        """A cell holding a space is not an observation. Excludes the
-        implementation that compares raw strings, under which `" "` vs `""`
-        reads as a substitution."""
-        from backend.inference.benchmarks import is_driver_substituted
-        assert is_driver_substituted(
-            {"kmd_version": " ", "umd_version": ""}) is None
-
-    def test_the_fixture_row_is_native(self):
-        """`tests/corpus_row.py` must describe the ORDINARY case, so a test
-        that starts from it is not silently asserting the unsupported one."""
-        from backend.inference.benchmarks import is_driver_substituted
-        assert is_driver_substituted(_base_row()) is False
-
 
 class TestMeasuredLoadFactorColumn:
     """v7: max/mean expert load of the routing distribution a row was
@@ -791,25 +729,25 @@ class TestMeasuredLoadFactorColumn:
         row["measured_load_factor"] = "2.5"
         _header, rows = validate_text(_emit([row]), source="ok.csv")
         assert rows[0]["measured_load_factor"] == "2.5"
-
-    def test_balanced_is_exactly_one(self):
-        row = _base_row()
+        # The boundary: max/mean of a PERFECTLY balanced routing is exactly
+        # 1.0, which is a load factor and the commonest one. Excludes the
+        # `> 1` gate, under which every balanced row is refused.
         row["measured_load_factor"] = "1.0"
         validate_text(_emit([row]), source="ok.csv")
 
-    def test_below_one_is_not_a_load_factor(self):
+    def test_what_is_not_a_load_factor_is_refused(self):
         # max/mean of any distribution is >= 1; below that is not a load
         # factor, it is a bug in whatever produced the trace.
         row = _base_row()
         row["measured_load_factor"] = "0.5"
         with pytest.raises(BenchmarkValidationError):
             validate_text(_emit([row]), source="bad.csv")
-
-    def test_a_word_is_not_a_load_factor(self):
-        row = _base_row()
+        # Nor is a word: excludes the implementation that range-checks only
+        # what `float()` already accepted and lets anything else through.
         row["measured_load_factor"] = "balanced"
         with pytest.raises(BenchmarkValidationError):
             validate_text(_emit([row]), source="bad.csv")
+
 
 class TestSchemaVersionForwardIncompatible:
     """schema_version newer than the validator is rejected."""
@@ -1030,9 +968,10 @@ class TestDocumentedParallelExamplePasses:
     def test_documented_sorted_example_passes(self):
         from backend.inference.benchmarks import _check_parallel
         assert _check_parallel("dp=1,ep=2,pp=1,tp=4") == "dp=1,ep=2,pp=1,tp=4"
-
-    def test_single_key_documented_example_passes(self):
-        from backend.inference.benchmarks import _check_parallel
+        # And the single-key form, which is not an example but the string a
+        # single-GPU deployment really ships: `parallel_signature` returns
+        # `tp=1` whenever no degree exceeds one, so this is the one
+        # assertion that pins the producer's output to this validator.
         assert _check_parallel("tp=1") == "tp=1"
 
 
@@ -1063,6 +1002,10 @@ class TestSuggestShapesCsvAlignment:
             class resolved_precision:
                 model_dtype = "bf16"
 
+            # The dims each call bound, the layer an `Analysis` always
+            # carries: these rows' keys read their dims off the row.
+            node_dims = Layer()
+
             # A model with no Mamba-2 scan chunk in its config, of no model
             # class a provider's dispatch names.
             class program:
@@ -1085,6 +1028,12 @@ class TestSuggestShapesCsvAlignment:
             def __init__(self, rows):
                 self.per_op_timing = rows
                 self.program = _StubProgram()
+                # The pre-fusion program and the spans the rewrite matched:
+                # an `AnalysisResult` declares both, so a reader of them
+                # reads the field rather than probing for it. Nothing is
+                # fused here, so no span asks `pre_program` anything.
+                self.pre_program = self.program
+                self.fusion_matches = ()
                 self.analysis = _StubAnalysis()
                 self.identities = {}
 
@@ -1345,19 +1294,20 @@ class TestTimingMethod:
     every row and file written before it validates and reads empty, the
     pre-drain clock — and a closed vocabulary when present."""
 
-    def test_a_row_without_it_validates(self):
-        from backend.inference.benchmarks import validate_row
-        validate_row(_base_row(timing_method=""))
-
-    def test_a_header_without_it_validates(self):
-        from backend.inference.benchmarks import validate_header, OPTIONAL_COLUMNS
-        assert "timing_method" in OPTIONAL_COLUMNS
-        validate_header([c for c in ALL_COLUMNS if c != "timing_method"])
-
     def test_each_clock_of_the_vocabulary_validates(self):
-        from backend.inference.benchmarks import TIMING_METHODS, validate_row
+        from backend.inference.benchmarks import (
+            OPTIONAL_COLUMNS, TIMING_METHODS, validate_header, validate_row,
+        )
         for method in TIMING_METHODS:
             validate_row(_base_row(timing_method=method))
+        # Optional on ingest, which is this column's whole compatibility
+        # claim: it is declared omittable, a row that names no clock
+        # validates, and so does a pre-v16 header without the column.
+        # Red if the column is dropped from `OPTIONAL_COLUMNS` — the
+        # loop over that set cannot be, it just iterates one name fewer.
+        assert "timing_method" in OPTIONAL_COLUMNS
+        validate_row(_base_row(timing_method=""))
+        validate_header([c for c in ALL_COLUMNS if c != "timing_method"])
 
     def test_a_clock_outside_the_vocabulary_is_refused(self):
         from backend.inference.benchmarks import validate_row

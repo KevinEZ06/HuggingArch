@@ -38,7 +38,7 @@ from .refusal import SpecRefusal, node_context
 from .analysis import Analysis, OwnCopies
 from .binding import Binding
 from .dim import (Dim, Domain, ReadTracking, algebra, apply, assuming, eval_dim_expr,
-                  expr_of, ratio, require, same_law,
+                  expr_of, is_, ratio, require, same_law,
                   minimum, names_of, value_of)
 from . import formats as formats_mod
 from .precision import AS_SHIPPED, ResolvedPrecision
@@ -1333,7 +1333,7 @@ class Evaluator:
         stage_uid = (stage.node.uid if isinstance(stage, OpStage)
                      else stage.roots[0].uid)
         closure = rule.close_stage(
-            out.state, interface=interface, stage_uid=stage_uid)
+            out.state, node=last, interface=interface, stage_uid=stage_uid)
         if closure is None:
             return out
         settled, moved = closure
@@ -1382,21 +1382,13 @@ class Evaluator:
         `Symbol("M")` kept the derivation out of the expression: 660 of
         10,872 shapes then disagreed with the numeric walk.
         """
-        def _raw(name: str) -> Any:
-            try:
-                return binding.raw(name)
-            except KeyError:
-                return None
-
         # The routing counts are the ones the op declares it reads off its
         # binding (`OpSpec.binding_dims`), which a static reader of the graph
         # sees too; a name missing from that declaration fails here loudly.
-        routing = {name: _raw(name) for name in op.binding_dims}
+        routing = {name: binding.get(name) for name in op.binding_dims}
         k, e = routing["n_experts_active"], routing["n_route_targets"]
-        g = _raw("dp_attention")
-        if g is None:
-            g = 1
-        elif (degree := algebra(value_of(g))).is_number and not (
+        g = binding.get("dp_attention", 1)
+        if (degree := algebra(value_of(g))).is_number and not (
                 degree.is_integer and degree >= 1):
             raise ValueError(
                 f"{node.display_path} ({node.op}): `dp_attention` is bound to "
@@ -2061,7 +2053,7 @@ class Evaluator:
         # pairs the stream states (`_record_kv_length` recorded only ops
         # whose template names the axis).
         if (arriving is not None and node.uid not in walk.kv_lengths
-                and any(isinstance(axis, Dim) and axis.is_("s_kv")
+                and any(is_(axis, "s_kv")
                         and same_law(axis, arriving.read)
                         for axis in shape.out or ())):
             walk.kv_lengths[node.uid] = arriving

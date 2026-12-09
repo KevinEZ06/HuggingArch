@@ -81,17 +81,25 @@ ACCESS = {
     # pinned for the same reason as everything else here: presentation may
     # read the analysis's public fields and the shared IR substrate only.
     "projection/result.py": 1,
-    "dim.py": 2,
-    # 24 → 4 when 20 getattr on the override / per-role / scheme / variant
-    # objects became direct field reads: each `entry` (OverrideEntry /
-    # PerRoleEntry), `selector` (OverrideSelector) and `variant` (FormatVariant)
-    # is a single declared type — read directly, with an explicit `is not None`
-    # guard where the value is Optional — and `scheme` (QuantScheme, past
-    # `_scheme`'s None-return) always carries its fields. `entry.model_extra` is
-    # a pydantic attribute always present under `extra="allow"`. The 4 that
-    # remain are the HF-config probe (a foreign Mapping) and three reflective
-    # `getattr(x, <var>)` sites where the attribute name is a runtime variable.
-    "formats.py": 3,
+    # 2 → 0 when `Dim.free_symbols` and `apply` asked `isinstance(x,
+    # sp.Basic)` / `varies(x)` — this module owns both tests — instead of
+    # probing for a `free_symbols` attribute.
+    "dim.py": 0,
+    # Every quant object this module reads has a declared owner, so it is read
+    # as a field and not probed: `entry` (OverrideEntry / PerRoleEntry),
+    # `selector` (OverrideSelector), `variant` (FormatVariant) and `scheme`
+    # (QuantScheme) are each a single declared type — read directly, with an
+    # explicit `is not None` where the value is Optional — and
+    # `entry.model_extra` is a pydantic attribute always present under
+    # `extra="allow"`. That is what took this module down from the twenty-three
+    # probes the docstring above remembers. 3 → 2 when `_entry_fields` stopped
+    # probing `format` / `strategy` / `num_bits` on the entry: those are
+    # scheme-specific open fields that `model_extra` has already merged, and
+    # `method` is the one the model declares.
+    # The 2 left are reflective `getattr(variant, <var>)`, where the attribute
+    # name is a runtime variable over FormatVariant's own declared field list —
+    # not probes, and so they carry no default.
+    "formats.py": 2,
     # 11 → 15 with the DAG matcher and module-parent grouping: op_choices /
     # inputs / template / display_path reads on pattern specs and old-world
     # IR nodes, the boundary this counts. 15 → 16 with `optional_inputs`
@@ -104,7 +112,9 @@ ACCESS = {
     # program nodes (`SpecIRNode`, `FusedNode`) both declare `template`. The
     # one left is `FusedProgram.__getattr__` delegating to its base.
     "fusion.py": 1,
-    "layer.py": 2,
+    # 2 → 0 when `_uid_of` read `node.uid` directly (a node declares it;
+    # an int is the other accepted form) and `__getitem__` asked `in`.
+    "layer.py": 0,
     # 19 → 9 when infer_shape became the only shape path and `_derive`
     # left, taking its out_key / axis_locked / permute_to reads with it.
     # 9 → 6 (OpView Stage 0) when the dead custom-KV branch left — CustomOpSpec
@@ -128,8 +138,10 @@ ACCESS = {
     # enum bridge (`getattr(kind,"name",str(kind))`) and the two `name` op-name
     # error messages — union-hole floor (CustomOpSpec has no `name`). 3 → 2
     # when `StorageKind.of` asked `ops.is_lookup_table` (the op's declaration)
-    # instead of bridging `shape_kind` to a name.
-    "storage.py": 2,
+    # instead of bridging `shape_kind` to a name. 2 → 0 when the two
+    # `_resolve_declarations` error messages read `op.name`: the op whose
+    # `tensors` that function just iterated is an OpSpec.
+    "storage.py": 0,
     # 3 -> 1 when the span-weighted split replaced the equal one: the two
     # `is_view_op` reads it dropped were guarding against an op the registry
     # does not know, which is `view_only_components`'s question and is now

@@ -143,10 +143,6 @@ def validate_cell_result(
     expected_outputs: Optional[int] = None,
 ) -> CellResult:
     """Enforce the row contract after every lookup; violations are code bugs."""
-    try:
-        relation = Relation(relation)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"unknown axis relation {relation!r}") from exc
     if isinstance(result, Rejected):
         return result
     if not isinstance(result, Derived):
@@ -217,10 +213,7 @@ def _require_args(
         raise ValueError(f"unknown reducer {args['reducer']!r}")
     if relation is SPLIT:
         extent = args["extent"]
-        try:
-            outputs = tuple(args["output_extents"])
-        except TypeError as exc:
-            raise ValueError("split output_extents must be an iterable") from exc
+        outputs = tuple(args["output_extents"])
         # Zero is a legal extent: an empty axis (DSv4's complete-window
         # count at a decode step shorter than one window) splits into an
         # empty factor. `transfer` answers every empty range the same way.
@@ -245,10 +238,7 @@ def _require_args(
                 f"{at(extent)}"))
         normalized["output_extents"] = outputs
     if relation is CONCAT:
-        try:
-            extents = tuple(args["extents"])
-        except TypeError as exc:
-            raise ValueError("concat extents must be an iterable") from exc
+        extents = tuple(args["extents"])
         if len(extents) != len(axes):
             raise ValueError("concat needs one extent per input axis")
         if any(not _is_int(x) for x in extents):
@@ -365,12 +355,11 @@ def _contract_product(axes, args) -> CellResult:
     for cut in cuts[1:]:
         other = _partial_for_block(cut, args["reducer"])
         assert other is not None
-        try:
-            pending = join_orthogonal_partials(pending, other)
-        except ValueError as exc:
+        pending = join_orthogonal_partials(pending, other)
+        if pending is None:
             return Rejected(
                 "product contraction cannot combine its pending groups into "
-                f"one reduction: {exc}"
+                "one reduction: the cuts share ranks, or reduce differently"
             )
     return Derived((), pending)
 
@@ -681,10 +670,9 @@ def transfer(
         key = (relation,)
     else:
         key = (relation, None if not axes else type(axes[0]))
-    try:
-        cell = TRANSFER[key]
-    except KeyError as exc:
-        raise AssertionError(f"transfer table is missing key {key!r}") from exc
+    cell = TRANSFER.get(key)
+    if cell is None:
+        raise AssertionError(f"transfer table is missing key {key!r}")
     result = cell(axes, args)
     expected_outputs = len(tuple(args["output_extents"])) if relation is SPLIT else None
     return validate_cell_result(relation, result, expected_outputs=expected_outputs)

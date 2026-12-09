@@ -12,6 +12,7 @@ from backend.arch.axis_propagation import dim_map
 from backend.arch.eval.dim import (
     floored,
     is_whole,
+    names_of,
     require_multiple,
     same_law,
     value_of,
@@ -453,7 +454,7 @@ def broadcast(rule: LayoutPropagation, node: SpecIRNode, states: List[Optional[E
             f"output rank {rank_out}")
     binding = rule.env.get(node.uid) or {}
     width = binding.get("width")
-    names = tuple(getattr(width, "names", ()) or ())
+    names = tuple(names_of(width))
     world_symbols = [name for name in names if dims.world_of(name)]
     if len(world_symbols) > 1:
         raise ValueError(

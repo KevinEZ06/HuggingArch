@@ -35,7 +35,7 @@ Consumers:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 # The one context grid. The routine set every op is measured across; curated
 # surfaces name a subset below, never a context outside it.
@@ -162,17 +162,34 @@ SCALING_BATCH_GRID: List[Dict[str, Any]] = [
 ]
 
 
+#: The grids a batch key may name, in the order a lookup reads them: an
+#: overlapping key keeps the routine row (prefill `max` is the cap
+#: sentinel) and the frontier-only rungs (`b2` … `b1024`) come from the
+#: second. `batch_point` and `batch_keys` are the two answers over this one
+#: chain — which row a key names, and which keys there are — so a grid that
+#: defines batch keys joins the domain by being listed here, and no caller
+#: enumerates the grids itself. `SCALING_BATCH_GRID` is deliberately absent:
+#: its keys are a subset of the frontier's, so it defines none of its own.
+_BATCH_GRIDS: Tuple[List[Dict[str, Any]], ...] = (
+    ROUTINE_BATCH_GRID, FRONTIER_BATCH_GRID)
+
+
 def batch_point(key: str) -> Dict[str, Any]:
     """The grid row for a batch key. Overlapping keys keep the routine row
     (prefill `max` is the cap sentinel); frontier-only rungs (`b2` … `b1024`)
     come from `FRONTIER_BATCH_GRID`."""
-    for bp in ROUTINE_BATCH_GRID:
-        if bp["key"] == key:
-            return bp
-    for bp in FRONTIER_BATCH_GRID:
-        if bp["key"] == key:
-            return bp
+    for grid in _BATCH_GRIDS:
+        for bp in grid:
+            if bp["key"] == key:
+                return bp
     raise ValueError(f"unknown batch key {key!r}")
+
+
+def batch_keys() -> FrozenSet[str]:
+    """Every key `batch_point` answers for — the domain of a batch key, for
+    a caller that validates one it was handed (`TrackSpec`) rather than
+    asking row by row."""
+    return frozenset(bp["key"] for grid in _BATCH_GRIDS for bp in grid)
 
 
 def requests_needed(key: str, phase: str) -> int:
@@ -224,12 +241,8 @@ class TrackSpec:
         if self.phase not in ("prefill", "decode"):
             raise ValueError(f"track {self.name!r}: phase must be prefill or "
                              f"decode, got {self.phase!r}")
-        unknown = []
-        for k in self.batch_keys:
-            try:
-                batch_point(k)
-            except ValueError:
-                unknown.append(k)
+        declared = batch_keys()
+        unknown = [k for k in self.batch_keys if k not in declared]
         if not self.batch_keys or unknown:
             raise ValueError(f"track {self.name!r}: batch keys must be keys "
                              f"of ROUTINE_BATCH_GRID or FRONTIER_BATCH_GRID, "

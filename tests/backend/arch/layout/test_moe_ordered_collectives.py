@@ -308,7 +308,10 @@ def test_a_whole_axis_cut_into_a_product_is_free_and_a_sum_scatters_onto_it():
     from backend.arch.layout.lower import axis_collective, lower_diff
     from backend.arch.layout.value import SUM, Partial
 
-    rule = _step(tp_moe_expert=4, cp=2, dp_attention=2).analysis.rule
+    analysis = _step(tp_moe_expert=4, cp=2, dp_attention=2).analysis
+    rule = analysis.rule
+    # The site the pending expert sum is lowered for: its `combine` reader.
+    combine = next(n for n in analysis.program.nodes() if n.op == "combine")
     families = rule.families
     whole = Replicated(scope=rule.universe)
     fine = product((sharded(families["dp_attention"]),
@@ -319,8 +322,9 @@ def test_a_whole_axis_cut_into_a_product_is_free_and_a_sum_scatters_onto_it():
     assert axis_collective(rule, whole, fine, EdgeState((whole, whole))) \
         is None
     assert lower_diff(rule, EdgeState((whole, whole), pending),
-                      EdgeState((fine, whole))) \
+                      EdgeState((fine, whole)), node=combine, input_index=0) \
         == (("tp_moe_expert", "reduce_scatter"),)
     assert lower_diff(rule, EdgeState((whole, whole), pending),
-                      EdgeState((coarse, whole))) \
+                      EdgeState((coarse, whole)), node=combine,
+                      input_index=0) \
         == (("tp_moe_expert", "all_reduce"),)

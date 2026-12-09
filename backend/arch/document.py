@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import (BaseModel, ConfigDict, Field, field_validator,
                       model_validator)
 
+from backend.arch.law_text import literal_int
 from backend.arch.schema import (
     StreamLayerSet,
     BlockGraph,
@@ -164,22 +165,23 @@ class PerLayerAssign(BaseModel):
             raise ValueError("per_layer `base` must be non-negative")
         if self.from_ is not None and not self.from_.startswith("config."):
             raise ValueError("per_layer `from` must be a `config.<path>` reference")
+        # A literal is checked here; a symbolic dim expression is resolved
+        # with the model, and says nothing about its sign until then. Which
+        # of the two a selector is, is the dim language's question, asked
+        # where authored expression text is read (`law_text.literal_int`) —
+        # this validator reading the grammar itself would be a second
+        # interpreter of it. Whether there is a selector at all is this
+        # validator's own question, and it holds the Optional, so it asks
+        # that one first and hands the reader text.
         if self.stride is not None:
-            try:
-                if int(self.stride) < 1:
-                    raise ValueError("per_layer literal `stride` must be positive")
-            except ValueError as exc:
-                if "must be positive" in str(exc):
-                    raise
-                # Symbolic dimension expressions are resolved with the model.
+            stride = literal_int(self.stride)
+            if stride is not None and stride < 1:
+                raise ValueError("per_layer literal `stride` must be positive")
         if self.offset is not None:
-            try:
-                if int(self.offset) < 0:
-                    raise ValueError(
-                        "per_layer literal `offset` must be non-negative")
-            except ValueError as exc:
-                if "must be non-negative" in str(exc):
-                    raise
+            offset = literal_int(self.offset)
+            if offset is not None and offset < 0:
+                raise ValueError(
+                    "per_layer literal `offset` must be non-negative")
         return self
 
 

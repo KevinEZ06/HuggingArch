@@ -325,13 +325,9 @@ class Layer(Generic[T]):
 
     def __getitem__(self, node: Any) -> T:
         uid = _uid_of(node)
-        try:
-            return self.values[uid]
-        except KeyError:
-            raise MissingValue(
-                f"layer has no value for uid {uid}"
-                f"{f' ({node.name!r})' if hasattr(node, 'name') else ''}"
-            ) from None
+        if uid not in self.values:
+            raise MissingValue(f"layer has no value for uid {uid}")
+        return self.values[uid]
 
     def get(self, node: Any, default: Any = None) -> Any:
         return self.values.get(_uid_of(node), default)
@@ -537,9 +533,4 @@ class Layer(Generic[T]):
 def _uid_of(node: Any) -> int:
     """Accept a node or a bare uid. Layers are keyed by uid, but callers holding
     a node should not have to reach for `.uid` at every call site."""
-    if isinstance(node, int):
-        return node
-    uid = getattr(node, "uid", None)
-    if uid is None:
-        raise TypeError(f"not a node and not a uid: {node!r}")
-    return uid
+    return node if isinstance(node, int) else node.uid

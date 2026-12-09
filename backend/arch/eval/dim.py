@@ -148,7 +148,8 @@ class Dim:
 
     @property
     def free_symbols(self) -> FrozenSet[Any]:
-        return getattr(self.expr, "free_symbols", frozenset())
+        return (self.expr.free_symbols if isinstance(self.expr, sp.Basic)
+                else frozenset())
 
     @property
     def names(self) -> FrozenSet[str]:
@@ -334,7 +335,7 @@ def apply(sym_fn, num_fn, *args: Any) -> Any:
     # plain ints in numeric mode and free expressions in symbolic mode, and
     # both have to come back as what `sp.Min` would have returned — a number
     # cannot be `min()`ed against a symbol, and a symbol has no numeric answer.
-    if any(getattr(a, "free_symbols", None) for a in args):
+    if any(varies(a) for a in args):
         return sym_fn(*args)
     return num_fn(*args)
 
@@ -1159,6 +1160,18 @@ def names_of(extent: Any) -> FrozenSet[str]:
     if isinstance(extent, sp.Basic):
         return frozenset(str(symbol) for symbol in extent.free_symbols)
     return frozenset()
+
+
+def is_(extent: Any, name: str) -> bool:
+    """Whether an extent IS the dim `name`, rather than merely containing it
+    (`Dim.is_`), for a caller that need not know whether the walk it read
+    from was tracked.
+
+    An untracked extent is not that dim: a bare `512` is an axis nobody
+    named, so the normalisation every consumer was writing by hand —
+    `isinstance(extent, Dim) and extent.is_(name)` — lives here instead.
+    """
+    return isinstance(extent, Dim) and extent.is_(name)
 
 
 def expr_of(extent: Any) -> Any:

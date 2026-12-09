@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import prod
-import operator
 from typing import Any, Mapping, Optional, Tuple
 
 import sympy as sp
@@ -588,10 +587,7 @@ def _integer(value: Any, label: str) -> int:
     expression = algebra(value)
     if expression.free_symbols or expression.is_integer is not True:
         raise ValueError(f"{label} must be an integer, got {value!r}")
-    try:
-        return int(operator.index(expression))
-    except TypeError:
-        return int(expression)
+    return int(expression)
 
 
 def _require_unique(keys: Any, label: str) -> None:

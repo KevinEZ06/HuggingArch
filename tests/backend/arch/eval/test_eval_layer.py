@@ -61,11 +61,6 @@ class TestReading(unittest.TestCase):
         self.assertIsNone(lay.get(2))
         self.assertEqual(lay.get(2, "z"), "z")
 
-    def test_non_node_is_a_type_error(self):
-        lay = Layer.build(None, [(1, "a")])
-        with self.assertRaises(TypeError):
-            lay["not-a-node"]
-
 
 class TestDeriving(unittest.TestCase):
     def test_map_is_lazy_in_the_sense_that_matters(self):

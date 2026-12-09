@@ -12,7 +12,8 @@ from backend.arch.eval.dim import (Dim, common_divisor, equal, expr_of,
                                    require_multiple, value_of)
 from backend.arch.eval.transition import KernelGeometry
 from backend.arch.eval.refusal import LayoutRefusal
-from backend.arch.ops import OpSpec, ShapeKind, build_custom_op_spec, get_op
+from backend.arch.ops import (OP_REGISTRY, OpSpec, ShapeKind,
+                              build_custom_op_spec)
 
 from .edge import EdgeState
 from .groups import ProcessGroupFamily, orthogonal, same
@@ -220,15 +221,12 @@ def query_heads_per_tp_shard(analysis: Any, parallel: Any) -> int:
 def _declared_spec(node: Any) -> Optional[Any]:
     """The `OpSpec` a node runs: its declaration, built when it is the
     spec's own custom op (`SpecIRNode.declaration`), else the registry's."""
-    declared = getattr(node, "declaration", None)
+    declared = node.declaration
     if isinstance(declared, OpSpec):
         return declared
     if declared is not None:
         return build_custom_op_spec(node.op, declared)
-    try:
-        return get_op(node.op or "")
-    except KeyError:
-        return None
+    return OP_REGISTRY.get(node.op or "")
 
 
 def _sequence_axis(spec: Any, node: Any,
@@ -859,15 +857,18 @@ class AttentionPlan:
             and same(gained.group, self.resident)
             and (gained_axis, lost_axis) == (1, 2)
             and gained == lost
-            and node is not None
             and ((node.op in ATTENTION_SCORE_OPS and input_index in (0, 1))
                  or (node.op in ATTENTION_APPLY_OPS and input_index == 1)))
 
     def ulysses_exit(
             self, required: Sequence[Any], produced: Any, node: Any,
             ) -> List[Tuple[str, Any, Tuple[Tuple[str, str], ...]]]:
+        """The head-to-sequence restore the attention apply at `node` ends
+        with, if this is the Ulysses form. `node` is the op being asked
+        about, so it is required: an unnamed node used to mean an empty
+        answer, which prices the restore at nothing."""
         if self.form != AttentionForm.HEAD_REPARTITION \
-                or node is None or node.op not in ATTENTION_APPLY_OPS:
+                or node.op not in ATTENTION_APPLY_OPS:
             return []
         if not required or required[0] is None or produced is None:
             return []

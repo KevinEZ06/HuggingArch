@@ -24,8 +24,7 @@ import json
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import threading
-from typing import (Any, Callable, FrozenSet, Mapping,
-                   Optional, Tuple)
+from typing import Any, Callable, FrozenSet, Optional, Tuple
 
 from backend.fingerprint import data_version
 from backend.measure.cache import (KeyedCache, MemoryBackend, per_job,
@@ -117,11 +116,18 @@ _SPEC_IDS: "OrderedDict[str, Tuple[Any, FrozenSet[int]]]" = OrderedDict()
 _SPEC_IDS_LOCK = threading.RLock()
 
 
-def _family_size(entry: Any) -> int:
-    resolved = (entry.get("resolved") if isinstance(entry, Mapping)
-                else getattr(entry, "resolved", None))
-    if resolved is None:
-        return deep_size_of(entry)
+def _family_size(family: SharedWalkCells) -> int:
+    """One family's charge against the byte budget: its own bytes, not the
+    spec every family of its model shares (`resolved`).
+
+    The rule is over the family a caller puts, whatever the tier holds it
+    inside — `KeyedCache` hands this what was put (`size_of`), on both the
+    put and the re-account path. It once read a `resolved` off what the tier
+    stores, which is an entry of the cache's own making and has none, so the
+    discount never applied and every family was charged the whole spec it
+    merely references: the plain rule this one was written to replace.
+    """
+    resolved = family.resolved
     version = data_version(resolved)
     with _SPEC_IDS_LOCK:
         held = _SPEC_IDS.get(version)
@@ -138,7 +144,7 @@ def _family_size(entry: Any) -> int:
             _SPEC_IDS.move_to_end(version)
             while len(_SPEC_IDS) > _SPEC_IDS_MAX:
                 _SPEC_IDS.popitem(last=False)   # the least recently asked
-    return deep_size_of(entry, ignore=held[1])
+    return deep_size_of(family, ignore=held[1])
 
 
 # A process-local memo, not an estimate-result cache: every model/deployment
@@ -154,9 +160,9 @@ WALK_CELLS_MAX_FAMILIES = 4096
 WALK_CELLS = KeyedCache(
     "walk_cells",
     MemoryBackend(max_entries=WALK_CELLS_MAX_FAMILIES,
-                  max_bytes=WALK_CELLS_MEMORY_BYTES,
-                  size_of=_family_size),
-    single_flight=True)
+                  max_bytes=WALK_CELLS_MEMORY_BYTES),
+    single_flight=True,
+    size_of=_family_size)
 # Both registries are one job's model's: the families it walked, and the
 # spec whose objects they share (`per_job`, dropped between a warm worker's
 # jobs). A held spec is ~19MB and nothing but its own model's families reads

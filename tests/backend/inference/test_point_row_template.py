@@ -12,6 +12,7 @@ able to fail, which the mutation test proves.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 from collections import Counter
 from typing import Any
@@ -125,9 +126,18 @@ def point_row_digests(monkeypatch):
                 monkeypatch.setattr(
                     benchmark_identity.RowIdentity, "row_template",
                     lambda self, row, deployment_key: None)
+                # The shape memo off: a key no second call can repeat, so
+                # every lookup misses and every point runs the projection.
+                # (`None` would be the opposite — one key every call
+                # shares, i.e. the first point's shape replayed for all of
+                # them. It used to read as "not memoised" only because the
+                # memo asked `if key is not None` first; production's
+                # `_memo_key` returns a repr at every call, so that branch
+                # was dead and is gone.)
+                off = itertools.count()
                 monkeypatch.setattr(
                     benchmark_identity, "_memo_key",
-                    lambda op, shape_in, args: None)
+                    lambda op, shape_in, args: f"memo-off-{next(off)}")
             record = _walk(model, parallel)
         finally:
             stats = dict(stats)

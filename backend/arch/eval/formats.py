@@ -1343,23 +1343,21 @@ def _variant_field(variant: Any, field_name: str, bits: int) -> Any:
     """A variant states a field either flat or per-num_bits."""
     if variant is None:
         return None
-    flat = getattr(variant, field_name, None)
+    flat = getattr(variant, field_name)
     if flat is not None:
         return flat
-    per_bits = getattr(variant, f"{field_name}_per_num_bits", None) or {}
-    return per_bits.get(bits)
+    return (getattr(variant, f"{field_name}_per_num_bits") or {}).get(bits)
 
 
 def _entry_fields(entry: Any, scheme: Any) -> Dict[str, Any]:
     """Scheme defaults, then the per-role config on top."""
     fields: Dict[str, Any] = {k: v for k, v in
                               (scheme.default_fields or ())}
-    extra = entry.model_extra or {}
-    fields.update(extra)
-    for key in ("method", "format", "strategy", "num_bits"):
-        value = getattr(entry, key, None)
-        if value is not None:
-            fields.setdefault(key, value)
+    # `format` / `strategy` / `num_bits` are scheme-specific and arrive as
+    # open extras; `method` is the one field the entry model declares.
+    fields.update(entry.model_extra or {})
+    if entry.method is not None:
+        fields.setdefault("method", entry.method)
     return fields
 
 

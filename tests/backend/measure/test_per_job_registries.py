@@ -17,11 +17,33 @@ import ast
 import pathlib
 import sys
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
 from backend.api import offload
-from backend.inference import capacity, walk_registry
+from backend.inference import capacity, step_eval, walk_registry
 from backend.measure import cache
+
+
+def _fill_walk_cells() -> None:
+    """One walk family in the registry, as the tier holds it.
+
+    The entry is the type `WALK_CELLS` holds (`SharedWalkCells`), because
+    its byte accounting reads the family's resolved spec. A stand-in spec
+    has no content fingerprint, so the test states the one the accounting
+    keys the spec's shared ids by.
+    """
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(walk_registry, "data_version", lambda r: "stub-spec")
+    try:
+        walk_registry.WALK_CELLS.put("family", walk_registry.SharedWalkCells(
+            resolved={"spec": "stub"}, cells=step_eval.StepCells(),
+            key=walk_registry.WalkCellKey(None, "v", "{}", "tp=1", "as-shipped"),
+            cache_key="family"))
+    finally:
+        monkey.undo()
+
 
 #: Every per-job registry, as `(module, attribute, fill, held)`: how to put
 #: one model's state in it and how to count what it holds. Not a second
@@ -29,8 +51,7 @@ from backend.measure import cache
 #: declared it (`test_every_model_sized_registry_declares_itself`) and that
 #: filling it and running the hook empties it.
 _REGISTRIES = (
-    (walk_registry, "WALK_CELLS",
-     lambda: walk_registry.WALK_CELLS.put("family", {"resolved": None}),
+    (walk_registry, "WALK_CELLS", _fill_walk_cells,
      lambda: len(walk_registry.WALK_CELLS._backend._store)),
     (walk_registry, "_SPEC_IDS",
      lambda: walk_registry._SPEC_IDS.__setitem__("v", ("spec", frozenset())),

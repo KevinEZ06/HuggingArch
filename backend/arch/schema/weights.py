@@ -6,6 +6,11 @@ from typing import (Any, Dict, List, Literal, Optional)
 from pydantic import (BaseModel, ConfigDict, Field, field_validator,
                       model_validator)
 
+# Whether an authored count is a literal rather than a dim expression is the
+# dim language's own question (`law_text`, which sits below this package and
+# imports nothing from it).
+from backend.arch.law_text import literal_int
+
 
 
 
@@ -184,7 +189,14 @@ class StoredSplitSpec(BaseModel):
         text = str(value).strip()
         if not text:
             raise ValueError("`stored_split.parts` names the number of stored tensors")
-        if text.isdigit() and int(text) < 2:
+        # A literal is held to being a split here; a dim expression says
+        # nothing about its value until a model binds it. A bare
+        # `str.isdigit` test with no sign peeled was a third spelling of that
+        # question: it read `"+1"` as an expression, so a one-part split
+        # slipped past this, and it read `"²"` as a literal, so `int()`
+        # raised beneath it.
+        parts = literal_int(text)
+        if parts is not None and parts < 2:
             raise ValueError(
                 f"`stored_split.parts` is {text}: a tensor the checkpoint "
                 "stores whole declares no `stored_split`; remove the field")

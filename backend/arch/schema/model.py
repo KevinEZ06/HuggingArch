@@ -622,7 +622,7 @@ def resolve_config_bool(config: Any, field_ref: str) -> bool:
         return False
     obj: Any = config
     for part in primary[len("config."):].split("."):
-        obj = obj.get(part) if isinstance(obj, dict) else getattr(obj, part, None)
+        obj = obj.get(part) if isinstance(obj, dict) else None
         if obj is None:
             if not separator:
                 return False

@@ -629,7 +629,8 @@ class TestRoutedWorkload(_Corpus):
         self.assertIsNone(combine_required[0].value)
         self.assertEqual(combined.value, Partial(SUM, route))
         self.assertEqual(
-            probe_rule.lower_diff(expert, combine_required[0]),
+            probe_rule.lower_diff(expert, combine_required[0],
+                                  node=combine, input_index=0),
             (("route", "all_reduce"),))
 
     def test_concat_localizes_a_replicated_leading_axis(self):
@@ -650,7 +651,10 @@ class TestRoutedWorkload(_Corpus):
         self.assertEqual(required[0].layout[0], cut)
         self.assertEqual(required[1], sharded_input)
         self.assertEqual(produced.layout[0], cut)
-        self.assertEqual(rule.lower_diff(replicated_input, required[0]), ())
+        self.assertEqual(
+            rule.lower_diff(replicated_input, required[0],
+                            node=concat, input_index=0),
+            ())
 
 
 class TestMlaAndFoldLaw(_Corpus):
@@ -789,7 +793,8 @@ class TestMlaAndFoldLaw(_Corpus):
         self.assertIsNone(required[0].value)
         self.assertEqual(produced.value, Partial(SUM, left))
         self.assertEqual(
-            probe_rule.lower_diff(conflicting_whole, required[0]),
+            probe_rule.lower_diff(conflicting_whole, required[0],
+                                  node=probe, input_index=0),
             (("left", "reduce_scatter"),))
 
     def test_singleton_aux_block_skips_fixed_point_but_closes_a_partial(self):
@@ -819,7 +824,8 @@ class TestMlaAndFoldLaw(_Corpus):
             Partial(SUM, propagated.rule.families["tp_moe_expert"]),
         )
         settled, collectives = propagated.rule.close_stage(
-            pending, interface=None, stage_uid=mtp_stage.roots[0].uid)
+            pending, node=mtp_stage.roots[-1], interface=None,
+            stage_uid=mtp_stage.roots[0].uid)
         self.assertIsNone(settled.value)
         self.assertEqual(collectives,
                          (("tp_moe_expert", "all_reduce"),))

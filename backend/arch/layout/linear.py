@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from backend.arch.spec_tree.nodes import SpecIRNode
     from .propagation import LayoutPropagation
 
-from backend.arch.eval.dim import is_unit, value_of
+from backend.arch.eval.dim import is_, is_unit, names_of, value_of
 from backend.arch.eval.storage import is_expert_axis
 from backend.arch.eval.transition import InputRequirements
 from backend.arch.axis_propagation import signature_for
@@ -84,8 +84,7 @@ def linear(rule: LayoutPropagation, node: Any, states: List[Optional[EdgeState]]
     edge_state = state
     sampled = list(state.layout)
     for axis, extent in enumerate(in_shapes[index] if in_shapes else ()):
-        is_exact = getattr(extent, "is_", None)
-        if callable(is_exact) and is_exact("s_sampled"):
+        if is_(extent, "s_sampled"):
             # The serving binding selects the sampled position before the
             # model-level head. It is a domain projection, not a gather of
             # the block's resident sequence buffer.
@@ -198,14 +197,14 @@ def linear_map(rule: LayoutPropagation, node: Any, state: EdgeState,
                                  "'in' contraction")
         out_value = pending
         if need.value is not None and pending is not None:
-            try:
-                out_value = join_orthogonal_partials(
-                    need.value, pending).with_provenance(node.uid)
-            except ValueError:
+            joined = join_orthogonal_partials(need.value, pending)
+            if joined is None:
                 # The arriving debt is legal through the affine map but
                 # cannot share one Partial with this contraction. Settle
                 # it on the input edge, then publish only the new debt.
                 need = EdgeState(need.layout, None, need.workload)
+            else:
+                out_value = joined.with_provenance(node.uid)
         return need, rule.produced_state(
             node, (*need.layout[:-1], w_out), out_value, need.workload)
     # Column-parallel or replicated: the contraction axis must be whole.
@@ -300,13 +299,13 @@ def per_head_linear(rule: LayoutPropagation, node: Any,
         "'in' contraction")
     out_value = pending or need.value
     if pending is not None and need.value is not None:
-        try:
-            out_value = join_orthogonal_partials(
-                need.value, pending).with_provenance(node.uid)
-        except ValueError:
+        joined = join_orthogonal_partials(need.value, pending)
+        if joined is None:
             need = EdgeState(need.layout, None, need.workload)
             required[index] = need
             out_value = pending
+        else:
+            out_value = joined.with_provenance(node.uid)
     return required, rule.produced_state(
         node, (*need.layout[:-1], w_out), out_value, need.workload)
 
@@ -662,8 +661,8 @@ def rope_emb(rule: LayoutPropagation, node: Any, states: List[Optional[EdgeState
         expected = layout_for_symbol(
             "n_heads", int(value_of(n_heads)), rule.parallel, rule.phase,
             dict(rule.families))
-    names = frozenset(getattr(in_shapes[0][-1], "names", ()) or ()) \
-        if in_shapes and in_shapes[0] else frozenset()
+    names = (names_of(in_shapes[0][-1])
+             if in_shapes and in_shapes[0] else frozenset())
     if isinstance(axis, Block) and expected is not None \
             and axis == expected and "n_heads" in names:
         return list(states), state

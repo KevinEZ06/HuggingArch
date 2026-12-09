@@ -7,6 +7,7 @@ from typing import (Any, Callable, Dict, List, Literal, Optional,
 import backend.arch.dims as dim_registry
 import backend.arch.roles as roles
 from backend.arch.axis_propagation import call_site_dims_error
+from backend.arch.law_text import literal_int
 from backend.arch.ops_base import DISPATCH_OP
 from pydantic import (BaseModel, ConfigDict, Field, field_validator,
                       model_validator)
@@ -337,6 +338,44 @@ class GraphNode(BaseModel):
             raise ValueError("graph node op must be a non-empty, trimmed name")
         return value
 
+    @field_validator("repeat", "chain", "active")
+    @classmethod
+    def _count_of_copies(cls, value: Optional[str]) -> Optional[str]:
+        """A written count, held to what can be decided where it is written.
+
+        Blank first. A count is read by resolving it against the model's dim
+        bindings, and the reader asked `if node.copies:` — so a `repeat: ""`
+        was neither a count nor an absent one: the node kept a multiplicity
+        of 1 and its whole subtree was stored and priced once, with nobody
+        saying a word. (`repeat: " "` did raise, being truthy. The two
+        halves of one silence.)
+
+        Then the literal, because a literal is the same count against every
+        model there is: `repeat: "0"` is not "switch this node off" — that
+        reading belongs to a binding that resolves to 0 and skips the node,
+        while a node written off in every binding is a node the spec should
+        not have. A count that is a dim expression says nothing about its
+        value until a config is in hand, so it passes here and is held by
+        the walk (`spec_tree.build._copy_count`)."""
+        if value is None:
+            return value
+        if not value.strip():
+            raise ValueError(
+                "a count of copies (`repeat:` / `chain:` / `active:`) names "
+                "the number of them, as a dim expression or a literal; blank "
+                "is not a count. Remove the keyword from a node that runs "
+                "once")
+        count = literal_int(value)
+        if count is not None and count < 1:
+            raise ValueError(
+                f"a count of copies written {value!r} is no count — a literal "
+                "is the same number against every model, and a node that has "
+                "fewer than one copy in all of them is a node the spec does "
+                "not need. A count that a binding resolves to 0 (and so "
+                "switches the node off) is written as the dim expression it "
+                "is")
+        return value
+
     @model_validator(mode="after")
     def _contextual_fields(self) -> "GraphNode":
         if self.repeat is not None and self.chain is not None:
@@ -403,6 +442,24 @@ class GraphNode(BaseModel):
         return [str(item) for item in v]
 
     @property
+    def copies_written(self) -> Optional[Tuple[str, str]]:
+        """How many copies of this node there are, as the author WROTE it:
+        the keyword and its expression, None when the node runs once.
+
+        The keyword comes from here because a refusal has to quote a word a
+        spec can contain. This model is `extra="forbid"`, so `copies` is a
+        property name and nothing else — a reader that printed `copies: 4`
+        named a keyword no author can write and no yaml in the repo has
+        (`a16dfb9ea`), and a reader handed the word by its caller was
+        restating which keywords carry a count, which is this class's own
+        fact."""
+        if self.chain is not None:
+            return ("chain", self.chain)
+        if self.repeat is not None:
+            return ("repeat", self.repeat)
+        return None
+
+    @property
     def copies(self) -> Optional[str]:
         """How many copies of this node there are, whichever keyword says so
         — the expression as written, None when the node runs once.
@@ -411,7 +468,8 @@ class GraphNode(BaseModel):
         this node's params and FLOPs and everything under it), so every
         consumer of the count asks here and no consumer re-reads `repeat:`
         in a place a chain would then be missed."""
-        return self.chain if self.chain is not None else self.repeat
+        written = self.copies_written
+        return written[1] if written is not None else None
 
     @property
     def source_names(self) -> List[str]:

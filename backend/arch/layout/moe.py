@@ -283,15 +283,15 @@ def combine(rule: LayoutPropagation, node: Any, states: List[Optional[EdgeState]
         if out_value is None:
             out_value = routed_sum
         else:
-            try:
-                out_value = join_orthogonal_partials(
-                    out_value, routed_sum).with_provenance(node.uid)
-            except ValueError:
+            joined = join_orthogonal_partials(out_value, routed_sum)
+            if joined is None:
                 # Two non-orthogonal debts cannot inhabit one Partial.
                 # Finalize the expert debt on the input edge, then mint
                 # the route-family sum at the inverse dispatch.
                 required[0] = expert.finalized()
                 out_value = routed_sum
+            else:
+                out_value = joined.with_provenance(node.uid)
     return required, EdgeState(
         (*routing.layout[:2], expert.layout[-1]), out_value, None)
 

@@ -118,11 +118,9 @@ def render_structure(resolved) -> str:
     out.append("\nComponents (op + dataflow + role + KV):")
     for name, bg in iter_reachable_components(resolved):
         role = bg.role
-        attrs = []
-        for f in ("kv_label", "attn_variant"):
-            v = getattr(bg, f, None)
-            if v:
-                attrs.append(f"{f}={v}")
+        attrs = [f"{f}={v}" for f, v in (("kv_label", bg.kv_label),
+                                         ("attn_variant", bg.attn_variant))
+                 if v]
         head = f"\n[{name}]  role={role}"
         if attrs:
             head += "  " + " ".join(attrs)

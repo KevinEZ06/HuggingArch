@@ -26,7 +26,8 @@ import sympy as sp
 
 from backend.arch import dims
 from backend.arch.eval.refusal import SpecRefusal, node_context
-from backend.arch.eval.dim import Dim, eval_dim_expr, expr_of, value_of
+from backend.arch.eval.dim import (Dim, eval_dim_expr, expr_of, names_of,
+                                   value_of)
 from backend.arch.eval.op_ref import OpRef
 
 from .layout import (
@@ -302,13 +303,15 @@ def placement_context(analysis: Any) -> "PlacementContext":
     """The persistent-placement context of one analysis, read off the layout
     rule that walked it. The walk already holds the deployment, phase,
     process-group families and rank universe; rebuilding them from the step
-    and comparing was a second construction of the same facts."""
-    try:
-        return analysis.rule.placement_context
-    except AttributeError:
-        raise TypeError(
-            "physical artifacts require an analysis walked under "
-            "LayoutPropagation") from None
+    and comparing was a second construction of the same facts.
+
+    A placement is a question only a rule that distributes something can
+    answer, so it is the rule contract that refuses it: `eval.rule.Rule`
+    declares `placement_context` and raises there for the identity rule,
+    the way it already does for `history_state`. There is nothing left to
+    guard here.
+    """
+    return analysis.rule.placement_context
 
 
 def instantiate_analysis(
@@ -447,7 +450,7 @@ def _endpoints_from_walk(
 
 
 def _validated_deployment(step: Any) -> Any:
-    pc = getattr(step, "parallel", None)
+    pc = step.parallel
     if pc is None:
         raise ValueError("weight endpoints require a step with a deployment")
     errors = pc.validate()
@@ -570,7 +573,7 @@ class PlacementContext:
         binding: Mapping[str, Any],
     ) -> Tuple[AxisLayout, Tuple[Tuple[str, int], ...]]:
         term_value = _eval_tracked(term, binding)
-        term_names = set(getattr(term_value, "names", ()) or ())
+        term_names = set(names_of(term_value))
         symbol_extents = {
             name: _positive_int(
                 value_of(_eval_tracked(name, binding)),
@@ -616,7 +619,7 @@ class PlacementContext:
         parts_extent = _positive_int(
             value_of(parts_value), f"{node.display_path} part count"
         )
-        part_names = tuple(sorted(getattr(parts_value, "names", ()) or ()))
+        part_names = tuple(sorted(names_of(parts_value)))
         unrelated = sorted(set(part_names) - term_names)
         if unrelated:
             raise ValueError(
@@ -777,7 +780,7 @@ def _eval_tracked(source: str, binding: Mapping[str, Any],
                   what: str = "weight endpoint") -> Any:
     try:
         return eval_dim_expr(source, _scalar_binding(binding))
-    except Exception as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(
             f"{what} expression {source!r} will not resolve: {exc}"
         ) from exc

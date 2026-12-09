@@ -87,8 +87,8 @@ def test_deep_size_of_counts_working_objects_and_memory_backend_uses_it():
     one = {"payload": bytearray(500)}
     other = {"payload": bytearray(700)}
     be = MemoryBackend(
-        max_entries=16, max_bytes=deep_size_of(one) + deep_size_of(other) - 1,
-        size_of=deep_size_of)
+        max_entries=16, max_bytes=deep_size_of(one) + deep_size_of(other) - 1)
+    be.measure_with(deep_size_of)
     be.put("one", one)
     be.put("other", other)
     assert be.get("one") is None and be.get("other") is not None
@@ -97,14 +97,61 @@ def test_deep_size_of_counts_working_objects_and_memory_backend_uses_it():
     assert be.get("huge") is None and be.get("other") is not None
 
 
+def test_a_size_rule_is_handed_the_value_put_not_the_cache_entry():
+    """A cache stores its caller's value inside an entry of its own — the
+    value beside the id of the trace that computed it — and adapts the
+    caller's hook to that shape itself, because a hook is a rule over the
+    value its caller put.
+
+    This is the gate for the `WALK_CELLS` defect: the hook was handed the
+    ENTRY, read a field of the value off it, found none, and its whole
+    shared-spec discount silently did nothing — every walk family charged
+    the ~19MB spec it merely references, and the tier evicted on
+    accounting rather than on memory.
+    """
+    measured = []
+
+    def size_of(value):
+        measured.append(value)
+        return deep_size_of(value)
+
+    value = {"payload": bytearray(500)}
+    cache = KeyedCache("sized", MemoryBackend(max_bytes=1 << 20),
+                       size_of=size_of)
+    cache.put("k", value)
+    assert len(measured) == 1 and measured[0] is value
+
+
+def test_a_tier_takes_one_size_rule_and_only_before_it_holds_anything():
+    """`measure_with`'s invariant, enforced rather than documented: entries
+    accounted by one rule and evicted under another are a budget that says
+    nothing. A second install is refused too — that is what keeps a raw
+    hook off the tier behind a cache, which is the original defect's exact
+    shape."""
+    be = MemoryBackend(max_bytes=1 << 20)
+    be.measure_with(deep_size_of)
+    with pytest.raises(ValueError, match="already has a size rule"):
+        be.measure_with(deep_size_of)
+
+    held = MemoryBackend(max_bytes=1 << 20)
+    held.put("k", {"v": 1})
+    with pytest.raises(ValueError, match="already holds"):
+        held.measure_with(deep_size_of)
+
+    behind = MemoryBackend(max_bytes=1 << 20)
+    KeyedCache("sized", behind, size_of=deep_size_of)
+    with pytest.raises(ValueError, match="already has a size rule"):
+        behind.measure_with(deep_size_of)
+
+
 def test_memory_backend_charges_a_value_that_grew_after_it_was_stored():
     """A value that grew is charged what it grew to — at the next decision
     this tier makes, not where it grew: measuring an object graph is the
     expensive half of a walk (`resize`). One that no longer fits does not
     stay; one that still fits is charged its new size."""
     value = {"payload": bytearray(100)}
-    be = MemoryBackend(max_bytes=deep_size_of(value) * 4,
-                       size_of=deep_size_of)
+    be = MemoryBackend(max_bytes=deep_size_of(value) * 4)
+    be.measure_with(deep_size_of)
     be.put("k", value)
     value["payload"] = bytearray(100_000)
     be.resize("k", value)

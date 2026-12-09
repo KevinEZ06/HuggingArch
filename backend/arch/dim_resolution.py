@@ -17,6 +17,9 @@ import backend.arch.dims as dims
 # Dim expressions evaluate in `eval.dim`. This module resolves config
 # bindings against that funnel; it does not re-export the name.
 from backend.arch.eval.dim import eval_dim_expr, names_of
+# Whether a binding is a literal rather than an expression is the dim
+# language's own question, answered where authored expression text is read.
+from backend.arch.law_text import literal_int
 # Bound as a module, not `from … import`: hf.metadata imports
 # arch.quant_schemes, whose package init loads the loader, which imports this
 # module — so whichever side is imported first sees the other half-built, and
@@ -39,11 +42,18 @@ def config_path_value(path: str, config: Dict[str, Any]) -> Optional[Any]:
     obj: Any = config
     for part in path.split("."):
         if isinstance(obj, (list, tuple)):
-            obj = obj[int(part)] if part.isdigit() and int(part) < len(obj) else None
+            # Whether the step IS a number is the same question a binding
+            # asks of its own text, with the same one owner; an index is a
+            # position, so a negative one does not read from the end.
+            index = literal_int(part)
+            obj = (obj[index] if index is not None and 0 <= index < len(obj)
+                   else None)
         elif isinstance(obj, dict):
             obj = obj.get(part)
         else:
-            obj = getattr(obj, part, None)
+            # A step that landed on a scalar: the path reads past the end of
+            # what the config publishes.
+            return None
         if obj is None:
             return None
     return obj
@@ -579,10 +589,9 @@ def _resolve_single_dim(
         return int(val)
 
     # Literal integer
-    try:
-        return int(binding)
-    except (ValueError, TypeError):
-        pass
+    literal = literal_int(binding)
+    if literal is not None:
+        return literal
 
     # Expression referencing already-resolved dims
     try:

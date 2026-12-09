@@ -1221,15 +1221,10 @@ def gqa_leaf_variants(analysis: Any) -> Dict[str, Dict[str, Any]]:
     the origins' declarations, not a component-name list, an op-name list,
     or the model-wide dim table.
     """
-    pre = getattr(analysis, "pre_program", None)
-    eval_analysis = getattr(analysis, "analysis", None)
-    matches = getattr(analysis, "fusion_matches", None) or ()
-    if pre is None or eval_analysis is None:
-        return {}
-    dims_layer = getattr(eval_analysis, "node_dims", None)
-    values = getattr(dims_layer, "values", None) or {}
+    pre = analysis.pre_program
+    values = analysis.analysis.node_dims.values
     out: Dict[str, Dict[str, Any]] = {}
-    for match in matches:
+    for match in analysis.fusion_matches:
         if match.get("fused_op") != "flash_attention":
             continue
         sid = match.get("fused_aggregation_id")
@@ -1247,10 +1242,11 @@ def gqa_leaf_variants(analysis: Any) -> Dict[str, Dict[str, Any]]:
             if windowed and "s_window" not in leaf:
                 raw = nd.get("s_window")
                 if raw is not None:
-                    try:
-                        w = int(value_of(raw))
-                    except (TypeError, ValueError):
-                        w = 0
+                    # A windowed op's bound window is a number on this walk;
+                    # a key that silently dropped it would be a permanent
+                    # silent miss against the measured cell, so let a
+                    # non-numeric window raise rather than key as unwindowed.
+                    w = int(value_of(raw))
                     if w > 0:
                         leaf["s_window"] = w
             if sink:
@@ -1268,16 +1264,12 @@ def attach_gqa_sinks(shape_json: Optional[str], has_sinks: bool) -> Optional[str
     """
     if not has_sinks or not shape_json:
         return shape_json
-    try:
-        dims = json.loads(shape_json)
-    except json.JSONDecodeError:
-        return shape_json
-    heads = dims.get("n_heads")
-    try:
-        n = int(heads)
-    except (TypeError, ValueError):
-        return shape_json
-    if n <= 0:
+    # This module wrote `shape_json` one call ago (`_identity`): it is an
+    # object, and its widths are numbers. An identity that states no head
+    # count is not a GQA layout and takes no sink width.
+    dims = json.loads(shape_json)
+    n = dims.get("n_heads")
+    if not isinstance(n, int) or n <= 0:
         return shape_json
     dims["n_attn_sinks"] = n
     return json.dumps(dims, separators=(",", ":"), sort_keys=True)
@@ -2016,13 +2008,11 @@ class RowIdentity:
             operand_ports=ports,
         )
         key = _memo_key(op, shape_in, args)
-        if key is not None:
-            hit = self._shape_json.get(key, _MEMO_MISS)
-            if hit is not _MEMO_MISS:
-                return hit
+        hit = self._shape_json.get(key, _MEMO_MISS)
+        if hit is not _MEMO_MISS:
+            return hit
         out = identity_shape_from_shape_in(op, shape_in, **args)
-        if key is not None:
-            self._shape_json[key] = out
+        self._shape_json[key] = out
         return out
 
 
@@ -2031,22 +2021,17 @@ class RowIdentity:
 _MEMO_MISS = object()
 
 
-def _memo_key(op: str, shape_in: Any,
-              args: Mapping[str, Any]) -> Optional[str]:
+def _memo_key(op: str, shape_in: Any, args: Mapping[str, Any]) -> str:
     """One projection call's own arguments as one key: the repr of their
     fixed-order tuple. The arguments are plain data — numbers, strings,
-    tuples, frozen dataclasses — built the same way at every call, so
-    their repr is deterministic and distinguishes values; a structure
-    whose repr raises is simply not memoised. (A hashable-tuple key was
-    measured at ten times this cost over one probe job — the recursive
+    tuples, frozen dataclasses — built the same way at every call, so their
+    repr is deterministic and distinguishes values. (A hashable-tuple key
+    was measured at ten times this cost over one probe job — the recursive
     conversion, not the dictionary, was the price.)"""
-    try:
-        return repr((op, shape_in, args["shape_out"],
-                     args["shape_in_exact"], args["shape_out_exact"],
-                     args["spec_dims"], args["comm"], args["routed_rows"],
-                     args["operand_ports"]))
-    except Exception:
-        return None
+    return repr((op, shape_in, args["shape_out"],
+                 args["shape_in_exact"], args["shape_out_exact"],
+                 args["spec_dims"], args["comm"], args["routed_rows"],
+                 args["operand_ports"]))
 
 
 # Rotary embedding, fused over Q and K. The engine hands the two rotated

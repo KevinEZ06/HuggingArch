@@ -4,24 +4,16 @@ from __future__ import annotations
 from typing import Any, List, Sequence, Tuple
 
 from backend.arch import dims as dim_registry
-from backend.arch.eval.dim import (Dim, ceil_div, expr_of, value_of,
-                                   whole_count)
+from backend.arch.eval.dim import (Dim, ceil_div, expr_of, names_of,
+                                   value_of, whole_count)
 
 from .materialize_comm import RewriteTarget
 from .physical import local_dims, local_extent
 
 
 def _output_axes(shape: Any, port: str = "out"):
-    if shape is None:
-        return None
-    method = getattr(shape, "axes_for", None)
-    if callable(method):
-        return method(port)
-    key = port or "out"
-    if key == "out":
-        return getattr(shape, "out", None)
-    ports = getattr(shape, "ports", None) or {}
-    return ports.get(key)
+    """One port's output axes, for a node the walk recorded no shape for."""
+    return None if shape is None else shape.axes_for(port)
 
 
 def local_shape(mat: Any, uid: int, state: Any, port: str = "out"
@@ -181,17 +173,12 @@ def model_output_flow_shape(mat: Any, uid: int, state: Any, port: str
     axes = _output_axes(shape, port)
     if axes is None or len(axes) != len(state.layout):
         return local_shape(mat, uid, state, port), ()
-    logical_axis_owner = getattr(
-        mat.analysis.rule, "logical_axis_owner", None
-    )
-    if not callable(logical_axis_owner):
-        raise TypeError("the sharding rule exposes no logical-axis law")
     out: List[Any] = []
     logical_owners: List[Tuple[int, str]] = []
     for axis, (extent, layout) in enumerate(
         zip(axes, state.layout, strict=True)
     ):
-        owner = logical_axis_owner(extent)
+        owner = mat.analysis.rule.logical_axis_owner(extent)
         out.append(physical_extent(mat, extent, layout))
         if (
             owner is not None
@@ -209,7 +196,7 @@ def axis_of_kind(mat: Any, uid: int, kind: str, port: str = "out") -> int:
     matches = [
         axis
         for axis, extent in enumerate(axes or ())
-        if any(kinds.get(name) == kind for name in getattr(extent, "names", ()))
+        if any(kinds.get(name) == kind for name in names_of(extent))
     ]
     if len(matches) != 1:
         raise ValueError(

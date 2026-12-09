@@ -731,8 +731,8 @@ class Parallelism:
         arithmetic rather than a declaration.
         """
         entry = dims.world_by_label().get(world)
-        shorthand = int(getattr(self, self._SHORTHAND[world], 1) or 1) \
-            if world in self._SHORTHAND else 1
+        shorthand = (int(getattr(self, self._SHORTHAND[world]))
+                     if world in self._SHORTHAND else 1)
         if world in self.world_degrees:
             degree = self.world_degrees[world]
         elif shorthand > 1:
@@ -1032,10 +1032,9 @@ def rebind_decode_variants(resolved, phase: str = DECODE):
         twin_name = phase_form(graph, phase)
         if not twin_name:
             continue
-        try:
-            twin = spec.get_block(twin_name)
-        except KeyError:
-            twin = _decode_form(resolved, twin_name)
+        twin = (spec.get_block(twin_name)
+                if twin_name in spec.all_block_names()
+                else _decode_form(resolved, twin_name))
         if twin is None:
             raise ValueError(
                 f"{name}: declares `decode_variant: {twin_name}`, but no "

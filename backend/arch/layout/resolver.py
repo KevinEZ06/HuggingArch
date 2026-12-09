@@ -61,7 +61,7 @@ def _deployment_key(pc, phase: str) -> tuple:
         phase,
         tuple(sorted((axis, int(value or 1))
                      for axis, value in degrees.items())),
-        tuple((world, int(getattr(pc, world, 1) or 1))
+        tuple((world, int(getattr(pc, world)))
               for world in mesh.SUBGROUP_AXES),
     )
 
@@ -89,7 +89,7 @@ def _resolve_families(pc, phase: str) -> Dict[str, ProcessGroupFamily]:
         out[axis] = ProcessGroupFamily(
             id=axis, groups=_groups_from_span(stride, size, world_size))
     for world in mesh.SUBGROUP_AXES:
-        size = int(getattr(pc, world, 1) or 1)
+        size = int(getattr(pc, world))
         if size <= 1:
             continue
         stride = mesh.subgroup_stride(pc, world)

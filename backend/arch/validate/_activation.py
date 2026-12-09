@@ -251,7 +251,7 @@ def run_param_config_check(resolved, config) -> List[Finding]:
             continue
         try:
             graph = program.spec.get_block(node.op)
-        except (KeyError, AttributeError):
+        except KeyError:
             continue
         for pname, pspec in (graph.params or {}).items():
             if not pspec.config:

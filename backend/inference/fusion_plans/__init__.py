@@ -105,7 +105,7 @@ def _load_fusion_plans_dir(dir_path: str) -> Dict[str, FusionOpSpec]:
                 allocates_output=str(data.get("allocates_output") or ""),
                 output_dtype=output_dtype,
                 output_scale_tile=data.get("output_scale_tile"))
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             raise ValueError(f"fusion_plans/{fname}: {e}") from e
         out[fused_op] = scheme
     return out

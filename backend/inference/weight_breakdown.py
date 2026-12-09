@@ -335,7 +335,7 @@ def _resolve_leaf_bytes(
     rows = rows_by_node.get(lt.ir_node.uid, ()) if lt.ir_node is not None else ()
     primary = [row for row in rows if not row.is_metadata]
     if not primary:
-        if getattr(lt, "from_custom_op", False):
+        if lt.from_custom_op:
             # A custom-op leaf the join has no row for: no bytes, and the
             # parameter count is the declared shape, which is all there is.
             return (0.0, 0.0, fallback_label, fallback_bpe,
@@ -382,7 +382,7 @@ def _shape_knobs(lt: LeafTensor, parallel: ParallelConfig) -> list:
     tp_fields = dim_to_tp_field()
     fields = {tp_fields[s] for s in set(lt.dim_symbols) & tp_fields.keys()}
     return [_knob_label(f) for f in sorted(fields, key=_knob_order)
-            if int(getattr(parallel, f, 1) or 1) > 1]
+            if getattr(parallel, f) > 1]
 
 
 def _shard_display(bytes_full: float, bytes_per_rank: float,

@@ -18,7 +18,7 @@ from backend.arch import dims as dims_registry
 from backend.arch.block_label import (derive_block_label, differing_slots,
                                       distinct_block_labels)
 from backend.arch.ops import OP_REGISTRY
-from backend.arch.eval.dim import eval_dim_expr, names_of, value_of
+from backend.arch.eval.dim import eval_dim_expr, names_of, value_of, varies
 from backend.arch.eval.binding import rederived_values
 from backend.arch.spec_id_compose import compose_weight_name
 
@@ -274,13 +274,11 @@ class _BlockEnumerator:
 
     def reads_at(self, layer_path) -> StackReads:
         path = tuple(layer_path)
-        try:
-            return self.stack_reads[path]
-        except KeyError as exc:
+        if path not in self.stack_reads:
             raise KeyError(
                 f"no stack_reads for layer_path {path}: broken tree, "
-                f"the enumerator walked a path stream_spine did not"
-            ) from exc
+                f"the enumerator walked a path stream_spine did not")
+        return self.stack_reads[path]
 
     def block_io(self, template_name: str) -> Dict[str, Any]:
         """This invocation's formals, declared output roots, recipe
@@ -662,8 +660,11 @@ class _BlockEnumerator:
                 continue
             for t, found in differing_slots(members, self.resolve).items():
                 slots[(stack, t)] = tuple(
-                    (slot, name, getattr(self.resolve(name), "description",
-                                         None) or "")
+                    (slot, name,
+                     # A slot filled by a primitive op resolves to no block,
+                     # and a block may carry no description.
+                     (block.description or "") if (block := self.resolve(name))
+                     else "")
                     for slot, name in found)
         return self.name_loop_owners(self.distinguish_by_dims([
             replace(group, short_name=names[group.template_name],
@@ -2367,15 +2368,25 @@ class SpecTreeWalker:
         # other is absent with its readers).
         skipped: set = set()
         bypassed: Dict[str, str] = {}
+        # Each node's count of copies, resolved ONCE for this graph: the
+        # question "how many copies does this binding build" used to be asked
+        # here as "is it 0" and asked again in `build_ir_node` as "is it a
+        # positive integer", two vocabularies against the same frame. The
+        # count is carried to the build instead.
+        counts: Dict[str, int] = {}
         for name, node in graph.graph.items():
             where = f"{component_name}/{name}" if component_name else name
-            try:
-                repeat = (self._resolve_dim_in(
-                    node.copies, self._dims_stack[-1], params_stack)
-                    if node.copies else None)
-            except ValueError as exc:
-                raise ValueError(f"{where}: {exc}") from exc
-            if repeat == 0:
+            written = node.copies_written
+            if written is not None:
+                try:
+                    # `least=0`: a count of none is a reading this keyword
+                    # has — the binding switches the node off, which is the
+                    # skip below.
+                    counts[name] = self._copy_count(
+                        written[0], written[1], params_stack, least=0)
+                except ValueError as exc:
+                    raise ValueError(f"{where}: {exc}") from exc
+            if counts.get(name) == 0:
                 skipped.add(name)
             elif self._switched_off(where, node, params_stack) is False:
                 skipped.add(name)
@@ -2499,6 +2510,7 @@ class SpecTreeWalker:
                     template, multiplicity, active_multiplicity,
                     role, component_path, stack_name,
                     component_name, at_site=at_site,
+                    copies=counts.get(name),
                 )
                 out.append(ir_node)
         finally:
@@ -2511,10 +2523,16 @@ class SpecTreeWalker:
                        template, multiplicity, active_multiplicity,
                        role, component_path, stack_name,
                        component_name: str = "",
-                       at_site: bool = False) -> SpecIRNode:
+                       at_site: bool = False,
+                       copies: Optional[int] = None) -> SpecIRNode:
         """Build a single SpecIRNode (recursing into children for
         component invocations). All dim resolution / role inheritance
         applied here.
+
+        `copies` is this node's count of copies as `_build_ir_subgraph`
+        resolved it when it decided whether to build the node at all; None
+        where the node declares none. Handed over rather than re-asked: one
+        resolution, one answer.
 
         `at_site`: the node is the call an isolated component's stage makes
         at its site (provenance `site`). The call is the stage, not a level
@@ -2540,7 +2558,8 @@ class SpecTreeWalker:
         try:
             (node_mult, node_active_mult, own_repeat, own_active,
              own_repeat_raw, own_active_raw) = self._resolve_multiplicities(
-                node, name, multiplicity, active_multiplicity, params_stack)
+                node, name, multiplicity, active_multiplicity, params_stack,
+                copies)
             (dims_resolved, dims_raw, dim_resolved, dim_raw,
              shape_resolved, shape_raw) = self._resolve_node_dims(
                 node, params_stack)
@@ -2708,11 +2727,17 @@ class SpecTreeWalker:
         return node_id, scope, is_compute_only
 
     def _resolve_multiplicities(self, node, name, multiplicity,
-                            active_multiplicity, params_stack):
-        """(node_mult, node_active_mult, own_repeat, own_active, raw exprs)."""
+                            active_multiplicity, params_stack, copies):
+        """(node_mult, node_active_mult, own_repeat, own_active, raw exprs).
+
+        `copies` is the count `_build_ir_subgraph` already resolved for this
+        node (None where it declares none). A count of 0 never arrives: that
+        binding does not build the node, and the walk skipped it."""
         # Repeat / active multipliers (cumulative for descendants).
         node_mult = multiplicity
         node_active_mult = active_multiplicity
+        # `int`, as the IR field each of these lands in declares it
+        # (`SpecIRNode.repeat` / `active`) and as `multiplicity` is.
         own_repeat: Optional[int] = None
         own_active: Optional[int] = None
         # The expression each count came FROM, kept beside the count itself so a
@@ -2723,36 +2748,78 @@ class SpecTreeWalker:
         own_repeat_raw: Optional[str] = None
         own_active_raw: Optional[str] = None
         # The count multiplies this node and everything under it whichever
-        # keyword declares it; `GraphNode.copies` is the one place that reads
-        # the pair, so a chain keeps the multiplier a bank has always had.
-        if node.copies:
-            try:
-                rep = self._resolve_dim_in(node.copies,
-                                           self._dims_stack[-1], params_stack)
-            except ValueError:
-                rep = None
-            if isinstance(rep, int) and rep > 0:
-                own_repeat = rep
-                own_repeat_raw = str(node.copies)
-                node_mult = multiplicity * rep
-                act_raw: Optional[str] = own_repeat_raw
-                if node.active:
-                    try:
-                        act = self._resolve_dim_in(
-                            node.active, self._dims_stack[-1], params_stack)
-                    except ValueError:
-                        act = rep
-                    if not isinstance(act, int) or act <= 0:
-                        act = rep
-                    else:
-                        act_raw = str(node.active)
-                else:
-                    act = rep
-                own_active = act
-                own_active_raw = act_raw
-                node_active_mult = active_multiplicity * act
+        # keyword declares it; `GraphNode.copies_written` is the one place
+        # that reads the pair, so a chain keeps the multiplier a bank has
+        # always had.
+        if copies is not None:
+            own_repeat = copies
+            own_repeat_raw = str(node.copies)
+            node_mult = multiplicity * copies
+            # `active:` unwritten is every copy — the bank runs all of them.
+            # Asked of the declaration, not of what the count LOOKS like: a
+            # written `active:` that came out unreadable used to land on the
+            # count of copies too, so a bank whose active subset was a typo
+            # was priced as if every expert ran.
+            if node.active is None:
+                act, act_raw = copies, own_repeat_raw
+            else:
+                # `least=1`: a bank none of whose copies runs per token has
+                # no reading — unlike a `repeat:` of 0, nothing skips it, so
+                # it would be a subtree priced at no FLOPs at all.
+                act = self._copy_count("active", node.active, params_stack,
+                                       least=1)
+                act_raw = str(node.active)
+            own_active = act
+            own_active_raw = act_raw
+            node_active_mult = active_multiplicity * act
         return (node_mult, node_active_mult, own_repeat, own_active,
                 own_repeat_raw, own_active_raw)
+
+    def _copy_count(self, keyword: str, expr: Any, params_stack, *,
+                    least: int) -> int:
+        """`expr` as a count of copies: the whole number, `least` or more,
+        that it resolves to under this binding.
+
+        `keyword` is the word the author actually wrote, from the
+        declaration that owns which words carry a count
+        (`GraphNode.copies_written`): a refusal naming `copies:` named a
+        word `extra="forbid"` means no spec can contain.
+
+        `least` is the smallest count that keyword has a reading for, and
+        the callers state it: 0 for the count of copies, where a binding
+        that resolves to none switches the node off (`_build_ir_subgraph`
+        skips it and its whole subtree before it is built); 1 for `active:`,
+        which has no such reading.
+
+        Anything else raises, and `build_ir_node` names the node. A count
+        that is no count used to be read as "this node declares no copies":
+        the multiplicity stayed 1, the node and the whole subtree under it
+        were stored and priced once, and nothing anywhere said so.
+
+        A count still symbolic under this binding raises as well, rather
+        than riding through as the law it is. A count is not an extent of
+        the walk: the IR declares it an `int` (`SpecIRNode.repeat` /
+        `active`, beside `multiplicity: int`) and `Program.contributions`
+        counts with it, so a law reaching those fields is a TypeError in a
+        consumer far from this node and with no node named
+        (`int(node.repeat) > 1`). The expression stays readable beside the
+        count as `repeat_raw` / `active_raw`, which is what a consumer
+        holding another binding re-resolves. Supporting a symbolic count
+        means changing those declarations and their readers; it is not this
+        return widening."""
+        value = self._resolve_dim_in(expr, self._dims_stack[-1], params_stack)
+        if varies(value):
+            raise ValueError(
+                f"`{keyword}: {expr}` resolves to {value}, a law over axes "
+                f"this binding does not fix — a count of copies is a number "
+                f"here, and the IR stores it as one (the expression is kept "
+                f"beside it for a consumer that re-resolves it)")
+        if value != int(value) or value < least:
+            raise ValueError(
+                f"`{keyword}: {expr}` resolves to {value!r}, which is no "
+                f"count of copies — a count is a whole number, {least} or "
+                f"more")
+        return int(value)
 
     def _resolve_node_dims(self, node, params_stack):
         """Resolved + raw dims/dim/shape for this node."""
@@ -3225,12 +3292,20 @@ class SpecTreeWalker:
     def _repeats_zero(self, graph, ref: str, params_stack) -> bool:
         """Whether `ref` names a sibling whose copy count resolved to 0 — by
         its full name first, as the absence marking reads it, then by its
-        head."""
+        head.
+
+        Through the one owner, so what this reads and what the build skips
+        cannot be two answers (it does re-resolve: a sibling is reached by
+        name from a reader, and the graph's resolved counts are the build
+        loop's own)."""
         sibling = graph.graph.get(ref) or graph.graph.get(ref.partition(".")[0])
-        if sibling is None or not sibling.copies:
+        if sibling is None:
             return False
-        return self._resolve_dim_in(
-            sibling.copies, self._dims_stack[-1], params_stack) == 0
+        written = sibling.copies_written
+        if written is None:
+            return False
+        return self._copy_count(written[0], written[1], params_stack,
+                                least=0) == 0
 
     def _live_inputs(self, node) -> Tuple[str, ...]:
         """`node.inputs` with every switched-off sibling read through."""

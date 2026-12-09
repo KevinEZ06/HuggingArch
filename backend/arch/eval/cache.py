@@ -81,8 +81,8 @@ import sympy as sp
 from .. import cache_families, dims
 from ..activation_formats import ACTIVATION_FORMATS
 from ..dims import sequence_axes
-from .dim import (algebra, eval_dim_expr, is_zero, names_of, same_law,
-                  substitute, value_of, ratio, where)
+from .dim import (algebra, eval_dim_expr, is_zero, names_of, ratio, same_law,
+                  substitute, value_of, varies, where)
 from ..block_synthesis import binding_of
 from ..cache_formats import CacheFormat
 from ..precision_profile import PrecisionError
@@ -789,13 +789,12 @@ def _row_split(axes: Tuple[Any, ...]
         return None, None
     token = dims.step_token_axes()
     rest = [axis for axis in axes[:-1] if not names_of(axis) & token]
-    try:
-        inner = int(value_of(axes[-1]))
-        rows = 1
-        for axis in rest:
-            rows *= int(value_of(axis))
-    except (TypeError, ValueError):
+    values = [value_of(axis) for axis in (axes[-1], *rest)]
+    if any(varies(value) for value in values):
         return None, None
+    inner, rows = int(values[0]), 1
+    for value in values[1:]:
+        rows *= int(value)
     return inner, rows
 
 

@@ -416,11 +416,11 @@ def _resolve_declarations(op: Any, dims: Mapping[str, Any]) -> Tuple:
             shape = resolve_shape_template(decl.shape, dims)
         except InexactDivision as exc:
             raise Undeclarable(
-                f"{getattr(op, 'name', op)!r} declares {decl.suffix!r} but "
+                f"{op.name!r} declares {decl.suffix!r} but "
                 f"{exc}") from exc
         if not shape:
             raise Undeclarable(
-                f"{getattr(op, 'name', op)!r} declares {decl.suffix!r} with a "
+                f"{op.name!r} declares {decl.suffix!r} with a "
                 f"shape that will not resolve at these dims")
         out.append((decl, tuple(shape)))
     return tuple(out)

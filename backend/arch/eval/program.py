@@ -2613,10 +2613,9 @@ class Program:
         model structure so parameter-free blocks retain a stack even though
         they have no weight leaf from which a consumer could infer one.
         """
-        try:
-            template = self.blocks[block_index]
-        except IndexError as exc:
-            raise KeyError(block_index) from exc
+        if not 0 <= block_index < len(self.blocks):
+            raise KeyError(block_index)
+        template = self.blocks[block_index]
         owners = {
             stack.name
             for stack in self.stacks

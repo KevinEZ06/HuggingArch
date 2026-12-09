@@ -496,11 +496,10 @@ def _resolve_config_and_spec(model_id: str):
     config = fetch_config(model_id)
     if config is None:
         raise ValueError(f"Cannot fetch config for {model_id}")
-    try:
-        resolved = SpecLoader().match(config, model_id=model_id)
-    except Exception:
-        resolved = None
-    return config, resolved
+    # A model whose spec does not resolve has no engine invariant to run:
+    # say so, rather than silently dropping `batch_linearity` from the
+    # battery and printing the rest as a pass.
+    return config, SpecLoader().match(config, model_id=model_id)
 
 
 def main():

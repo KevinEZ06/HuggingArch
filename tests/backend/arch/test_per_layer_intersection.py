@@ -259,6 +259,29 @@ class TestLayerNumberList(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "`from`"):
             PerLayerAssign(type="x", **{"is": "hot"})
 
+    def test_a_literal_stride_is_held_to_its_sign_however_it_is_written(self):
+        """Whether a selector is a literal is the dim language's answer
+        (`law_text.literal_int`), not this validator's own reading of the
+        text: a `stride: " 0 "` is the same zero as `stride: "0"`, and a
+        validator that peeled the sign but not the whitespace let one of the
+        two through. A stride that is an EXPRESSION says nothing about its
+        sign until the model resolves it, so it passes here.
+
+        `-1_0` is the sign check's other hole: the reader answered None to a
+        digit-separated literal, and the expression path then read it as the
+        number −10 with nothing left to hold it to its sign."""
+        for stride in ("0", " 0 ", "-2", "-1_0", "+0"):
+            with (self.subTest(stride=stride),
+                  self.assertRaisesRegex(Exception, "must be positive")):
+                PerLayerAssign(type="x", stride=stride)
+        for offset in (" -1 ", "-1_0"):
+            with (self.subTest(offset=offset),
+                  self.assertRaisesRegex(Exception, "must be non-negative")):
+                PerLayerAssign(type="x", stride="2", offset=offset)
+        for expression in ("n_hash_layers", "L - 1", "-- 3"):
+            with self.subTest(expression=expression):
+                assert PerLayerAssign(type="x", stride=expression).stride
+
 
 class TestValidatorAcceptsIntersection(unittest.TestCase):
     def test_config_list_plus_range_is_accepted(self):

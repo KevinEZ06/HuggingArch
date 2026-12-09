@@ -640,7 +640,7 @@ def compare_checkpoint(
 
 
 def _validated_deployment(step: Any) -> Any:
-    pc = getattr(step, "parallel", None)
+    pc = step.parallel
     if pc is None:
         raise ValueError(
             "weight-copy endpoints require a step with a deployment"
@@ -743,7 +743,7 @@ def _saved_metadata_payload_shape(
     metadata: Any,
     saved: Any,
 ) -> Optional[Tuple[int, ...]]:
-    siblings = tuple(getattr(saved.scheme, "metadata_siblings", ()) or ())
+    siblings = tuple(saved.scheme.metadata_siblings or ())
     declarations = tuple(
         sibling
         for sibling in siblings

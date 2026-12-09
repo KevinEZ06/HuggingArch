@@ -92,7 +92,7 @@ def _streams_recurrent_state(
     from backend.arch.ops import OP_REGISTRY
 
     declaration = (custom_ops or {}).get(op) or OP_REGISTRY.get(op)
-    return bool(getattr(declaration, "carries_recurrent_state", False))
+    return declaration is not None and declaration.carries_recurrent_state
 
 
 
@@ -292,8 +292,9 @@ class ArchSpec(BaseModel):
             return tuple(str(axis) for axis in layer.shape)
         declaration = (self.custom_ops or {}).get(layer.op or "") \
             or OP_REGISTRY.get(layer.op or "")
-        template = tuple(
-            getattr(declaration, "weight_shape", None) or ())
+        if declaration is None:
+            return None
+        template = tuple(declaration.weight_shape or ())
         if not template:
             return None
         bindings = {key: str(value) for key, value in layer.dims.items()}
@@ -1590,10 +1591,9 @@ class ArchSpec(BaseModel):
             if name in seen:
                 continue
             seen.add(name)
-            try:
-                graph = self.get_block(name)
-            except KeyError:
+            if name not in known:
                 continue
+            graph = self.get_block(name)
             yield name, graph
             for node in graph.graph.values():
                 op = node.op

@@ -9,7 +9,6 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from backend.arch.eval.refusal import SpecRefusal, node_context
 from backend.arch.eval.dim import expr_of, value_of, whole_count
-from backend.arch.eval.layer import Layer
 from backend.arch.eval.occurrence import Occurrence
 from backend.arch.eval.program import Program
 from backend.arch.eval.transition import RedistributeSite, Redistribute
@@ -254,12 +253,9 @@ class _Session:
             analysis.resolved_precision.default_edge_bytes
             if act_dtype_bytes is None else float(act_dtype_bytes))
         if stage is None:
-            # Tests may pass a stub instead of a full Analysis. With no stage
-            # selection there is nothing to recount, so the declared instance
-            # layer is already the input.
-            self._counts = getattr(
-                analysis, "instances", Layer(self.program, {})
-            )
+            # No stage selection: nothing to recount, so the declared
+            # instance layer is already the input.
+            self._counts = analysis.instances
         else:
             self._counts = analysis.recount(
                 analysis.instances,
@@ -994,7 +990,7 @@ def consumer_roots(program: Any, uid: int, port: str = "out"
     if len(maximal) == 1:
         return (maximal[0].uid,)
     parent_uids = {
-        getattr(getattr(node, "parent", None), "uid", None) for node in maximal
+        None if node.parent is None else node.parent.uid for node in maximal
     }
     if len(parent_uids) == 1 and None not in parent_uids:
         return (parent_uids.pop(),)

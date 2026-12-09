@@ -116,10 +116,12 @@ def _parse_row(row: dict) -> GPUSpec:
             kwargs[k] = None if k in numeric else ""
             continue
         if k in numeric:
-            try:
-                kwargs[k] = float(v)
-            except ValueError:
-                kwargs[k] = None
+            # A non-empty cell in a numeric column is a number. One that is
+            # not means the row is corrupt (or half-written): raise, and the
+            # retry around the load decides between a race and a bad sheet.
+            # Read as None it would become "this card has no such peak", a
+            # card priced off a column it does declare.
+            kwargs[k] = float(v)
         else:
             kwargs[k] = str(v).strip()
     return GPUSpec(**kwargs)

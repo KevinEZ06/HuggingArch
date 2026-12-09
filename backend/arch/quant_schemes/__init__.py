@@ -248,10 +248,7 @@ class QuantScheme:
         empty string when no template is declared."""
         if not self.badge:
             return ""
-        try:
-            return self.badge.format(num_bits=num_bits, method=method)
-        except (KeyError, IndexError):
-            return self.badge
+        return self.badge.format(num_bits=num_bits, method=method)
 
 
 # --- num_bits resolvers (data-driven via YAML `num_bits:` key) ----------

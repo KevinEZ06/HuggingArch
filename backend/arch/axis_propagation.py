@@ -29,10 +29,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from backend.arch.ops import (
+    OP_REGISTRY,
     OpSpec,
     ShapeKind,
     elementwise_broadcast_axes,
-    get_op,
 )
 from backend.arch.op_names import op_keyed
 from backend.arch.shape_node import ShapeProbe
@@ -114,15 +114,12 @@ def _lookup(op) -> Optional[Any]:
     if isinstance(op, OpSpec):
         return op
     if isinstance(op, str):
-        try:
-            return get_op(op)
-        except KeyError:
-            return None
+        # A name the registry does not know is a component or a fused kernel:
+        # it declares no DimMap, and the caller keeps positional dispatch.
+        return OP_REGISTRY.get(op)
     # A spec-scoped custom op is not in the registry; it still declares
     # `shape_kind` and the DimMap compiles that the same way.
-    if getattr(op, "shape_kind", None) is not None:
-        return op
-    return None
+    return op
 
 
 def _shape_kind(spec) -> Optional[ShapeKind]:
@@ -133,10 +130,7 @@ def _shape_kind(spec) -> Optional[ShapeKind]:
         return kind
     if kind is None:
         return None
-    try:
-        return ShapeKind(str(kind))
-    except ValueError:
-        return None
+    return ShapeKind(str(kind))
 
 
 # --- explicit DimMaps for the irregular reshape / attention ops -------------
@@ -558,7 +552,7 @@ def signature_for(spec, node, rank_out: Optional[int]) -> Optional[IndexSignatur
     """
     if rank_out is None:
         return None
-    for candidate in (getattr(spec, "shape_in", None) or (),
+    for candidate in (spec.shape_in or (),
                       *tuple(spec.alt_shape_in or ())):
         sig = _signature_from_template(spec, node, rank_out, candidate)
         if sig is not None:
@@ -828,7 +822,7 @@ def rank_out(op, node, in_ranks: Tuple[int, ...]) -> Optional[int]:
     if spec is None:
         return None
 
-    if getattr(spec, "name", None) in _EXPLICIT_RANK:
+    if isinstance(spec, OpSpec) and spec.name in _EXPLICIT_RANK:
         return _EXPLICIT_RANK[spec.name](tuple(in_ranks), node)
 
     kind = _shape_kind(spec)
@@ -893,7 +887,7 @@ def dim_map(op, node, *,
         return None
     r_in0 = _input_rank(node, 0, in_ranks)
 
-    if getattr(spec, "name", None) in _EXPLICIT_DM:
+    if isinstance(spec, OpSpec) and spec.name in _EXPLICIT_DM:
         if r_in0 is None:
             return None
         return tuple(_EXPLICIT_DM[spec.name](node, r_in0, rout))
@@ -1170,8 +1164,10 @@ def compute_shape_out(
     listed = (dims.get("_shape") if spec is not None
               and _shape_kind(spec) is ShapeKind.SOURCE else None)
     node = ShapeProbe.probe(
-        axis=axis if axis is not None else getattr(op, "axis_locked", None),
-        axes=axes if axes is not None else getattr(op, "permute_to", None),
+        axis=axis if axis is not None else (
+            spec.axis_locked if spec is not None else None),
+        axes=axes if axes is not None else (
+            spec.permute_to if spec is not None else None),
         out_shape=listed if listed else None)
     return infer_shape(op, node, shape_in, dims)
 
