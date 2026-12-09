@@ -79,8 +79,12 @@ def test_migrate_preview_cli_missing_base_prints_a_line(tmp_path, monkeypatch):
     tool = _tool()
     root = tmp_path / "user_specs" / "u" / "org__M"
     (root / "models").mkdir(parents=True)
+    # Stamped, as the overlay writer stores it: the model a generation serves
+    # is read from this field (`overlay.published_model_id`), and a spec that
+    # declares no id of its own is not served out of an overlay at all.
     (root / "models" / "org__M.yaml").write_text(
-        "match: {model_type: [x]}\nbase: missing_base\n", encoding="utf-8")
+        "match: {model_id: [org/M], model_type: [x]}\nbase: missing_base\n",
+        encoding="utf-8")
     monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
     rc = tool.main([
         "--local-only", "--migrate-preview",

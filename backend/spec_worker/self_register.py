@@ -20,6 +20,32 @@ from backend.arch.yaml_load import load_yaml
 import yaml
 
 
+def stamped_model_ids(spec_yaml_text: str) -> tuple[str, ...]:
+    """The model ids a stored spec DECLARES it serves (``match.model_id``),
+    in the order it declares them; empty when it declares none.
+
+    The read beside the write: whoever stores a spec stamps this field, and
+    whoever reads the store back asks it here rather than reversing a file or
+    directory name. A name is escaped (``/`` → ``__``, which is not injective
+    — ``org/A__B`` and ``org/A/B`` escape to the same thing), so a name has no
+    inverse; this field is where the id itself is, and it is the field the
+    loader resolves a request by (``SpecLoader._spec_by_model_id``).
+    """
+    try:
+        parsed = load_yaml(spec_yaml_text)
+    except yaml.YAMLError:
+        return ()
+    match = parsed.get("match") if isinstance(parsed, dict) else None
+    if not isinstance(match, dict):
+        return ()
+    declared = match.get("model_id")
+    if isinstance(declared, str):
+        declared = [declared]
+    if not isinstance(declared, list):
+        return ()
+    return tuple(str(mid) for mid in declared if isinstance(mid, str) and mid)
+
+
 def stamp_match_model_id(spec_yaml_text: str, model_id: str) -> str:
     """Inject ``match.model_id: ["<id>"]`` when the spec declares none.
 

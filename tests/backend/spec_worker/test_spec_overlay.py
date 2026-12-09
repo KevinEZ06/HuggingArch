@@ -569,14 +569,31 @@ def test_the_stored_spec_gate_reads_one_newest_generation_per_model(
     """The leaf name has one producer; a consumer that walks the store asks it
     for the model and path instead of re-deriving `<root>/<user>/<model>`."""
     monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    # The window the LAST assertion depends on, said here rather than taken
+    # from the process default: "the superseded generation is still there"
+    # is only true while it is younger than a read that could hold it, and
+    # that window is read from the environment on every publication
+    # (`overlay._read_hold_s`). Left implicit, this one assertion answers to
+    # whatever any other test in the process leaves in that variable.
+    monkeypatch.setenv("HA_SPEC_OVERLAY_READ_HOLD_S", "900")
     spec = "match: {model_id: custom:ov}\nn_layers: 4\n"
     first = Path(overlay.materialize_user_spec(
         "user-a", "custom:ov", _seed("custom:ov", spec), None))
+    # Handed out a while ago, and that is what makes this test an answer
+    # rather than a coin flip: a file timestamp has the kernel's coarse
+    # granularity, so two publications inside one tick carry the SAME mtime
+    # and "the newest" is then whichever one `iterdir()` returns first
+    # (`overlay._mtime_of`) — which is how this test failed about one run in
+    # three before. Ten seconds is well inside the window above.
+    old = time.time() - 10
+    os.utime(first, (old, old))
     second = Path(overlay.materialize_user_spec(
         "user-a", "custom:ov", _seed("custom:ov", spec.replace("4", "6")), None))
     # Old layout: one leaf named for the model, no generation suffix.
     legacy = tmp_path / "user_specs" / "user-a" / "custom:old"
     (legacy / "models").mkdir(parents=True)
+    (legacy / "models" / "custom:old.yaml").write_text(
+        "match: {model_id: [custom:old]}\n", encoding="utf-8")
 
     rows = list(overlay.iter_published_overlays(tmp_path / "user_specs"))
     assert sorted(rows, key=lambda row: row[1]) == [
@@ -584,3 +601,40 @@ def test_the_stored_spec_gate_reads_one_newest_generation_per_model(
         ("user-a", "custom:ov", second),
     ]
     assert first.is_dir()  # a superseded generation is not a second model
+
+
+def test_a_published_generation_names_the_model_its_spec_declares(
+        tmp_path, monkeypatch):
+    """The gate reads the model where the writer STAMPED it, not out of the
+    directory name.
+
+    `_safe` escapes `/` to `__` and is not injective — `org/A__B` and
+    `org/A/B` are one name — so a reader that reversed the name would report
+    a model id nobody can look up, and a user may name a model `gate__probe`.
+    The same read decides what a published generation IS: a directory with
+    no spec under the name it promises was never published (the `_scratch`
+    area beside the owners, a half-finished `rmtree`), and a gate that
+    reported it would say LOAD_OK about an empty directory, with a user id
+    for a model id.
+
+    One publication, read back under its own root: this says nothing about
+    which of two generations is newer, so — unlike the test above — no
+    window, no clock and nothing a neighbour in this process can leave
+    behind decides it.
+    """
+    monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
+    root = tmp_path / "user_specs"
+    model = "org/A__B"
+    published = Path(overlay.materialize_user_spec(
+        model_id=model, user_id="user-a",
+        bundle=_seed(model, f"match: {{model_id: [{model}]}}\nn_layers: 4\n"),
+        snapshot_json=None))
+    # The candidate area shares this root and its per-user directory outlives
+    # the candidate written under it (`scratch_user_spec`).
+    (root / "_scratch" / "user-a").mkdir(parents=True)
+    # A generation an interrupted delete left behind.
+    (root / "user-a" / "custom:gone.g-0123456789abcdef" / "models").mkdir(
+        parents=True)
+
+    assert list(overlay.iter_published_overlays(root)) == [
+        ("user-a", model, published)]

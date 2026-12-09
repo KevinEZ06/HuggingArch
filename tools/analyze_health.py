@@ -54,7 +54,6 @@ if str(ROOT) not in sys.path:
 MODELS_DIR = ROOT / "backend" / "arch" / "models"
 SNAPSHOTS_DIR = ROOT / "backend" / "arch" / "snapshots"
 SUPPORTED_TXT = ROOT / "backend" / "arch" / "supported_models.txt"
-USER_SPECS_ROOT = Path.home() / ".huggingarch" / "user_specs"
 MODEL_INFO_CACHE = Path.home() / ".cache" / "huggingarch" / "model_info"
 
 # Inspector.tsx initial state / Advanced defaults.
@@ -105,35 +104,12 @@ BROWSER_MODELS = [
     "MiniMaxAI/MiniMax-M2.7",
 ]
 
-_MODEL_ID_LINE = re.compile(
-    r"\bmodel_id[ \t]*:[ \t]*(.+)",
-)
 _BASE_LINE = re.compile(r"^base:[ \t]*(\S+)", re.M)
 
 
 # ---------------------------------------------------------------------------
 # Model collection
 # ---------------------------------------------------------------------------
-
-def _tokens_from_model_id_value(value: str) -> List[str]:
-    value = value.strip()
-    if value.startswith("["):
-        value = value[1:].split("]", 1)[0]
-    out = []
-    for tok in value.split(","):
-        t = tok.strip().strip("'\"")
-        if t and not t.startswith("#"):
-            out.append(t)
-    return out
-
-
-def parse_match_model_ids(raw_text: str) -> List[str]:
-    """Best-effort `match.model_id` values from a spec YAML (one-line form)."""
-    m = _MODEL_ID_LINE.search(raw_text)
-    if not m:
-        return []
-    return _tokens_from_model_id_value(m.group(1))
-
 
 def _follow_base_text(path: Path, seen: Optional[set] = None) -> str:
     try:
@@ -195,7 +171,21 @@ def _add(models: Dict[str, Dict[str, Any]], model_id: str, source: str,
 
 
 def collect_models() -> List[Dict[str, Any]]:
-    """Shared + cached + user-overlay model ids, offline, read-only."""
+    """Shared + cached + user-overlay model ids, offline, read-only.
+
+    Which model a spec serves is read where it is declared
+    (`match.model_id`, through `self_register.stamped_model_ids`) and which
+    stored overlays are published generations is read from the writer of
+    that store (`overlay.iter_published_overlays`). Neither is re-derived
+    here: a regex of its own over the same field read two ids out of a
+    COMMENT in `glm_moe_dsa_fp8.yaml`, and reversing a leaf name back to a
+    model id (`"__"` → `"/"`) names rows nobody can look up, since the
+    escaping has no inverse."""
+    from backend.spec_worker.overlay import (iter_published_overlays,
+                                             published_spec_path,
+                                             user_specs_root)
+    from backend.spec_worker.self_register import stamped_model_ids
+
     models: Dict[str, Dict[str, Any]] = {}
 
     if MODELS_DIR.is_dir():
@@ -204,7 +194,7 @@ def collect_models() -> List[Dict[str, Any]]:
                 raw = path.read_text(encoding="utf-8")
             except OSError:
                 continue
-            ids = parse_match_model_ids(raw)
+            ids = stamped_model_ids(raw)
             if not ids:
                 continue
             flags = model_flags_from_yaml(path)
@@ -240,19 +230,22 @@ def collect_models() -> List[Dict[str, Any]]:
                 mid = str(data["model_id"])
             _add(models, mid, "model_info_cache")
 
-    if USER_SPECS_ROOT.is_dir():
-        for yml in USER_SPECS_ROOT.glob("*/*/models/*.yaml"):
-            try:
-                raw = yml.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            ids = parse_match_model_ids(raw)
-            flags = model_flags_from_yaml(yml)
-            if not ids:
-                # overlay dir name is owner__name
-                ids = [yml.stem.replace("__", "/")]
-            for mid in ids:
-                _add(models, mid, "user_overlay", flags, str(yml))
+    # One row per model, from the writer of that store: the root is wherever
+    # it is configured (`HA_USER_SPECS_ROOT`), the model is the one the spec
+    # stamps, and a superseded generation is not a second model. Two
+    # consequences worth saying out loud, since this loop replaced a glob
+    # over every `models/*.yaml` of every generation:
+    #   * only the spec a generation SERVES is a model here. An overlay's
+    #     `models/` also holds the agent base models a blocked bundle wrote
+    #     beside it (`overlay._write_spec_into`), and the sweep has no
+    #     business asking this deployment about those.
+    #   * the flags are the winning generation's, not a union over all of
+    #     them — a generation that dropped its MoE block drops the `ep8` row
+    #     with it, and on an mtime tie which generation answers is the
+    #     filesystem's own order (`overlay._mtime_of` says so).
+    for _owner, mid, overlay in iter_published_overlays(user_specs_root()):
+        yml = published_spec_path(overlay, mid)
+        _add(models, mid, "user_overlay", model_flags_from_yaml(yml), str(yml))
 
     # supported_txt first so `--limit` hits real Inspector models, not a
     # leftover model_info cache entry (e.g. attacker/evil).

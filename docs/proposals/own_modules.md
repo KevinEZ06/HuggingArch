@@ -326,11 +326,16 @@ not applied there yet.
     answers the question, and the status beside it would be a second route
     to the same answer for the next consumer to recompute differently.
   - **The door READS which record serves; the job BUILDS its overlay.**
-    `materialize_user_spec` clears and rewrites the directory, and this
-    door can be asked again while the bench it started is still running (a
-    bench past its deadline answers 503 and the client re-posts, which
-    joins the running job on one key) — so a door that built the overlay
-    would delete, on that retry, the directory its own job is walking. The
+    `materialize_user_spec` cleared and rewrote the directory when this was
+    written, and this door can be asked again while the bench it started is
+    still running (a bench past its deadline answers 503 and the client
+    re-posts, which joins the running job on one key) — so a door that
+    built the overlay would delete, on that retry, the directory its own job
+    is walking. (That mechanism is gone: a generation is published beside
+    the last one by rename and never rewritten. The decision stands on the
+    other half of its reason — the job re-reads the record by id and judges
+    it again, `status` not being monotone, so a directory built at the door
+    is built from a row that job may not use.) The
     read half and the work half of `user_model_overlay` are now published
     separately (`user_model_record` / `overlay_of`, with
     `user_model_overlay` as the two in one call for the surfaces that do
@@ -406,8 +411,10 @@ not applied there yet.
     instead of drawing a blank (which would read as "still settling"). An
     authenticated sweep is a follow-up, not part of the column.
   - **The door READS the record; the job BUILDS the overlay.** This plan had
-    the door resolve the overlay. Building it CLEARS the directory
-    (`materialize_user_spec` rewrites the same path), and the door can be
+    the door resolve the overlay. Building it CLEARED the directory
+    (`materialize_user_spec` rewrote the same path — since replaced by a
+    generation published beside the last one, which is why the decision now
+    rests on the job re-reading and re-judging the record), and the door can be
     asked again while the bench it started still runs (a bench past its
     deadline answers 503, the client re-posts, and the two join on one
     key) — so a door that built the overlay would delete, on that retry,
@@ -546,25 +553,25 @@ not applied there yet.
     component is the silent mis-resolution this plan refuses, and
     "degrade to library-only" would be exactly that.
 
-	  Not "degrade the whole comparison to library-only" and not "refuse every
-	  signed-in comparison": each is right for one half of the sets and wrong
-	  for the other, and the set itself says which half it is in.
+    Not "degrade the whole comparison to library-only" and not "refuse every
+    signed-in comparison": each is right for one half of the sets and wrong
+    for the other, and the set itself says which half it is in.
 
-	  This paragraph is about COMPONENT names. The host/base model name has the
-	  opposite precedence, and B5 must keep it: a signed-in caller's own record
-	  of a model wins over a library model with the same id, exactly as every
-	  other account door resolves it (`user_model_record`). So a set that names
-	  a host the caller keeps does read the records, and an outage there is
-	  refused loudly rather than silently comparing the library model.
+    This paragraph is about COMPONENT names. The host/base model name has the
+    opposite precedence, and B5 must keep it: a signed-in caller's own record
+    of a model wins over a library model with the same id, exactly as every
+    other account door resolves it (`user_model_record`). So a set that names
+    a host the caller keeps does read the records, and an outage there is
+    refused loudly rather than silently comparing the library model.
 
-	  Two things to write down with it. First, **library wins on a name**: a
-  module of mine that has since been merged is resolved by the library,
-  so under this rule the records are not read and the comparison draws the
-  LIBRARY component — consistent with the describe door, which refuses a
-  module name the library already resolves, and with the "a merged module
-  disappears from the picker" follow-up. Second, the library scan is a
-  first-use cost already paid off the loop; the door must ask the same
-  producer the bench asks, not a copy of the name list.
+    Two things to write down with it. First, **library wins on a name**: a
+    module of mine that has since been merged is resolved by the library,
+    so under this rule the records are not read and the comparison draws the
+    LIBRARY component — consistent with the describe door, which refuses a
+    module name the library already resolves, and with the "a merged module
+    disappears from the picker" follow-up. Second, the library scan is a
+    first-use cost already paid off the loop; the door must ask the same
+    producer the bench asks, not a copy of the name list.
 - ~~**A serving overlay is rebuilt in place, not swapped.**~~ **LANDED
   2026-12-09** (`fix: a serving overlay a reader holds is never rewritten
   under it`). `materialize_user_spec` publishes a generation named for its
@@ -580,7 +587,12 @@ not applied there yet.
   the producer returned. Every materialize stamps the hand-out, and both
   collectors (`_retire_generations` and the root cap) read that one clock;
   the stored-spec gate asks `iter_published_overlays` for the newest
-  generation of each model instead of re-deriving the leaf name.
+  generation of each model instead of re-deriving the leaf name. WHICH
+  model a generation serves is read from the spec the writer stamped inside
+  it (`published_model_id`): the escape `_safe` applies to a name is not
+  injective, so no reader can invert it, and the same read is what makes a
+  directory a published generation at all — the scratch area and a
+  half-finished delete are not reported as one.
   *Not* absorbed, and still open: the identity half B4's design review
   asked for — `(record_id, revision)` is still carried on the resolved
   module by hand rather than being the writing step's own declared
@@ -722,6 +734,35 @@ not applied there yet.
   shape §1.5 asks for is a write that takes a value only a verdict can
   mint (a `Verdict` object carrying both the result and what was judged),
   instead of a bare optional string. Raised by B3's design review.
+- **"My modules" still answers two statuses for one outage.** The records
+  half of `/api/account/modules` is answered by the app's one 503, which is
+  what the route leaves it unhandled for; the variants half raises a 502 of
+  its own, because `module_variants.list_for_user` reports a read it could
+  not make as `None` — the shape the records read just stopped using, one
+  module over. The two halves of one answer should not describe a database
+  outage differently, and the fix is the same one: the read raises, and the
+  app says it once. Until it is made, the asymmetry has a user-visible cost
+  the other way round: the records half raising turns the WHOLE answer into
+  the app's 503, so a records outage takes away the "saved dims variants"
+  panel too (`AccountWorkspace`'s catch sets `variants` to null), even
+  though that read succeeded. Answering half a 200 instead is not the fix —
+  `DescribeModel`'s `d.own ?? []` would read an absent key as "you have no
+  modules", the silence this whole entry exists to stop — so the step that
+  closes this one is the raise, after which both halves of the answer fail
+  together and say why. The 502 is pinned by
+  `test_list_failure_is_502_not_a_fake_empty`, which that step must change.
+- **The stored-spec gate goes quiet about a spec it cannot name.**
+  `overlay.published_model_id` answers None for a leaf that is a directory
+  with a `models/` inside but no spec stamping the model its name promises,
+  and `iter_published_overlays` then skips it — so `tools/check_stored_specs`
+  reports nothing at all about that leaf and exits 0, which is a gate falling
+  silent about exactly the directory most likely to be broken. Both reviewers
+  of this wave have now raised it twice. The shape it asks for is two facts
+  instead of one — "is this a published generation" (a `models/<name>.yaml`
+  exists) and "which model does it declare" (the stamp) — with a disagreement
+  between them as a finding rather than as "not a generation";
+  `check_overlay(root, *, model_id="")` never uses `model_id`, so the gate can
+  already load a leaf whose model is unknown. Recorded here, not built.
 
 ## Not in scope
 
@@ -731,6 +772,38 @@ your own module; a module-only agent task or pipeline; module version history
 separate from the record's; promoting an owner component into `library/`; a
 new component validator or CLI. The word "carrier" (no provenance in this
 repo) — the model a component is evaluated inside is its **host**.
+
+## Open question — what stops a rebase from putting reviewed work back (NOT answered)
+Raised by the third design review of this wave, and recorded here because the
+answer is a change to how work lands, which is bigger than any batch of this
+plan and the user has not decided its scope. **Nothing in this wave fixes it.**
+
+What happened: one of this wave's own commits had to restore a whole reviewed
+change (`spec_generations`'s "a read that could not be made raises") that a
+rebase had quietly dropped. A rebase picks a side per FILE, and that change
+spans two kinds of file — the rule lives in `spec_generations.py`, while the
+sentences that only hold BECAUSE of it live in each caller's comments, and
+`returns None` and `raises` have the same signature. Picking one side left
+every file self-consistent and the whole false. Three tests that would have
+gone red existed already; they were red on main and nobody ran them.
+
+So "add a check" is not the answer — the check was there. The two candidate
+answers the reviewer gave, neither of them built:
+
+1. **Derive which tests a diff owes, instead of remembering it.** CLAUDE.md
+   §5.5 already declares the mapping (change `<pkg>/`, run `tests/<pkg>/`),
+   and nothing executes that declaration. A small step that maps
+   `git diff --name-only` onto the mirrored test files and runs them — at the
+   point a branch is squashed into local main — would have turned this
+   regression red on the spot.
+2. **Check a re-landing against the work it re-lands.** The only thing that
+   can see "a rebase dropped a hunk" is
+   `git range-diff <old base>..<old tip> <base>..<rebased tip>`, run after the
+   rebase and before the merge. Comparing files-exist or tests-green cannot:
+   the tests that disagreed were not being run.
+
+Both are process, not product. Whoever takes this should pick one and say so
+here; until then this is a known hole, not a solved problem.
 
 ## Disposition log
 

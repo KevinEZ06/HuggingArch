@@ -384,20 +384,18 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 def _preview_local(row: CheckRow) -> None:
     from backend.arch.spec_migrate import migrate_yaml_text
-    from backend.spec_worker.overlay import _safe
+    from backend.spec_worker.overlay import published_spec_path
 
     ov = row.overlay
     if not ov:
         return
     user = row.user_id
-    models_dir = ov / "models"
-    if not models_dir.is_dir():
-        return
-    identity = models_dir / f"{_safe(row.model_id)}.yaml"
-    yamls = [identity] if identity.is_file() else sorted(models_dir.glob("*.yaml"))
-    if not yamls:
-        return
-    text = yamls[0].read_text(encoding="utf-8")
+    # The spec this generation serves, and not whichever yaml sorts first:
+    # an overlay can hold other model files beside the identity (a blocked
+    # record's agent base models), and a row only exists because the
+    # producer published THIS one — which file that is, the producer says
+    # (`overlay.published_spec_path`).
+    text = published_spec_path(ov, row.model_id).read_text(encoding="utf-8")
     migrated = migrate_yaml_text(text)
     row.migrate_notes = migrated.notes
     row.migrate_blockers = migrated.blockers

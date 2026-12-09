@@ -1246,9 +1246,10 @@ def model_cache_at(base: ResolvedSpec, *, model_id: str, component: str,
                 f"whole model of it")
     # Keyed by the base's engine IDENTITY and not by its name ALONE: a
     # `custom:<name>` model is one caller's own, two callers can keep one of
-    # the same name, and a caller's own edit rewrites it in place — so a key
-    # made of the name would answer one owner with another's walk, and
-    # answer an edited model with the walk from before the edit. The rule
+    # the same name, and a caller's own edit publishes a new generation of it
+    # (`overlay.materialize_user_spec`) — so a key made of the name would
+    # answer one owner with another's walk, and answer an edited model with
+    # the walk from before the edit. The rule
     # this keeps is the plan's: an overlay-derived answer may not enter a
     # cache that is not keyed by its owner. `result_version` is the same
     # identity `Composition.cost_identity` keys the costs on. The name stays

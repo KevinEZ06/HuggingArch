@@ -52,7 +52,8 @@ from backend.arch.loader import SpecLoader
 from backend.arch.snapshots import snapshot_path, store_snapshot
 from backend.hf.metadata import fetch_config
 from backend.custom_id import is_custom_id, model_path as custom_model_path, strip_prefix
-from backend.spec_worker.self_register import stamp_match_model_id
+from backend.spec_worker.self_register import (stamp_match_model_id,
+                                               stamped_model_ids)
 from backend.spec_worker.bundle import BlockedBundle, NormalizedBundle
 from backend.spec_worker.limits import LOCK_TTL_SEC
 
@@ -720,26 +721,69 @@ def _generation_digest(bundle: NormalizedBundle,
     return h.hexdigest()[:16]
 
 
-def _unsafe(name: str) -> str:
-    """The inverse of `_safe` for a model id: a stored overlay's directory
-    back to the model it serves. Declared beside `_safe` because a consumer
-    that reads this tree (the stored-spec gate, the health report) must not
-    reverse the rule itself — `iter_published_overlays` is how they ask."""
-    return name.replace("__", "/")
+def published_model_id(path: Path) -> str | None:
+    """The model a published generation serves, or None when `path` is not a
+    published generation of one.
+
+    What the name promises is IN there, and it is the CONTENT that says which
+    model: `materialize_user_spec` publishes `models/<_safe(model_id)>.yaml`
+    and the writer stamps that model into it (`_write_spec_into` →
+    `stamp_match_model_id`), which is also the field serving resolves a
+    request by. So the name says which FILE to open — both sides of it are
+    escaped by the same `_safe`, no guessing — and the file says which model.
+    `_safe` has no inverse (`org/A__B` and `org/A/B` escape alike), so a
+    reader that reversed the name would name rows nobody can look up.
+
+    None is "not a generation of the model this name promises": the directory
+    a half-finished `rmtree` left behind, the `_scratch` area beside the
+    owners, and a spec that declares no id of its own — which serving cannot
+    resolve out of an overlay either, so there is no model it is a generation
+    of."""
+    named, sep, _digest = path.name.rpartition(_GENERATION_SEP)
+    name = named if sep else path.name
+    try:
+        # The same join a consumer makes (`published_spec_path`): `_safe`
+        # leaves an already-escaped name alone, so the file this read opens
+        # and the file they open are one spelling, not two.
+        text = published_spec_path(path, name).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return next((mid for mid in stamped_model_ids(text) if _safe(mid) == name),
+                None)
+
+
+def published_spec_path(path: Path, model_id: str) -> Path:
+    """The spec file a published generation serves `model_id` from — the one
+    `published_model_id` read the stamp out of.
+
+    Published beside the id because a consumer usually wants both, and
+    `models/<escaped id>.yaml` is grammar this module writes: two readers
+    were spelling it out themselves (the stored-spec gate's migrate preview,
+    the health report), which is one escaping rule in three places and the
+    same `_safe` imported privately twice."""
+    return path / "models" / f"{_safe(model_id)}.yaml"
 
 
 def iter_published_overlays(root: Path | None = None):
-    """`(user_id, model_id, path)` for the NEWEST published generation of each
+    """`(owner, model_id, path)` for the NEWEST published generation of each
     model under `root` (`user_specs_root()` by default), most recently handed
     out first.
 
-    The INVERSE of the leaf name `materialize_user_spec` writes, published
-    because the name's grammar (`_safe`, the generation suffix) has one
-    producer and a consumer that reads the tree has no other way to ask
-    which model a directory serves. A leaf written before generations
-    existed (no suffix) is one generation of that model, so an old store still
-    reads. One row per model, because a superseded generation is not a second
-    model; a caller that needs every generation reads the owner directory."""
+    How a consumer that reads this tree (the stored-spec gate, the health
+    report) asks what is in it, published because the grammar of what
+    `materialize_user_spec` writes — the escaped name, the generation suffix,
+    the stamped spec inside — has one producer, and a reader that re-derived
+    any of it would answer for directories nobody published. Which model a
+    directory serves is `published_model_id`; a directory that is not a
+    published generation is not reported at all. A leaf written before
+    generations existed (no suffix) is one generation of that model, so an
+    old store still reads. One row per model, because a superseded generation
+    is not a second model; a caller that needs every generation reads the
+    owner directory.
+
+    `owner` is the owner directory's name, i.e. `_safe(user_id)` — a user id
+    is a uuid or the reserved anonymous owner, neither of which `_safe`
+    changes, and it is what names that directory again."""
     base = Path(root) if root is not None else user_specs_root()
     if not base.is_dir():
         return
@@ -751,19 +795,55 @@ def iter_published_overlays(root: Path | None = None):
             for path in owner_dir.iterdir():
                 if not path.is_dir() or path.name.startswith("."):
                     continue
-                named, sep, _digest = path.name.rpartition(_GENERATION_SEP)
-                model_id = _unsafe(named if sep else path.name)
+                model_id = published_model_id(path)
+                if model_id is None:
+                    continue
                 hand_out = _mtime_of(path)
                 if model_id not in newest or hand_out > newest[model_id][0]:
                     newest[model_id] = (hand_out, path)
         for model_id, (_hand_out, path) in sorted(
                 newest.items(), key=lambda item: (-item[1][0], item[0])):
-            yield _unsafe(owner_dir.name), model_id, path
+            yield owner_dir.name, model_id, path
 
 
 def _mtime_of(path: Path) -> int:
-    """Nanoseconds, because two hand-outs in the same millisecond still
-    have an order, and “newest generation” must not depend on one."""
+    """When this generation was last handed out, in nanoseconds — as fine as
+    a file timestamp goes, which is NOT as fine as it reads.
+
+    What it orders: generations handed out in different kernel ticks, which
+    is every pair a deployment really produces (two publications of one
+    model are an agent run or a hand save apart). What it does NOT order:
+    two hand-outs inside one tick of the coarse clock a file timestamp is
+    stamped from (milliseconds) — they carry the SAME value, and the
+    comparison in `iter_published_overlays` is a strict `>`, so the winner
+    is whichever `iterdir()` returned first. That is the filesystem's own
+    order: not lexicographic, not stable, not anything a reader can
+    predict. Two publications in a row tie every time, and that is not
+    theory: the gate test beside this one failed about one run in three on
+    that coin flip until it started `os.utime`-ing the first directory into
+    the past.
+
+    Who that can mislead are the two read-only tools that ask for "the
+    newest" (serving is not one of them: it names the generation it wants by
+    digest):
+
+    * `tools/check_stored_specs.py`, the gate — under a tie it may load the
+      superseded generation of that model, so "the newest one still loads"
+      would be a sentence about the wrong content;
+    * `tools/analyze_health.py:collect_models`, the sweep's model list —
+      it reads the winning generation's spec for the flags that decide which
+      rows the sweep asks for that model (`model_flags_from_yaml` →
+      `jobs_for_model`), so a tie can hand it a superseded spec: a model
+      whose newest generation became MoE is then asked without its `ep8`
+      row, and the sweep's own coverage is quietly short of a parallel
+      layout it was meant to cover. (Which model those rows are ABOUT is
+      tie-proof — every generation of one model stamps the same id, and a
+      superseded generation is not a second model.)
+
+    Giving "which generation is newer" a declared owner
+    (a monotonic counter in the leaf, or the record's `revision`) is a
+    change of shape, not another mtime comparison, and it is not made
+    here."""
     with suppress(OSError):
         return path.stat().st_mtime_ns
     return 0
