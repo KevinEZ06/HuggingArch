@@ -24,6 +24,8 @@ from typing import Tuple
 from backend.hf.metadata import HUB_UNREACHABLE, metadata_record
 from backend.hf.snapshot import fetch_config_raw
 
+from .outcome import RunErrorKind
+
 from ._metadata import (
     get_model_info,
     get_tensor_section,
@@ -78,7 +80,13 @@ class ForwardSourceUnavailable(RuntimeError):
 
     `retryable` separates a fetch that failed (network, Hub outage) from a
     model whose source cannot be read anywhere; the message says which and
-    what to do. The job reports it as its terminal `done` event."""
+    what to do. The job reports it as its terminal `done` event.
+
+    Both are words of the run vocabulary (`outcome.RunErrorKind`) and not
+    this module's own: a run's log row stores its `error_kind` under a CHECK
+    that lists exactly that enum, so a word only named here reached the
+    database as a rejected write and left the run reading `running` for
+    ever."""
 
     def __init__(self, message: str, *, retryable: bool):
         super().__init__(message)
@@ -86,8 +94,8 @@ class ForwardSourceUnavailable(RuntimeError):
 
     @property
     def error_kind(self) -> str:
-        return ("forward_source_unreachable" if self.retryable
-                else "forward_source_missing")
+        return (RunErrorKind.FORWARD_SOURCE_UNREACHABLE.value if self.retryable
+                else RunErrorKind.FORWARD_SOURCE_MISSING.value)
 
     def done_event(self) -> dict:
         return {"type": "done", "success": False, "message": str(self),

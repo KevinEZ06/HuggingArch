@@ -15,6 +15,7 @@ from huggingface_hub import errors as hf_errors
 
 from backend.spec_worker._ground_truth import ForwardSourceUnavailable
 from backend.spec_worker._prompts import tasks
+from backend.spec_worker.outcome import RunErrorKind
 
 EXCERPT = {"source": "model_info_cache",
            "files": [{"path": "/cache/org__m.json", "text": "# ==== X ===="}]}
@@ -226,3 +227,15 @@ def test_the_job_ends_with_the_typed_error_and_frees_the_lock(monkeypatch):
                     "message": "could not fetch; retry",
                     "error_kind": "forward_source_unreachable", "retryable": True}
     assert released == ["u|org/m"]
+
+
+def test_both_refusals_are_words_of_the_run_vocabulary():
+    """A run's log row stores `error_kind` under a CHECK listing exactly
+    `RunErrorKind` (`tests/meta/test_generation_vocabulary.py` holds the two
+    equal), so a word this raise site named alone could not be stored: the
+    run's finishing write was rejected and it read `running` for ever. The
+    enum owns both words; this is the one place that would go red if a third
+    reason were named here instead of there."""
+    kinds = {k.value for k in RunErrorKind}
+    for retryable in (True, False):
+        assert ForwardSourceUnavailable("x", retryable=retryable).error_kind in kinds

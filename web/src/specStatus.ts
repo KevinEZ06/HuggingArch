@@ -74,6 +74,16 @@ export const RUN_ERROR_KIND_BADGE: Record<string, Badge> = {
     cls: "bg-amber-100 text-amber-800",
     title: "The agent's session outgrew the model's context window. Its draft is kept and can be continued in a new session.",
   },
+  forward_source_unreachable: {
+    label: "source unreachable",
+    cls: "bg-amber-100 text-amber-800",
+    title: "The model's modeling source could not be fetched (network, or the Hub was down). Nothing was judged; run it again.",
+  },
+  forward_source_missing: {
+    label: "no modeling source",
+    cls: "bg-red-100 text-red-700",
+    title: "This model's modeling source cannot be read from any channel, and no spec may be written or judged from forward excerpts alone.",
+  },
 };
 
 /** One engine refusal a blocked record met (`engine_gap_entries`). */

@@ -80,6 +80,14 @@ class RunErrorKind(str, Enum):
     #: the agent's session outgrew the model's context window; the draft
     #: stays resumable, in a new session
     AGENT_CONTEXT_EXHAUSTED = "context_exhausted"
+    # The run ended before its agent started, because prep could not obtain
+    # the model's real modeling source (`_ground_truth`): no agent may judge
+    # or write a spec from forward excerpts alone. The two are a retryable
+    # fetch and a model whose source is nowhere readable.
+    #: a fetch of the modeling source failed; the run can be retried
+    FORWARD_SOURCE_UNREACHABLE = "forward_source_unreachable"
+    #: this model's modeling source cannot be read from any channel
+    FORWARD_SOURCE_MISSING = "forward_source_missing"
 
 
 class RecheckOutcome(str, Enum):
