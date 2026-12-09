@@ -353,23 +353,6 @@ def _contributor_for(user_id: Optional[str]) -> Optional[str]:
     return user_id
 
 
-def _record(record_id: str) -> Optional[dict]:
-    """One generation record for an admin route: the row, `None` when there
-    is no such row, or 503 when the table could not be read.
-
-    Three answers, because the admin drawer states them as three different
-    things and acts on each: a record that is gone, a record that stands,
-    and a database that did not answer. Read tolerantly, the third arrived
-    as the first — "No such generation" for a rotated key, and a reject or a
-    re-check decided against a record nobody had actually read."""
-    try:
-        return _gens.get(record_id)
-    except _gens.SpecGenerationsUnavailable as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not read this generation: {e}") from None
-
-
 @app.post("/api/admin/spec-generations/{record_id}/reject")
 def admin_reject_spec(
     record_id: str,
@@ -379,7 +362,7 @@ def admin_reject_spec(
     record (engine-blocked / needs repair) is discarded instead: it is not a
     candidate, and turned `rejected` it would become a second working
     candidate beside the user's own."""
-    rec = _record(record_id)
+    rec = _gens.get(record_id)
     if rec and rec.get("status") in PENDING:
         if not _gens.discard_pending(record_id):
             raise HTTPException(status_code=409, detail="Could not discard this record; reload it")
@@ -397,7 +380,7 @@ def admin_recheck_spec(
 ):
     """Re-check any pending record against the current engine
     (`launch_recheck`); poll GET /api/spec/recheck-status."""
-    rec = _record(record_id)
+    rec = _gens.get(record_id)
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     return launch_recheck(rec, actor_id=admin.get("sub"))
@@ -412,7 +395,7 @@ def admin_review_spec(
     BYOK creds if set, else the host's credentials when it has them. Returns
     {status:"started", run_key}; poll GET /api/spec/review-status."""
     admin_id = admin.get("sub")
-    rec = _record(record_id)
+    rec = _gens.get(record_id)
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     library_spec = superseded_by(rec)
@@ -448,7 +431,7 @@ def admin_list_spec_reviews(
     whether it judged the bundle the record holds now (`bundle_current`)."""
     rows = _call_admin_rpc(
         "get_spec_generation_reviews", {"p_record_id": record_id}, user_jwt=token) or []
-    rec = _record(record_id) if rows else None
+    rec = _gens.get(record_id) if rows else None
     current = record_fingerprint(rec) if rec else None
     for row in rows:
         if "admission" not in row:

@@ -51,7 +51,7 @@ def mine(monkeypatch, tmp_path):
     monkeypatch.setenv("HA_USER_SPECS_ROOT", str(tmp_path / "user_specs"))
     rows = [_own_row()]
     monkeypatch.setattr("backend.spec_worker.records.list_for_owner",
-                        lambda uid, strict=False: list(rows))
+                        lambda uid: list(rows))
     # The door only READS which record serves (patched where `routes.modules`
     # reads it); the overlay is built inside the job, from the record the
     # door named — so the two halves are stubbed separately, and the bench's
@@ -275,7 +275,7 @@ def test_a_records_outage_is_said_not_drawn_as_a_library_compare(
     from backend.service import spec_generations as gens
     monkeypatch.setattr(
         "backend.spec_worker.records.list_for_owner",
-        lambda uid, strict=False: (_ for _ in ()).throw(
+        lambda uid: (_ for _ in ()).throw(
             gens.SpecGenerationsUnavailable("records down")))
     _rows, calls = mine
     r = client.post("/api/account/playground/module-bench",

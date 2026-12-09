@@ -576,16 +576,39 @@ export function DescribeForm({ models, signedIn, busy, onStart }: {
   );
 }
 
-/** The caller's described models, for the "My models" source. */
-export function useMyModels(signedIn: boolean, reload: number): string[] {
-  const [ids, setIds] = useState<string[]>([]);
+/**
+ * The caller's described models, for the "My models" source — or `null`
+ * when their records could not be read.
+ *
+ * Three answers and not two, because an empty list is a sentence: the panel
+ * states it as "No models yet — describe one in words", which invites a
+ * person to write a model they may already have. The route refuses with
+ * `{success: false, status: "records_unavailable"}` and no `models` key; the
+ * reader used to call `.map` on that, throw, and land in the same `catch`
+ * that drew an empty list — so every outage read as "you have none".
+ */
+export function useMyModels(
+  signedIn: boolean, reload: number,
+): { models: string[] | null; why: string } {
+  const [state, setState] = useState<{ models: string[] | null; why: string }>(
+    { models: [], why: "" });
   useEffect(() => {
-    if (!signedIn) { setIds([]); return; }
+    if (!signedIn) { setState({ models: [], why: "" }); return; }
     let dead = false;
-    fetchSpecJson<{ models: { model_id: string }[] }>("/api/spec/describe/mine")
-      .then((d) => { if (!dead) setIds(d.models.map((m) => m.model_id)); })
-      .catch(() => { if (!dead) setIds([]); });
+    const unread = (why: string) => { if (!dead) setState({ models: null, why }); };
+    fetchSpecJson<{ models?: { model_id: string }[]; message?: string }>(
+      "/api/spec/describe/mine")
+      .then((d) => {
+        if (dead) return;
+        // The server wrote the sentence (`routes/spec.records_unavailable`);
+        // repeating it here would be a second author for it, and the two
+        // would drift the first time one of them learned something — such
+        // as whose move it is when no store is configured.
+        if (Array.isArray(d.models)) setState({ models: d.models.map((m) => m.model_id), why: "" });
+        else unread(d.message || "");
+      })
+      .catch((e: unknown) => unread(e instanceof Error ? e.message : ""));
     return () => { dead = true; };
   }, [signedIn, reload]);
-  return ids;
+  return state;
 }

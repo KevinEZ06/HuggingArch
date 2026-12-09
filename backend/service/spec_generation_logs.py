@@ -23,6 +23,25 @@ from backend import supabase_env, supabase_rest
 
 logger = logging.getLogger(__name__)
 
+
+class RunLogsUnavailable(RuntimeError):
+    """A read of a user's own run logs that could not be made — the table
+    did not answer, or no store is configured.
+
+    Its own word and not `SpecGenerationsUnavailable`, because the table it
+    names is a different one; the app answers both with the same 503, in one
+    place (`service/ha_api.py`), and `subject` is how that one sentence
+    still tells a person what they actually asked for."""
+
+    def __init__(self, *args, subject: str = "your runs",
+                 by_operator: bool = False):
+        super().__init__(*args)
+        #: what the caller could not be told about, in that sentence
+        self.subject = subject
+        #: True when no retry can help — this deployment cannot serve run
+        #: logs at all (no store configured), so the move is the operator's
+        self.by_operator = by_operator
+
 # Migration 0034 columns on spec_generation_logs. None = unprobed; False means
 # PostgREST reported an unknown column — skip running-state persistence and
 # keep the original transcript INSERT.
@@ -548,9 +567,20 @@ def get(record_id: str, user_id: str) -> Optional[dict]:
 
 def list_for_user(user_id: str, limit: int = 50) -> list[dict]:
     """A user's own run-log summaries (newest first), omitting the heavy `log`
-    body — for a future 'my runs' view."""
-    if not supabase_env.configured() or not user_id:
+    body — the runs beside their specs on the account page.
+
+    Empty means the user has no runs; a read that could not be made raises
+    `RunLogsUnavailable`, for the same reason the records themselves do
+    (`spec_generations._read`) and with more teeth here: the delete route
+    pairs a spec's transcripts with it off THIS list, and an empty one pairs
+    none, so a delete would go through and leave every transcript of that
+    spec behind as an orphan — the state the pairing exists to prevent, and
+    unrepairable once the record naming them is gone."""
+    if not user_id:
         return []
+    if not supabase_env.configured():
+        raise RunLogsUnavailable("no run-log store is configured",
+                                 by_operator=True)
     url, key = supabase_env.service_role()
     try:
         with httpx.Client(timeout=10.0) as client:
@@ -559,10 +589,10 @@ def list_for_user(user_id: str, limit: int = 50) -> list[dict]:
                 "order": "created_at.desc",
                 "limit": str(limit),
             }, "id,model_id,run_key,kind,success,created_at")
-        if r.status_code >= 400:
-            logger.warning(f"spec_generation_logs list failed: {r.status_code} {r.text[:200]}")
-            return []
-        return r.json() or []
     except httpx.RequestError as e:
         logger.warning(f"spec_generation_logs list errored: {e}")
-        return []
+        raise RunLogsUnavailable(str(e)) from e
+    if r.status_code >= 400:
+        logger.warning(f"spec_generation_logs list failed: {r.status_code} {r.text[:200]}")
+        raise RunLogsUnavailable(f"spec_generation_logs list {r.status_code}")
+    return r.json() or []

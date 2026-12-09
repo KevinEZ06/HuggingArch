@@ -63,9 +63,12 @@ def test_get_my_generation_store_timeout_503(client, user_token, monkeypatch):
 
 
 def test_get_for_user_timeout_is_unavailable(httpx_mock):
+    # A real uuid, because a value that is not one names no row and is not
+    # asked about (`spec_generations._by_id`) — there would be no read here
+    # to time out.
     httpx_mock.add_exception(httpx.ReadTimeout("The read operation timed out"))
     with pytest.raises(_gens.SpecGenerationsUnavailable):
-        _gens.get_for_user("rec-1", "user-uuid-1")
+        _gens.get_for_user("11111111-1111-4111-8111-111111111111", "user-uuid-1")
 
 
 def test_admin_content_mutation_endpoints_removed(client, admin_token):

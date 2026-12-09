@@ -751,12 +751,7 @@ def list_my_generations(
     # specs", and every record the user owns would be drawn as a run that
     # produced nothing (an orphan log), so a database that could not be read
     # must say that and not answer with the shape of a true emptiness.
-    try:
-        items = _gens.list_for_user(user_id)
-    except _gens.SpecGenerationsUnavailable as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not load your generations: {e}") from None
+    items = _gens.list_for_user(user_id)
     logs = _genlogs.list_for_user(user_id, limit=1000)
     # Pair logs over every record first: an archived record's logs are its
     # own, not orphans of the default view.
@@ -875,21 +870,22 @@ def list_my_generation_reviews(
         raise HTTPException(status_code=401, detail="No user_id in token")
     try:
         rows = _reviews.list_for_record_owner(record_id, user_id)
-    except _reviews.ReviewsUnavailable as e:
+    except _reviews.ReviewsUnavailable:
         # Not "this spec has no reviews": the page would show that as a
-        # verdict, and the drawer's own buttons read it.
-        raise HTTPException(status_code=503, detail=f"Reviews are unavailable: {e}") from None
+        # verdict, and the drawer's own buttons read it. The failure itself
+        # is logged where the read happened; it is not in the body, because
+        # an httpx message can name the database host (`records_unavailable`
+        # states the rule this router keeps).
+        raise HTTPException(
+            status_code=503,
+            detail="Could not read this spec's reviews. Try again in a "
+                   "moment.") from None
     if rows:
-        try:
-            rec = _gens.get_for_user(record_id, user_id)
-        except _gens.SpecGenerationsUnavailable as e:
-            # For the same reason the reviews themselves are 503 above: a
-            # record that could not be read leaves every row
-            # `bundle_current: false`, which the drawer states as "this
-            # verdict judged an older bundle" and the PR button obeys.
-            raise HTTPException(
-                status_code=503,
-                detail=f"Reviews are unavailable: {e}") from None
+        # Unhandled on purpose: a record that could not be read would leave
+        # every row `bundle_current: false`, which the drawer states as "this
+        # verdict judged an older bundle" and the PR button obeys. The app's
+        # one answer for that read says so instead.
+        rec = _gens.get_for_user(record_id, user_id)
         current = record_fingerprint(rec) if rec else None
         for row in rows:
             row["bundle_current"] = bool(current) and row.get("bundle_fingerprint") == current
@@ -910,13 +906,7 @@ def get_my_generation(
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
-    try:
-        rec = _gens.get_for_user(record_id, user_id)
-    except _gens.SpecGenerationsUnavailable:
-        raise HTTPException(
-            status_code=503,
-            detail="Could not load this generation. Retry in a moment.",
-        ) from None
+    rec = _gens.get_for_user(record_id, user_id)
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     if rec.get("pr_url") and rec.get("status") == "contributed":
@@ -945,17 +935,14 @@ def delete_my_generation(
     # spec would leave those transcripts behind as orphan logs. Reuses the
     # exact pairing the list view shows; a log that names no record is never
     # deleted here.
-    # Strict for the same reason the list view is, with teeth: the pairing
-    # decides which transcripts go WITH the record, and a list read as empty
-    # pairs none — so the delete below would go through and leave every one
-    # of this spec's logs behind as an orphan, which is the state this
-    # pairing exists to prevent.
-    try:
-        items = _gens.list_for_user(user_id)
-    except _gens.SpecGenerationsUnavailable as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not delete this generation: {e}") from None
+    # BOTH halves of the pairing are unhandled on purpose, and this is the
+    # route where that matters most: either list read as empty pairs no
+    # transcripts, so the delete below would go through and leave every one
+    # of this spec's logs behind as an orphan — the state the pairing exists
+    # to prevent, and unrepairable afterwards, because the record that named
+    # them is the thing being deleted. Each reader raises, and the app
+    # answers 503 before anything is deleted.
+    items = _gens.list_for_user(user_id)
     logs = _genlogs.list_for_user(user_id, limit=1000)
     _attach_run_logs(items, logs)
     target = next((it for it in items if it.get("id") == record_id), None)
@@ -1267,12 +1254,7 @@ def repair_my_generation(
     stored then — including `note`, what the caller typed when they asked
     for the repair."""
     user_id = _auth.uid(user, detail="No user_id in token")
-    try:
-        rec = _gens.get_for_user(record_id, user_id)
-    except _gens.SpecGenerationsUnavailable as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not read this generation: {e}") from None
+    rec = _gens.get_for_user(record_id, user_id)
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     return _start_repair(rec, user_id, body.note if body else "")
@@ -1298,24 +1280,20 @@ class CreatePRBody(BaseModel):
 def _owned_record(record_id: str, user: dict) -> tuple[str, dict]:
     """The caller and the record they own, or the one answer that says why
     not — 401 for no caller, 404 for a record that is not there, 403 for
-    somebody else's, and 503 when the database could not be asked.
+    somebody else's. A read that could not be made is none of the three and
+    is not answered here: it goes to the app's own 503
+    (`service/ha_api.py`).
 
     Every route that acts ON one of the caller's records comes through here,
-    so "is this mine" is one question with one set of answers. Strict,
-    because the three a page shows a person are different sentences and the
-    fourth used to borrow the second's: a key rotation, a gateway's 429 or a
-    column the deployment has and the database does not all read back as
+    so "is this mine" is one question with one set of answers. The fourth
+    answer used to borrow the second: a key rotation, a gateway's 429 or a
+    column the deployment has and the database has not got all read back as
     "no such generation", which sent a person looking for a record of theirs
     that had never gone anywhere."""
     user_id = user.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="No user_id in token")
-    try:
-        rec = _gens.get(record_id)
-    except _gens.SpecGenerationsUnavailable as e:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not read this generation: {e}") from None
+    rec = _gens.get(record_id)
     if not rec:
         raise HTTPException(status_code=404, detail="No such generation")
     if rec.get("user_id") != user_id:
@@ -1328,11 +1306,15 @@ def _pass_review(record_id: str, user_id: str, rec: dict) -> Optional[dict]:
     holds now; None otherwise."""
     try:
         rows = _reviews.list_for_record_owner(record_id, user_id)
-    except _reviews.ReviewsUnavailable as e:
+    except _reviews.ReviewsUnavailable:
         # A PASS is what opens a PR, so an unreadable table is not "no
         # PASS" — it is a question we cannot answer, and the caller is told
-        # rather than quietly refused.
-        raise HTTPException(status_code=503, detail=f"Reviews are unavailable: {e}") from None
+        # rather than quietly refused. Same sentence, and the transport
+        # failure stays in the log.
+        raise HTTPException(
+            status_code=503,
+            detail="Could not read this spec's reviews. Try again in a "
+                   "moment.") from None
     return rows[0] if _latest_review_is_pass(rows, rec) else None
 
 

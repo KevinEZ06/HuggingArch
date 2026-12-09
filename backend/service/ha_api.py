@@ -36,6 +36,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
 from backend.api._access import (set_admin_access_gate, set_owner_resolver,
                                  set_serving_overlay_resolver)
@@ -46,6 +47,9 @@ from backend.api.sweep_runtime import set_sweep_remote
 from backend.service import auth as _svc_auth
 from backend.service import bench_proxy, rate_limit
 from backend.service import routes  # noqa: F401  (registers the service's routes)
+from backend.service.routes.spec import records_unavailable
+from backend.service.spec_generation_logs import RunLogsUnavailable
+from backend.service.spec_generations import SpecGenerationsUnavailable
 
 
 def owner_of(authorization: Optional[str], cookie: Optional[str]) -> Optional[str]:
@@ -75,6 +79,37 @@ def serving_overlay_of(authorization: Optional[str], cookie: Optional[str],
             detail=refusal["message"])
     return overlay
 
+
+def _records_unavailable(
+        _request, exc: SpecGenerationsUnavailable | RunLogsUnavailable):
+    """A read of something of the caller's own that could not be made — the
+    records table or the runs that produced them. One 503, once, for however
+    many routes read one.
+
+    Here and not in each route because the routes were each answering it
+    themselves and drifting: four wordings, a 502 beside a 503, and an
+    `admin._record` helper whose whole body was this translation under a
+    domain-sounding name. A route that means to carry on through the outage
+    still catches it (`spec_pr`, `record_recheck`, the repair campaign,
+    `describe`); what the others can no longer do is forget.
+
+    Registered from here and not from `api/_app.py` because that module is
+    core: core may not import `backend.service`
+    (`tests/meta/test_service_layout.py`), and the point of that boundary is
+    that deleting the service directories still leaves a build that starts.
+    This file is the seam where the service reaches into the shared app, the
+    same way `rate_limit` and `bench_proxy` do below, and the same way
+    Kernel Bench answers `LakeUnavailable` (`service/bench/server.py`)."""
+    payload = records_unavailable(exc.subject, by_operator=exc.by_operator)
+    # `detail` as well as `message`: a browser reads the first on a failed
+    # response (`web/src/api.ts`), and the refusal shape every other door
+    # answers with is the rest. One sentence, two keys, one author.
+    return JSONResponse(status_code=503,
+                        content={**payload, "detail": payload["message"]})
+
+
+app.add_exception_handler(SpecGenerationsUnavailable, _records_unavailable)
+app.add_exception_handler(RunLogsUnavailable, _records_unavailable)
 
 rate_limit.install(app)
 set_start_hook(rate_limit.starts_work)

@@ -70,7 +70,7 @@ from .spec import (
     _normalize_record_bundle,
     _peruser_active,
     _preflight,
-    _records_unavailable,
+    records_unavailable,
     _run_stamp,
     overlay_of,
     served_record_by_id,
@@ -194,7 +194,7 @@ def _record(user_id: str, model_id: str) -> Optional[dict]:
     try:
         return records.serving_generation(user_id, model_id)
     except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(_records_unavailable()) from None
+        raise _Refused(records_unavailable()) from None
 
 
 @app.post("/api/spec/describe")
@@ -472,7 +472,7 @@ def _versions(user_id: str, model_id: str) -> list[dict]:
     try:
         return records.versions(user_id, model_id)
     except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(_records_unavailable()) from None
+        raise _Refused(records_unavailable()) from None
 
 
 def _version(user_id: str, model_id: str, version_id: int) -> dict:
@@ -480,7 +480,7 @@ def _version(user_id: str, model_id: str, version_id: int) -> dict:
     try:
         found = records.version(user_id, model_id, version_id)
     except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(_records_unavailable()) from None
+        raise _Refused(records_unavailable()) from None
     if found is None:
         raise HTTPException(status_code=404, detail=f"No version {version_id} of {model_id}.")
     return found
@@ -563,11 +563,11 @@ def my_described_models(user: dict = Depends(_auth.require_user)):
     # Not "you have described none": the page draws this list as the models
     # the caller owns, and an empty one invites them to write a model they
     # already have. One sentence for the outage, the same as every other
-    # read on this router (`_records_unavailable`).
+    # read on this router (`records_unavailable`).
     try:
         rows = records.list_for_owner(_caller(user))
     except SpecGenerationsUnavailable:
-        raise _Refused(_records_unavailable()) from None
+        raise _Refused(records_unavailable()) from None
     return {"models": [
         {"model_id": r.get("model_id"), "status": r.get("status"),
          "updated_at": r.get("updated_at") or r.get("created_at")}
@@ -652,9 +652,9 @@ def _own_module_of(user_id: str, req: ModuleBenchRequest
     except SpecGenerationsUnavailable:
         # Not knowing which modules are mine is not "none of them are": it
         # would quietly bench the entry as a library component. The sentence
-        # has one author (`_records_unavailable`), and the failure itself is
+        # has one author (`records_unavailable`), and the failure itself is
         # logged where the read happened.
-        return None, _records_unavailable()
+        return None, records_unavailable()
     # Every component the request names, in whichever form it arrived
     # (`named_components`): a form this door did not look at would be a way
     # around the decision it makes, not another way to spell the request.

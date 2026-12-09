@@ -144,9 +144,22 @@ def test_a_failed_read_of_the_records_is_an_outage_not_no_record(httpx_mock, ans
         G.serving_generation("u", "o/m")
 
 
+def test_an_id_that_is_not_a_uuid_is_a_miss_and_is_not_asked_about(httpx_mock):
+    """`spec_generations.id` is a uuid, so `undefined` from a stale bookmark
+    names no row — decided from the column's type, without asking. Asked,
+    PostgREST answers 400 / 22P02, which a reader that treats every 400 as
+    an outage reports as "the database could not be read, retry in a
+    moment": about a database that is perfectly well, and a retry that can
+    never succeed. No request is made at all, which is what the empty
+    `httpx_mock` asserts."""
+    assert G.get("undefined") is None
+    assert G.get_for_user("undefined", "user-uuid-1") is None
+    assert httpx_mock.get_requests() == []
+
+
 @pytest.mark.parametrize("read", [
-    lambda: G.get("rec-1"),
-    lambda: G.get_for_user("rec-1", "u"),
+    lambda: G.get("11111111-1111-4111-8111-111111111111"),
+    lambda: G.get_for_user("11111111-1111-4111-8111-111111111111", "u"),
     lambda: G.list_for_user("u"),
 ])
 def test_a_read_refused_with_401_is_an_outage_not_a_missing_record(httpx_mock, read):

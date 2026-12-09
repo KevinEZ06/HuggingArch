@@ -415,7 +415,7 @@ def service_refine_spec(
         try:
             row = spec_generations.serving_generation(user_id, req.model_id)
         except spec_generations.SpecGenerationsUnavailable:
-            return _records_unavailable()
+            return records_unavailable()
         module = module_refusal_why(row or {})
         if module:
             return offer_refusal(row, module, "Refine")
@@ -1126,7 +1126,7 @@ def user_model_record(user_id: Optional[str], model_id: str
         row = spec_generations.serving_generation(user_id, model_id)
     except spec_generations.SpecGenerationsUnavailable:
         # Not knowing is not "no spec": nothing may generate.
-        return None, {}, _records_unavailable()
+        return None, {}, records_unavailable()
     if not (row and row.get("spec_yaml")):
         return None, {}, None
     return _endorse(user_id, row)
@@ -1155,7 +1155,7 @@ def served_record_by_id(user_id: str, record_id: str
     try:
         row = _records.get_for_owner(record_id, user_id)
     except SpecGenerationsUnavailable:
-        return None, _records_unavailable()
+        return None, records_unavailable()
     if not (row and row.get("spec_yaml")):
         return None, {"success": False, "status": "no_model", "message": (
             "The record this was served from is no longer in your records. "
@@ -1201,18 +1201,34 @@ def user_model_overlay(user_id: Optional[str], model_id: str
     return overlay, served, refusal
 
 
-def _records_unavailable() -> dict:
-    """The answer when the caller's saved specs could not be read — one
+def records_unavailable(subject: str = "your saved specs",
+                        *, by_operator: bool = False) -> dict:
+    """The answer when something of the caller's own could not be read — one
     sentence with one author, so the same outage does not read as two
-    different problems at two doors.
+    different problems at two doors. Every door that answers it reads this:
+    the refusals on this router and on `describe`, and the app's 503 for the
+    readers that raise (`service/ha_api.py`).
+
+    `subject` is what could not be read, named by whoever could not read it
+    (`SpecGenerationsUnavailable.subject` / `RunLogsUnavailable.subject`) —
+    a person who asked for their RUNS is not told about their specs.
+
+    `by_operator` is the half of the first version of this sentence that was
+    missing: "try again in a moment" is good advice for a table that did not
+    answer and false for a deployment that cannot serve records at all (no
+    store configured, or a schema this build is ahead of). Retrying that
+    forever is what a person does when the sentence does not say whose move
+    it is.
 
     The transport failure is NOT in it: it is already logged where the read
-    happened (`spec_generations`), and a `httpx.RequestError` message can
-    carry the database host, which is not something a user's browser needs
-    to be told."""
+    happened, and a `httpx.RequestError` message can carry the database
+    host, which is not something a user's browser needs to be told."""
     return {"success": False, "status": "records_unavailable",
-            "message": "Could not read your saved specs. Try again in a "
-                       "moment."}
+            "message": (f"Could not read {subject}. " + (
+                "The server is not set up to serve them yet — this is for "
+                "whoever runs it to fix."
+                if by_operator else "Try again in a moment."))}
+
 
 
 def _served_record(row: dict) -> dict:

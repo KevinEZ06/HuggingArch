@@ -287,7 +287,7 @@ def test_a_module_of_your_own_is_not_one_of_your_models(
               "offers_component": "sliding_window_gate"}
     monkeypatch.setattr(
         "backend.spec_worker.records.list_for_owner",
-        lambda uid, strict=False: [module, {**_row(), "model_id": "custom:tiny"}])
+        lambda uid: [module, {**_row(), "model_id": "custom:tiny"}])
     monkeypatch.setattr("backend.service.module_variants.list_for_user",
                         lambda uid, component=None: [])
 

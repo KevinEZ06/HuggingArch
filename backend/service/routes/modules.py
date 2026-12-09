@@ -95,14 +95,10 @@ def list_module_variants(component: Optional[str] = None,
         # written. The key is then ABSENT rather than empty:
         # an empty `own` has to keep meaning "you have none", because that
         # is what a consumer draws as "no modules of yours to compare".
-        try:
-            answer["own"] = _own_graph_modules(user_id)
-        except _gens.SpecGenerationsUnavailable as exc:
-            # What an outage looks like is said at each door, in that door's
-            # own language: here the same 502 the variants half answers.
-            raise HTTPException(
-                status_code=502,
-                detail=f"could not load your modules ({exc})") from exc
+        # Unhandled on purpose, where it used to be a 502 of its own with
+        # the transport failure in the text: the app answers this read, and
+        # the same outage behind two doors is one status and one sentence.
+        answer["own"] = _own_graph_modules(user_id)
     return answer
 
 
@@ -134,8 +130,8 @@ def _own_graph_modules(user_id: str) -> list[dict]:
     (the 502 above), and the two halves cannot disagree about what a
     database outage looks like. It raises the records' own
     `SpecGenerationsUnavailable` rather than an HTTP status, because it has
-    two readers now and each says what an outage looks like at its own door
-    — this list a 502, the comparison a refusal in its payload."""
+    two readers: this list lets it reach the app's one 503, and the
+    comparison catches it and carries a refusal in its payload."""
     library = reusable_components(get_default_loader())
     by_host: dict[str, list[dict]] = {}
     for row in _records.list_for_owner(user_id):

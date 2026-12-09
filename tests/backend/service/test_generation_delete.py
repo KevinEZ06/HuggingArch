@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
+from backend.service import spec_generation_logs as _genlogs
 from backend.service import spec_generations as _gens
 from .conftest import TEST_SUPABASE_URL
 
@@ -48,17 +51,37 @@ class TestDeleteRoute:
         def fake_delete(rid, uid):
             seen["args"] = (rid, uid)
             return True
-        # The route reads the owner's records to pair this spec's transcripts
-        # with it; that read has to be answered, because an unanswered one is
-        # now an outage and not "this owner has no records".
+        # The route reads the owner's records AND their run logs to pair
+        # this spec's transcripts with it; both reads have to be answered,
+        # because an unanswered one is now an outage and not "this owner has
+        # none".
         monkeypatch.setattr(_gens, "list_for_user", lambda uid: [])
+        monkeypatch.setattr(_genlogs, "list_for_user", lambda uid, limit=50: [])
         monkeypatch.setattr(_gens, "delete_for_user", fake_delete)
         r = client.delete("/api/account/generations/rec-1", headers=_auth(user_token))
         assert r.status_code == 200 and r.json()["deleted"] is True
         assert seen["args"] == ("rec-1", "user-uuid-1")
 
+    def test_run_logs_that_could_not_be_read_stop_the_delete(
+            self, client, user_token, monkeypatch):
+        """The irreversible half. This route pairs a spec's transcripts with
+        it off the owner's run-log list and deletes them together; a list
+        read as empty pairs none, so the spec would go and every transcript
+        of it would stay behind as an orphan — and nothing could put them
+        right afterwards, because the record that named them is the thing
+        deleted. So the delete must not happen at all."""
+        def down(uid, limit=50):
+            raise _genlogs.RunLogsUnavailable("spec_generation_logs list 400")
+        monkeypatch.setattr(_gens, "list_for_user", lambda uid: [])
+        monkeypatch.setattr(_genlogs, "list_for_user", down)
+        monkeypatch.setattr(_gens, "delete_for_user", lambda rid, uid: pytest.fail(
+            "deleted the record without knowing which transcripts were its own"))
+        r = client.delete("/api/account/generations/rec-1", headers=_auth(user_token))
+        assert r.status_code == 503
+
     def test_not_found_or_protected_404(self, client, user_token, monkeypatch):
         monkeypatch.setattr(_gens, "list_for_user", lambda uid: [])
+        monkeypatch.setattr(_genlogs, "list_for_user", lambda uid, limit=50: [])
         monkeypatch.setattr(_gens, "delete_for_user", lambda rid, uid: False)
         r = client.delete("/api/account/generations/rec-1", headers=_auth(user_token))
         assert r.status_code == 404

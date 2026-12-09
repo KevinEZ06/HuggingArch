@@ -50,7 +50,7 @@ def recheck(monkeypatch):
     """A re-check whose validate answers `state["validate"]` and whose
     writes are recorded; the record is `state["record"]`."""
     state = {"record": _pending(), "writes": []}
-    monkeypatch.setattr(_gens, "get", lambda rid, strict=False: state["record"])
+    monkeypatch.setattr(_gens, "get", lambda rid: state["record"])
     monkeypatch.setattr(RC, "normalize_bundle", lambda *a, **k: object())
     monkeypatch.setattr(RC._overlay, "seed_recheck_overlay", lambda *a, **k: "/ov")
     monkeypatch.setattr(RC, "engine_version", lambda: "ev-new")

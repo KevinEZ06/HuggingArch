@@ -3358,7 +3358,7 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [firstTurn, setFirstTurn] = useState<FirstTurn | null>(null);
   const [myReload, setMyReload] = useState(0);
-  const myModels = useMyModels(signedIn, myReload);
+  const { models: myModels, why: myModelsUnread } = useMyModels(signedIn, myReload);
   // A signed-in caller's requests go to the account routes, which answer
   // with the caller's own model where they keep one and as the library
   // otherwise; refs, since the loaders are stable callbacks.
@@ -3610,7 +3610,7 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
       <div className="min-w-0">
       <section className="card p-4 sm:p-6 mb-6">
         <div id="pg-source" className="inline-flex rounded-lg border border-gray-300 p-0.5 text-sm mb-4">
-          {([["library", "From the library"], ["describe", "Describe in words"], ["mine", `My models (${myModels.length})`]] as const).map(([k, label]) => (
+          {([["library", "From the library"], ["describe", "Describe in words"], ["mine", `My models (${myModels === null ? "–" : myModels.length})`]] as const).map(([k, label]) => (
             <button key={k} type="button" data-source={k} onClick={() => { setSource(k); if (k === "describe") setDrawerOpen(true); }}
               className={`px-3 py-1 rounded-md ${source === k ? "bg-gray-800 text-white" : "text-gray-500 hover:text-gray-800"}`}>{label}</button>
           ))}
@@ -3623,7 +3623,11 @@ function ModelEditor({ models, components, gpuSku, gpus, onGpuSku, precision, pr
           </div>
         )}
         {source === "mine" && (
-          myModels.length
+          myModels === null
+            // Not "you have none": that sentence invites writing a model
+            // the person may already have. The words are the server's.
+            ? <p className="text-sm text-gray-500">{myModelsUnread || "Could not read your models."}</p>
+            : myModels.length
             ? <div className="flex flex-wrap gap-2">{myModels.map((m) => (
                 <button key={m} type="button" onClick={() => { setBaseModel(m); void loadSkeleton(m); }}
                   className={`px-2.5 py-1 rounded-lg border text-sm font-mono ${loadedModelId === m ? "border-gray-800" : "border-gray-300 hover:border-gray-500"}`}>{m}</button>
