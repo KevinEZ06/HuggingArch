@@ -335,3 +335,49 @@ def test_one_request_spelled_two_ways_is_one_key():
         return call_key(_owned_module_bench, (None, req), {})
 
     assert key() == key(base_model_id=None, d_model=None)
+
+
+def test_a_records_outage_inside_the_job_is_raised_and_never_memoised(
+        client, user_token, mine, monkeypatch):
+    """An outage that happens INSIDE the offloaded job must leave as an
+    exception, not as the job's result.
+
+    A result is this key's answer, and `api.offload` treats it as one: work
+    whose caller gave up (a bench past the 20 s deadline — or one that
+    waited that long for a free pool worker) is HELD for `_HOLD_S`, ten
+    minutes, so the client's retry finds it. An outage refusal returned
+    from there would answer the next ten minutes of retries for a database
+    that came back in one second. A task that raised is dropped
+    (`offload._settle`), so the retry asks the records again.
+
+    The caller still gets the authored sentence: the app answers the
+    records' own exception with the payload a door returns
+    (`routes/spec.records_unavailable`), so what the page renders is
+    unchanged — which is why both halves are pinned here.
+    """
+    from backend.api._models import ModuleBenchRequest
+    from backend.service import spec_generations as gens
+    from backend.service.routes import describe as dr
+    from backend.service.routes.modules import OwnModule
+    from backend.service.routes.spec import served_record_by_id
+
+    # the real mint, against records that do not answer
+    monkeypatch.setattr(dr, "served_record_by_id", served_record_by_id)
+    monkeypatch.setattr(
+        "backend.spec_worker.records.get_for_owner",
+        lambda rid, uid: (_ for _ in ()).throw(
+            gens.SpecGenerationsUnavailable("records down")))
+    _rows, calls = mine
+
+    with pytest.raises(gens.SpecGenerationsUnavailable):
+        dr._owned_module_bench(
+            OwnModule(component=MODULE, host_model_id=HOST, user_id=_OWNER,
+                      record_id="rec-2", revision=4),
+            ModuleBenchRequest(entries=[{"name": MODULE}]))
+
+    r = client.post("/api/account/playground/module-bench",
+                    headers=_auth(user_token),
+                    json={"entries": [{"name": MODULE}]})
+    body = r.json()
+    assert body["success"] is False and calls == []
+    assert body["status"] == "records_unavailable"

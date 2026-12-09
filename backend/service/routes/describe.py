@@ -57,7 +57,6 @@ from backend.service import auth as _auth
 from backend.service import agent_credentials as _creds
 from backend.service import attachments as _attachments
 from backend.service import rate_limit as _rate_limit
-from backend.service.spec_generations import SpecGenerationsUnavailable
 from backend.spec_worker import overlay as _overlay
 from backend.spec_worker import records
 from backend.spec_worker.bundle import SpecBundleError
@@ -70,7 +69,6 @@ from .spec import (
     _normalize_record_bundle,
     _peruser_active,
     _preflight,
-    records_unavailable,
     _run_stamp,
     overlay_of,
     served_record_by_id,
@@ -190,11 +188,12 @@ def _caller(user: dict) -> str:
 
 
 def _record(user_id: str, model_id: str) -> Optional[dict]:
-    from backend.service import spec_generations
-    try:
-        return records.serving_generation(user_id, model_id)
-    except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(records_unavailable()) from None
+    """The caller's record of this model, None when they have none. A
+    records outage raises (`spec_generations.SpecGenerationsUnavailable`)
+    and the app answers it in one sentence — not caught here, because a
+    second answer to one outage is how two doors come to describe it
+    differently."""
+    return records.serving_generation(user_id, model_id)
 
 
 @app.post("/api/spec/describe")
@@ -468,19 +467,11 @@ def _store_validated(user_id: str, model_id: str, revision: Optional[int], *,
 
 
 def _versions(user_id: str, model_id: str) -> list[dict]:
-    from backend.service import spec_generations
-    try:
-        return records.versions(user_id, model_id)
-    except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(records_unavailable()) from None
+    return records.versions(user_id, model_id)
 
 
 def _version(user_id: str, model_id: str, version_id: int) -> dict:
-    from backend.service import spec_generations
-    try:
-        found = records.version(user_id, model_id, version_id)
-    except spec_generations.SpecGenerationsUnavailable:
-        raise _Refused(records_unavailable()) from None
+    found = records.version(user_id, model_id, version_id)
     if found is None:
         raise HTTPException(status_code=404, detail=f"No version {version_id} of {model_id}.")
     return found
@@ -560,14 +551,7 @@ def my_described_models(user: dict = Depends(_auth.require_user)):
     under "my modules" (`/api/account/modules`). The record says which it is
     (`offers_component`, migration 0029) — nothing here reads it off the
     spec, where a host looks like any other model."""
-    # Not "you have described none": the page draws this list as the models
-    # the caller owns, and an empty one invites them to write a model they
-    # already have. One sentence for the outage, the same as every other
-    # read on this router (`records_unavailable`).
-    try:
-        rows = records.list_for_owner(_caller(user))
-    except SpecGenerationsUnavailable:
-        raise _Refused(records_unavailable()) from None
+    rows = records.list_for_owner(_caller(user))
     return {"models": [
         {"model_id": r.get("model_id"), "status": r.get("status"),
          "updated_at": r.get("updated_at") or r.get("created_at")}
@@ -647,14 +631,10 @@ def _own_module_of(user_id: str, req: ModuleBenchRequest
     form carries no host per name, and a module of mine is a component plus
     the host its record declares.
     """
-    try:
-        mine = own_modules_by_name(user_id)
-    except SpecGenerationsUnavailable:
-        # Not knowing which modules are mine is not "none of them are": it
-        # would quietly bench the entry as a library component. The sentence
-        # has one author (`records_unavailable`), and the failure itself is
-        # logged where the read happened.
-        return None, records_unavailable()
+    # An outage raises out of here (`own_modules_by_name`): not knowing
+    # which modules are mine is not "none of them are", which would quietly
+    # bench the entry as a library component.
+    mine = own_modules_by_name(user_id)
     # Every component the request names, in whichever form it arrived
     # (`named_components`): a form this door did not look at would be a way
     # around the decision it makes, not another way to spell the request.

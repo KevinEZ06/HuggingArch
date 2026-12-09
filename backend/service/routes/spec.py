@@ -412,10 +412,9 @@ def service_refine_spec(
     seed_bundle = None
     if peruser:
         from backend.service import spec_generations
-        try:
-            row = spec_generations.serving_generation(user_id, req.model_id)
-        except spec_generations.SpecGenerationsUnavailable:
-            return records_unavailable()
+        # An outage raises; the app answers it, so a
+        # refine never starts on "the caller has no record".
+        row = spec_generations.serving_generation(user_id, req.model_id)
         module = module_refusal_why(row or {})
         if module:
             return offer_refusal(row, module, "Refine")
@@ -1113,20 +1112,21 @@ def user_model_record(user_id: Optional[str], model_id: str
     refusal)`. `record` is None when the caller has no record of it or it
     cannot be served; `served` says which record answered (its id and the
     revision it stands at); `refusal` is the answer when it cannot be
-    served (records unreadable, needs repair, rejected).
+    served (needs repair, rejected).
 
     The read half of `user_model_overlay`, published on its own because a
     caller may need to KNOW which record answers before deciding to build
-    its overlay — a door that is retried while the job it started is still
-    running must not touch that job's directory (`overlay_of` below)."""
+    its overlay (`overlay_of` below).
+
+    A records OUTAGE is not among the refusals: it leaves by raising
+    `spec_generations.SpecGenerationsUnavailable`, because most callers of
+    this are offloaded jobs and a value there is memoised and held
+    (`spec_generations.SpecGenerationsUnavailable`, `offload._settle`).
+    The app answers it in the one sentence a door would have returned."""
     from backend.service import spec_generations
     if not (user_id and _peruser_active()):
         return None, {}, None
-    try:
-        row = spec_generations.serving_generation(user_id, model_id)
-    except spec_generations.SpecGenerationsUnavailable:
-        # Not knowing is not "no spec": nothing may generate.
-        return None, {}, records_unavailable()
+    row = spec_generations.serving_generation(user_id, model_id)
     if not (row and row.get("spec_yaml")):
         return None, {}, None
     return _endorse(user_id, row)
@@ -1150,12 +1150,12 @@ def served_record_by_id(user_id: str, record_id: str
     forward, so the row read here can stand at a newer revision than the
     key, never an older one: the owner gets their newest module, never a
     stale one. `status` is NOT monotone, which is exactly why this mint
-    asks `SERVED` again rather than trusting the door's answer."""
-    from backend.service.spec_generations import SpecGenerationsUnavailable
-    try:
-        row = _records.get_for_owner(record_id, user_id)
-    except SpecGenerationsUnavailable:
-        return None, records_unavailable()
+    asks `SERVED` again rather than trusting the door's answer.
+
+    A records outage raises out of here, as in `user_model_record`: this
+    mint exists for a memoised job, which is the one caller that may not
+    turn an outage into a value."""
+    row = _records.get_for_owner(record_id, user_id)
     if not (row and row.get("spec_yaml")):
         return None, {"success": False, "status": "no_model", "message": (
             "The record this was served from is no longer in your records. "
@@ -1230,7 +1230,6 @@ def records_unavailable(subject: str = "your saved specs",
                 "The server is not set up to serve them yet — this is for "
                 "whoever runs it to fix."
                 if by_operator else "Try again in a moment."))}
-
 
 
 def _served_record(row: dict) -> dict:
