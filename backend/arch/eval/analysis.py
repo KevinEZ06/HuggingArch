@@ -539,13 +539,15 @@ class Analysis:
         answers neither question (`precision_effective`)."""
         precision = self.resolved_precision
         # The launches carry their selection environment with them: without
-        # the card's peak families `_launch_is_supported` reads the
-        # resolution as a cardless fixture and admits a candidate this card
-        # cannot run, so the as-shipped column would answer for a launch the
-        # priced row never takes.
-        return ResolvedPrecision(AS_SHIPPED, precision.program).with_launches(
+        # the card `_launch_is_supported` reads the resolution as a cardless
+        # fixture and admits a candidate this card cannot run, so the
+        # as-shipped column would answer for a launch the priced row never
+        # takes. It reads the card without recording: it is a comparison
+        # beside the rows, not a decision of them.
+        return ResolvedPrecision(AS_SHIPPED, precision.program).on_card(
+            None if precision.card is None else precision.card.reading()
+        ).with_launches(
             precision.launches,
-            peak_families=precision.launch_peak_families,
             unavailable_launches=precision.unavailable_launches)
 
     @memo_property
@@ -1773,16 +1775,30 @@ class Point:
     leaves free (`free`: the read walk stays a law in them). It keeps what its
     readings have read (`seen`, `numbers`, `identities`): an object reached
     by two readings at the point — the walk, read for the step and again
-    inside the serving layers built off it — is read once."""
+    inside the serving layers built off it — is read once.
+
+    `anchor`: the point is a sweep's anchor — the walk is read here only to
+    be moved to other points, each a point of its own, and no number read
+    here is published as this point's. So it asks no walk's domain
+    (`admit_in`): the walk is read here whatever it decided."""
 
     counts: Mapping[str, Any]
     free: FrozenSet[str] = frozenset()
+    anchor: bool = False
     seen: Dict[int, Tuple[Any, Any]] = field(default_factory=dict)
     numbers: Dict[Any, Any] = field(default_factory=dict)
     identities: Dict[Any, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.counts = dict(self.counts)
+
+    def admit_in(self, domain: Any, own: Mapping[str, Any]) -> None:
+        """Refuse reading a walk of domain `domain` (`WalkDomain`) here —
+        its counts over `own`, the counts the walk was read at — where the
+        walk dispatches otherwise (`AnotherWalk`): the one gate every reader
+        of a walk at a point passes. An anchor passes it unasked."""
+        if not self.anchor:
+            domain.admit({**own, **self.counts})
 
     def read(self, value: Any, *, structure: Tuple[type, ...] = ()) -> Any:
         """`value` — anything a walk's laws are held in: an `Analysis`, a

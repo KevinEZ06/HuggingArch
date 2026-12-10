@@ -203,6 +203,11 @@ def has_scaleup_domain(gpu: GPUSpec) -> bool:
     return bool(gpu is not None and gpu.scaleup_gbps)
 
 
+def has_nvlink_domain(gpu: GPUSpec) -> bool:
+    """Alias of `has_scaleup_domain` for callers that still spell NVLink."""
+    return has_scaleup_domain(gpu)
+
+
 def has_nvls(gpu: GPUSpec) -> bool:
     """The card's NVLink domain reduces in the switch (`GPUSpec.nvls`)."""
     return bool(gpu is not None and gpu.nvls == "yes")
@@ -397,9 +402,8 @@ def peak_intra_bw_bytes_per_sec(gpu: GPUSpec) -> Optional[float]:
 
     Collectives whose `comm_world <= gpus_per_node` ride the high-speed
     fabric inside a single node — NVLink on modern SKUs, PCIe on older
-    or PCIe-form-factor cards. None when neither column is filled: a
-    collective that needs it is refused (`NoFabricBandwidth`), not timed
-    at zero.
+    or PCIe-form-factor cards. None when neither column is filled
+    (degenerate; t_comm then degrades to 0).
 
     CSV convention: all bandwidth columns store the *unidirectional*
     per-direction value, i.e. the throughput a single ring step can
@@ -422,8 +426,7 @@ def peak_inter_bw_bytes_per_sec(gpu: GPUSpec) -> Optional[float]:
     Collectives whose `comm_world > gpus_per_node` must cross node
     boundaries — RDMA (InfiniBand / RoCE / NVIDIA's CX-class NICs).
     None when the SKU lists no RDMA column: there is no cross-node path
-    to price, and PCIe is not one. A collective that crosses nodes on such
-    a card is refused (`NoFabricBandwidth`).
+    to price, and PCIe is not one.
 
     CSV convention: per-direction GB/s. CX-7 = 400 Gbps unidirectional
     = 50 GB/s; CX-8 = 800 Gbps = 100 GB/s; GB200/GB300 NDR/XDR =
@@ -497,8 +500,6 @@ def ranks_per_scaleup_domain(gpu: GPUSpec) -> int:
         value = int(raw)
     except (TypeError, ValueError):
         return gpus_per_node(gpu)
-    # A domain narrower than the chassis it contains is a sheet error, not
-    # a topology: the chassis answer is the safe one and the louder bug.
     return max(value, gpus_per_node(gpu))
 
 
@@ -584,13 +585,7 @@ class NoFabricBandwidth(ValueError):
 
 def check_node_fabric(spec: GPUSpec) -> None:
     """Every row states the fabric its node's devices reach each other
-    over -- a scale-up link or PCIe (`peak_intra_bw_bytes_per_sec`) -- for
-    the reason every row states an HBM bandwidth: refused here, at load,
-    a fabric handed NO bandwidth at all then means exactly "no card's
-    fabric was read", which is how a caller that asked for a step's bytes
-    and launches rather than its times is told from a card with a blank
-    cell (`comm_cost.Fabric.bandwidth`). The link BETWEEN scale-up domains
-    may be left out; what crosses it is then refused."""
+    over -- a scale-up link or PCIe (`peak_intra_bw_bytes_per_sec`)."""
     if not (spec.scaleup_gbps or spec.pcie_gbps):
         raise NoFabricBandwidth(
             f"gpu_specs.csv: {spec.sku}", "scaleup_gbps",
@@ -610,8 +605,8 @@ def check_memory_bandwidth(spec: GPUSpec) -> None:
 
 def peak_families(gpu: GPUSpec) -> Tuple[str, ...]:
     """The MMA families the card lists a peak column for (`PEAK_COLUMNS`),
-    sorted — the sheet's half of a card's walk class
-    (`framework_bindings.CardClass`): a leaf whose dtype has no column is
+    sorted — the sheet's half of a card's environment
+    (`framework_bindings.CardEnvironment`): a leaf whose dtype has no column is
     walked weight-only and a deployment-chosen dtype without one is refused
     (`NoPeakForDtype`), so two cards listing different families walk
     different rows."""

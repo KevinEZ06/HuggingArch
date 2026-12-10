@@ -29,13 +29,14 @@ def _providers(signature):
 
 
 def _plan(model_id, phase, framework):
-    """The plan a sweep builds on an H100: the binding answered for the card,
-    so `device:`-conditioned fusions are the ones the estimate prices."""
+    """The plan a sweep builds on an H100: the binding answered for the
+    deployment and the card named beside it (`gpu=`), so `device:`-conditioned
+    fusions are the ones the estimate prices."""
     from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
     from kernel_bench.plan import build_jobs
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="BF16"))
+        activation_dtype="BF16"))
     jobs, dropped = build_jobs(avg_output_tokens=128, model_id=model_id,
                                batch_size=2, seq_len=1024, phase=phase,
                                framework=framework, binding=binding,
@@ -2563,25 +2564,16 @@ class TestHyperConnectionSeam:
             ps = _providers(sig)
             libs = {p.library for p in ps}
             # Both frameworks run every launch of the seam, and a torch floor
-            # runs the naive chain the saving is measured against. A SUBSET,
-            # so another hardware family may serve the seam too — vLLM-Ascend
-            # does for `mhc_post` — while the three that must not quietly
-            # drop out are still named.
-            assert {"vllm", "sglang", "torch"}.issubset(libs), (sig, libs)
+            # runs the naive chain the saving is measured against.
+            assert libs == {"vllm", "sglang", "torch"}, (sig, libs)
             assert all(p.fused_op == sig for p in ps), sig
-            # The CUDA wrappers are audited at bf16 and assert it; the floor
-            # takes every float width, because it runs the chain at whatever
-            # width the cell states. A kernel of neither kind states its own
-            # card's widths (the Ascend cube runs bf16 and fp16 at one rate,
-            # `providers/ascend._ASCEND_FLOAT`), which is that card's fact
-            # and not a width this seam gets to pick.
+            # The framework arms declare the bf16 the audited wrappers
+            # require and assert; the floor every float width, because it
+            # runs the chain at whatever width the cell states.
             for p in ps:
-                if p.library == "torch":
-                    assert p.serves.activation == TORCH_FLOAT, p.kernel_impl
-                elif p.library in ("vllm", "sglang"):
-                    assert p.serves.activation == ("bf16",), p.kernel_impl
-                else:
-                    assert "bf16" in p.serves.activation, p.kernel_impl
+                assert p.serves.activation == (
+                    TORCH_FLOAT if p.library == "torch" else ("bf16",)), \
+                    p.kernel_impl
 
     def test_the_projection_names_which_of_its_two_kernels_ran(self):
         """vLLM's projection wrapper has TWO kernels behind it and picks by
@@ -3636,7 +3628,7 @@ class TestHyperConnectionGatesAndExitReduce:
 
         def cells(sku, phase, batch):
             binding = get_binding("sglang").deployed(ServingDeployment.at(
-                gpu_sku=sku, activation_dtype="BF16"))
+                activation_dtype="BF16"))
             jobs, _ = build_jobs(avg_output_tokens=128,
                                  model_id="Qwen/Qwen3.8-Flash-Next",
                                  batch_size=batch, seq_len=1024, phase=phase,
@@ -4467,7 +4459,7 @@ class TestRetrievalGates:
         from kernel_bench.plan import build_jobs
         for fw in ("vllm", "sglang"):
             binding = get_binding(fw).deployed(ServingDeployment.at(
-                gpu_sku="H100-SXM", activation_dtype="BF16"))
+                activation_dtype="BF16"))
             jobs, _dropped = build_jobs(
                 avg_output_tokens=128, model_id="deepseek-ai/DeepSeek-V4.1-Flash",
                 batch_size=2, seq_len=1024, phase="prefill", framework=fw,
@@ -4777,7 +4769,7 @@ class TestDsaPrologue:
                     "fused_indexer_q_rope_first_quant")))
         for model, fw, sigs in expect:
             binding = get_binding(fw).deployed(ServingDeployment.at(
-                gpu_sku="H100-SXM", activation_dtype="BF16"))
+                activation_dtype="BF16"))
             for phase in ("prefill", "decode"):
                 # sglang states no page of its own; the index-K store is a
                 # paged cell, so the sweep names one.
@@ -5249,7 +5241,7 @@ class TestSparseAttentionRoutes:
         from kernel_bench.plan import build_jobs
         for fw in ("vllm", "sglang"):
             binding = get_binding(fw).deployed(ServingDeployment.at(
-                gpu_sku="H100-SXM", activation_dtype="BF16"))
+                activation_dtype="BF16"))
             for phase in ("prefill", "decode"):
                 jobs, dropped = build_jobs(
                     avg_output_tokens=128, model_id="tencent/Hy4-preview",
@@ -5260,7 +5252,7 @@ class TestSparseAttentionRoutes:
                 assert cells, (fw, phase, dropped)
                 assert cells[0]["d_head"] == 576, cells
         binding = get_binding("vllm").deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16"))
+            activation_dtype="BF16"))
         jobs, dropped = build_jobs(
             avg_output_tokens=128, model_id="Qwen/Qwen3.8-Flash-Next",
             batch_size=2, seq_len=1024, phase="prefill", framework="vllm",
@@ -5469,7 +5461,7 @@ class TestProductionLaunchLayouts:
                           fused_sigmoid_mul=fused_sigmoid_mul)
         monkeypatch.setattr(na, "_require_cuda", lambda: None)
         binding = get_binding("sglang").deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16"))
+            activation_dtype="BF16"))
         # local q width, local heads, production row — 27B and 2.4T at TP2.
         for model, d_model, heads, row in (
                 ("Qwen/Qwen3.8-27B", 3072, 12, 7168),
@@ -7338,13 +7330,13 @@ class TestFlashMLARecordOracle:
 
 
 def _h100_plan(model_id, phase, framework):
-    """The plan the H100 queue builds: the framework's binding deployed on
-    the card, so `device:`-conditioned fusions apply."""
+    """The plan the H100 queue builds: the framework's binding deployed and
+    planned on the card (`gpu=`), so `device:`-conditioned fusions apply."""
     from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
     from kernel_bench.plan import build_jobs
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="BF16"))
+        activation_dtype="BF16"))
     jobs, _dropped = build_jobs(avg_output_tokens=128, model_id=model_id,
                                 batch_size=2, seq_len=1024, phase=phase,
                                 framework=framework, binding=binding,

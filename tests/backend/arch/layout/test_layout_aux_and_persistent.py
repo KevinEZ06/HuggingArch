@@ -16,7 +16,7 @@ from tests.snapshots import shared_loader
 from backend.arch.layout import propagation, weight_endpoints
 from backend.arch.layout.layout import Block, Replicated, physical_local_extent
 from backend.arch.layout.physical import physical_shapes
-from backend.inference.framework_bindings import get_binding
+from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.step_eval import evaluate_step
@@ -210,7 +210,7 @@ class TestFusionHandoff(unittest.TestCase):
             ParallelConfig(tp_attention=8, tp_dense_ffn=8),
             phase="prefill", **_workload("prefill")).analysis
         fused, rewrite = Framework.of(
-            get_binding("vllm"), FUSION_SCHEMES).rewrite(
+            get_binding("vllm"), FUSION_SCHEMES, UNKNOWN_CARD).rewrite(
             analysis.program, analysis)
         self.assertFalse(rewrite.is_identity())
         rebased = rebase_analysis(analysis, fused, rewrite)

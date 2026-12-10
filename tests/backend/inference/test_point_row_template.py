@@ -24,11 +24,12 @@ import backend.inference.calibration_overlay as calibration_overlay
 from backend.api.gallery_frontier import _GALLERY_PRECISION, _layout_law
 from backend.inference.calibration_overlay import (
     DeploymentContext, _deployment_key)
+from backend.inference.card import Card
 from backend.inference.parallel_config import ParallelConfig
-from backend.inference.parallel_sweep import class_cards
+from backend.inference.parallel_sweep import environment_cards
 from tests.snapshots import snapshot_config
 
-#: The corpus the design names, on the H100 walk class the Gallery warms:
+#: The corpus the design names, on the H100 environment the Gallery warms:
 #: the simple end (Llama, Qwen3-30B), the warm's time-weighted majors
 #: (DeepSeek V4.1-Flash and V3), the model that owns the exception row
 #: (Qwen3.8-Flash-Next: a DSA KV pool whose projection refuses at small
@@ -54,7 +55,7 @@ CASES = [
 
 def _walk(model: str, parallel: ParallelConfig):
     snapshot_config(model)
-    cards = class_cards("H100-SXM")
+    cards = environment_cards("H100-SXM")
     return _layout_law((model, cards, 0.9, _GALLERY_PRECISION.canonical(),
                         parallel.to_dict()))
 
@@ -74,12 +75,12 @@ def point_row_digests(monkeypatch):
     half re-captured at every point, the shape memo off — today's
     composition written the long way)."""
     def run(model: str, parallel: ParallelConfig, *, templated: bool):
-        # The class overlay cache shares the walk across runs; a fresh
+        # The kept overlay cache shares the walk across runs; a fresh
         # run needs a fresh cache so the template capture fires (the
         # mutation test corrupts the CAPTURE, which only happens on
         # the first call for a row — a cached overlay would skip it).
         import backend.inference.capacity as _cap
-        _cap._CLASS_OVERLAYS.clear()
+        _cap._KEPT_OVERLAYS.clear()
         digests: list[str] = []
         stats = Counter()
         orig = calibration_overlay.point_row_of
@@ -233,10 +234,12 @@ def test_a_template_is_not_replayed_across_deployments():
     other = dc_replace(base, deployment=base.deployed(flagged))
     a = DeploymentContext(
         framework="vllm", framework_binding=base,
-        parallel_signature="ep=8", gpu_sku="H100-SXM", phase="decode")
+        parallel_signature="ep=8", gpu_sku="H100-SXM", phase="decode",
+        card=Card.of("H100-SXM").environment)
     b = DeploymentContext(
         framework="vllm", framework_binding=other,
-        parallel_signature="ep=8", gpu_sku="H100-SXM", phase="decode")
+        parallel_signature="ep=8", gpu_sku="H100-SXM", phase="decode",
+        card=Card.of("H100-SXM").environment)
     assert _deployment_key(a) != _deployment_key(b)
     assert _deployment_key(a) == _deployment_key(
         dc_replace(a, gpu_sku="H100-SXM"))

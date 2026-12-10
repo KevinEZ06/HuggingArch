@@ -1930,6 +1930,36 @@ register_op(OpSpec("sum_reduce",
     required_dims=("in",),
 ))
 
+# The dual of `sum_reduce`: the same axis drop under a maximum. MSA2's
+# indexer scores a candidate block by the BEST index head rather than a
+# weighted sum of them (`score(i,b) = max_h max_W <q^I_h,i, k_W>/sqrt(d_I)`),
+# where DSv4's CSA sums the heads (`csa2_index_score`'s `sum_reduce, axis: 1`).
+# Distinct from `group_max`, which reshapes the last axis and maxes WITHIN
+# each group: this one reduces one whole declared axis away, so its statistic
+# is the registered `max` and a sharded arrival leaves Partial(max) —
+# shard-local maxima merged by one more maximum, the same payload and
+# therefore the same price as a sum.
+register_op(OpSpec("max_reduce",
+    couples_on=("in",),
+    # One compare per input element, as the grouped maximum bills.
+    flops_fn=lambda d: d["B"] * d["s_ctx"] * d["in"],
+    params_fn=_zero,
+    shape_in=("B", "s_ctx", "in"),
+    shape_out=("B", "s_ctx"),
+    # Drops the reduced axis (default last). Honors node.axis. Declared
+    # at the canonical rank only, as `sum_reduce` is: the axis drop is
+    # rank-polymorphic, so a per-head caller (MSA2 reduces the index-head
+    # axis of a [B, n_indexer_heads, s_query, n_blocks] score with
+    # `axis: 1`, exactly as `csa2_index_score` sums it) arrives at rank 4
+    # and the explicit shape rule drops its named axis. An `alt_shape_in`
+    # for that frame would promise a rank-4 output this rank-2
+    # `shape_out` does not describe.
+    shape_kind="explicit",
+    formula="y = maxᵢ x[..., i]",
+    description="Reduction maximum along a dim (default last).",
+    required_dims=("in",),
+))
+
 register_op(OpSpec("normalize_sum_one",
     # Divides by a sum over all of `in`.
     couples_on=("in",),

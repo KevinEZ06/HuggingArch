@@ -40,7 +40,7 @@ def _rows(model_id, loader, phase):
         resolve_snapshot(model_id, loader), parallel=ParallelConfig(),
         batch_size=1,
         avg_input_tokens=2048, avg_output_tokens=0,
-        phase=phase, breakdown=False).per_op_timing
+        phase=phase, breakdown=False, gpu=None).per_op_timing
 
 
 def _routed(row) -> bool:

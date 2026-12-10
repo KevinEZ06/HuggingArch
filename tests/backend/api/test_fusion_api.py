@@ -15,6 +15,7 @@ spec / config.
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -57,8 +58,7 @@ class TestFusionRegistryEndpoint(unittest.TestCase):
         # Every shipped binding appears in the catalog, one per framework,
         # each labelled with the release it was audited at.
         by_fw = {b["framework"]: b for b in data["bindings"]}
-        self.assertEqual(sorted(by_fw),
-                         ["deepinfer", "sglang", "vllm", "vllm_ascend"])
+        self.assertEqual(sorted(by_fw), ["deepinfer", "sglang", "vllm"])
         for fw, b in by_fw.items():
             self.assertEqual(b["label"], f"{fw} (audited at {b['audited_at']['tag']})")
             self.assertTrue(b["binding_file"].endswith(f"{fw}.yaml"))
@@ -235,6 +235,7 @@ class TestFusionFiredEndpoint(unittest.TestCase):
             params={
                 "model": "meta-llama/Llama-2-7b-hf",
                 "framework": "vllm",
+                "gpu_sku": "H100-SXM",
                 # A retired `version` parameter on an old link is ignored.
                 "version": "0.21.0",
             },
@@ -259,7 +260,8 @@ class TestFusionFiredEndpoint(unittest.TestCase):
 
     def _sglang_fired(self, model, **params):
         r = self.client.get("/fusion/fired", params={
-            "model": model, "framework": "sglang", **params})
+            "model": model, "framework": "sglang",
+            "gpu_sku": "H100-SXM", **params})
         self.assertEqual(r.status_code, 200, r.text[:500])
         return r.json()["fired"]
 
@@ -270,7 +272,8 @@ class TestFusionFiredEndpoint(unittest.TestCase):
         default it fires nowhere; with the flag on an H100 it fires on
         Qwen3-30B-A3B and not on dense Qwen3-8B, which has no fused path."""
         on = {"gpu_sku": "H100-SXM",
-              "framework_flags": "enable_fused_qk_norm_rope"}
+              "framework_options": json.dumps(
+                  {"enable_fused_qk_norm_rope": True})}
         self.assertNotIn("fused_qk_norm_rope",
                          self._sglang_fired("Qwen/Qwen3-30B-A3B"))
         self.assertIn("fused_qk_norm_rope",
@@ -278,10 +281,19 @@ class TestFusionFiredEndpoint(unittest.TestCase):
         dense = self._sglang_fired("Qwen/Qwen3-8B", **on)
         self.assertNotIn("fused_qk_norm_rope", dense)
         self.assertIn("fused_qk_rope", dense)
-        # Without a GPU the device is unknown, and the kernel is not claimed.
-        self.assertNotIn("fused_qk_norm_rope", self._sglang_fired(
-            "Qwen/Qwen3-30B-A3B",
-            framework_flags="enable_fused_qk_norm_rope"))
+
+    def test_a_fire_report_is_refused_without_the_card(self):
+        """No `gpu_sku`, no report. A kernel is not claimed for a deployment
+        nobody described, so a card-free answer would list every
+        device-gated entry as `unfired_bound` — "bound by this framework, no
+        match on this model" — when nothing was named for it to be claimed
+        on. (That an unknown fact fails its condition is the binding
+        layer's own property, pinned in
+        `tests/backend/inference/test_fusion_registry.py`.)"""
+        r = self.client.get("/fusion/fired", params={
+            "model": "Qwen/Qwen3-30B-A3B", "framework": "sglang"})
+        self.assertEqual(r.status_code, 422, r.text[:300])
+        self.assertIn("gpu_sku", r.text)
 
     def test_a_decode_only_kernel_is_reported_in_its_phase(self):
         """The gated delta net's decode recurrence is bound with `when:
@@ -289,7 +301,8 @@ class TestFusionFiredEndpoint(unittest.TestCase):
         decode, is `not_in_phase` for prefill, and is not reported as a
         bound kernel the model fails to match."""
         r = self.client.get("/fusion/fired", params={
-            "model": "Qwen/Qwen3.8-27B", "framework": "vllm"})
+            "model": "Qwen/Qwen3.8-27B", "framework": "vllm",
+            "gpu_sku": "H100-SXM"})
         self.assertEqual(r.status_code, 200, r.text[:500])
         data = r.json()
         op = "fused_recurrent_gated_delta_rule"
@@ -309,7 +322,7 @@ class TestFusionFiredEndpoint(unittest.TestCase):
         degree 1 rather than presenting it as an unconditional match."""
         r = self.client.get("/fusion/fired", params={
             "model": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
-            "framework": "sglang"})
+            "framework": "sglang", "gpu_sku": "H100-SXM"})
         self.assertEqual(r.status_code, 200, r.text[:500])
         data = r.json()
         self.assertEqual(data["projection"], "single_rank")
@@ -320,7 +333,8 @@ class TestFusionFiredEndpoint(unittest.TestCase):
     def test_unknown_framework_returns_404(self):
         r = self.client.get(
             "/fusion/fired",
-            params={"model": "meta-llama/Llama-2-7b-hf", "framework": "noframework"},
+            params={"model": "meta-llama/Llama-2-7b-hf",
+                    "framework": "noframework", "gpu_sku": "H100-SXM"},
         )
         self.assertEqual(r.status_code, 404)
 

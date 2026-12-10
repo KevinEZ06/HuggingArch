@@ -37,7 +37,9 @@ import os
 import pickle
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any, ClassVar, Dict, Iterator, List, Optional
+from typing import Any, ClassVar, Dict, Iterator, Optional
+
+from .timing import DistRankGroup
 
 #: How long a rank waits for the others inside one NCCL call before the
 #: communicator is torn down. A rank that died mid-call would otherwise hang
@@ -95,10 +97,9 @@ def _busy_card() -> Any:
     so no card idles at the rendezvous after being woken."""
     import torch
 
-    from .device import backend_named
     from .timing import _hold_cycles
     side = torch.cuda.Stream()
-    chunk = _hold_cycles(backend_named("cuda"), 0.05)  # one 50 ms spin
+    chunk = _hold_cycles(torch, 0.05)              # one 50 ms spin
     with torch.cuda.stream(side):
         for _ in range(int(_BUSY_S / 0.05)):
             torch.cuda._sleep(chunk)
@@ -122,35 +123,17 @@ def _provider(signature: str, kernel_impl: str) -> Any:
                 if p.signature == signature and p.kernel_impl == kernel_impl)
 
 
-class _Rank:
+class _Rank(DistRankGroup):
     """What every rank of a group shares: the meeting points the clock uses
-    (`timing.RankGroup`) and the control channel, numbered commands and
-    per-rank statuses in the group's store."""
+    (`timing.DistRankGroup`, the one implementation the external harness's
+    ranks use too) and the control channel, numbered commands and per-rank
+    statuses in the group's store."""
 
     def __init__(self, rank: int, world: int, store: Any) -> None:
-        import torch
         import torch.distributed as dist
+        super().__init__(dist, "cuda")
         self.rank, self.world, self.store = rank, world, store
-        self._dist = dist
-        self._one = torch.zeros(1, dtype=torch.float32, device="cuda")
         self._seq = 0
-
-    # --- timing.RankGroup -------------------------------------------------
-    def agree(self, value: float) -> float:
-        import torch
-        t = torch.tensor([float(value)], dtype=torch.float64, device="cuda")
-        self._dist.all_reduce(t, op=self._dist.ReduceOp.MAX)
-        return float(t.item())
-
-    def align(self) -> None:
-        self._dist.all_reduce(self._one)
-
-    def slowest(self, samples: List[float]) -> List[float]:
-        import torch
-        t = torch.tensor([float(x) for x in samples], dtype=torch.float64,
-                         device="cuda")
-        self._dist.all_reduce(t, op=self._dist.ReduceOp.MAX)
-        return [float(x) for x in t.tolist()]
 
     # --- the control channel ---------------------------------------------
     def command(self, cmd: Optional[tuple] = None) -> tuple:

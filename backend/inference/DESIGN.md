@@ -90,6 +90,33 @@ declared at the spec level. KV read/storage laws come per cached tensor from
 `arch/eval/cache.py`; physical cache geometry is derived from the same
 analysis and restricted by the same stage (`CacheView.on(view)`).
 
+### A step's forwards
+
+A step may run more than one forward, and a forward — not a phase — is what
+a walk is of. Three facts identify it: the **phase**, the **forward**, and
+the **pipeline stage** it is read on. Where a step runs one forward, the
+phase names it and the other two are implicit; where it runs several, every
+reader that prices, draws or measures one must name which.
+
+A speculative decode step runs two. The verify forward is the same walk as
+plain decode (`s_verify = K + 1` instead of 1, which is why
+`_CapacityPreparation.walks_alike` calls every K >= 1 one walk). The draft
+forward is a second walk: one token per sequence whatever K
+(`SpeculativeDraft.tokens_per_forward`), the model's draft stacks as the
+only timed ones, read on the stage the layout places that draft graph on
+(`StagePlacement.stack_stage`). It must be a second walk, because
+`s_verify` is a binding of the walk and one `Analysis` holds one binding per
+dim. An encode step is a third shape of the same thing: the encoder's own
+step, its encoder the only timed stack (`encode_phase.plan_encode`).
+
+Each forward's walk is stated by whoever owns that forward
+(`SpeculativeDraft.walk` for the draft) and read by everyone else — the
+estimate that prices its per-op rows (`per_op_timing_draft`), the endpoint
+that draws it (`/inference/compute-graph?forward=draft`), the harness that
+measures it (`kernel_bench/plan.py`). A reader that describes the walk
+instead of asking for it is free to describe a different one, and nothing
+goes red when it does.
+
 ## Capacity (`capacity.py`)
 
 Decode is KV-bound (residual HBM ÷ per-request KV at the target length),

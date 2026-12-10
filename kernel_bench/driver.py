@@ -273,14 +273,24 @@ COVERAGE_BACKOFF_S = 5.0
 
 
 def _build_case(p, inv, env, inputs, *, in_group: bool = False):
-    """`p`'s case for `inv`. A CUDA cell over a group (`n_comm_ranks` > 1)
-    that this process is not already inside is built on every rank, rank 0
-    being this process (`comm.Group.case`). A rank already inside a group —
-    the NPU or multi-host harness's children — and any other cell, is built
-    here."""
-    if _is_group_cell(inv) and not in_group and env.device == "cuda":
-        from .comm import Group
-        return Group.of(inv.dims["n_comm_ranks"]).case(p, inv, env, inputs)
+    """`p`'s case for `inv`. A cell over a group (`n_comm_ranks` > 1) on a
+    device that uses the in-process harness (CUDA `comm.Group`) and not yet
+    inside a group, is built on every rank via `Group.case`. A rank already
+    inside a group — the external harness's children — and any other cell,
+    is built here.
+
+    Which harness a device uses is declared on `DeviceBackend.uses_external_group`
+    so a third device cannot silently fall through to the wrong path. A device
+    name nothing declares RAISES here rather than falling through to
+    `p.build`: that fall-through is a collective running as the identity of
+    one buffer, which produces a number and fails nothing (the defect
+    `norm_act.py`'s disabled_reason describes).
+    """
+    if _is_group_cell(inv) and not in_group:
+        from .device import collective_harness_of
+        if not collective_harness_of(env.device).external:
+            from .comm import Group
+            return Group.of(inv.dims["n_comm_ranks"]).case(p, inv, env, inputs)
     return p.build(inv, env, inputs)
 
 
@@ -435,8 +445,7 @@ def run_jobs(
     on_attempt: Optional[Callable[[List[Dict[str, str]]], None]] = None,
     on_disable: Optional[Callable[[str, str], None]] = None,
     in_group: bool = False,
-    align: Optional[Callable[[], None]] = None,
-    agree: Optional[Callable[[int, int], Any]] = None,
+    group: Optional[Any] = None,
     comm_stride: int = 1,
     comm_origin: int = 0,
     # A tier NAME as the CLI spells it, or its code; `_reach_code`
@@ -576,11 +585,14 @@ def run_jobs(
         """Attempt one cell with the given providers (`pending`'s entries):
         its inputs and oracle built once, then each provider built, checked
         and timed, every attempt ending in a row or a note."""
-        # `world` names every collective's group axis. On one CUDA machine
-        # the group is `comm.Group` (`_build_case`). An NPU, or a group that
-        # leaves the box, is the external harness: HCCL is not that NCCL
-        # group, and `comm.Group` cannot cross a machine.
-        external = env.device == "npu" or int(nnodes or 1) > 1
+        # `world` names every collective's group axis. Which harness runs it
+        # is declared on DeviceBackend.uses_external_group: False means the
+        # in-process CUDA comm.Group (_build_case); True means the external
+        # multi-process harness (group.py / HCCL). A group that leaves the
+        # box always uses the external harness regardless of device.
+        from .device import collective_harness_of
+        external = (collective_harness_of(env.device).external
+                    or int(nnodes or 1) > 1)
         if ((not in_group) and external
                 and any(p.world for p, *_rest in todo)):
             from .group import GroupFailed, measure_job
@@ -953,8 +965,10 @@ def run_jobs(
                         with case.group.timed() as launch:
                             stats = time_callable(launch, group=case.group)
                     else:
-                        stats = time_callable(
-                            case.run, align=align, agree=agree)
+                        # `group`: this process is one rank of the
+                        # external harness's group (`rankworker`), and the
+                        # clock makes the samples the group's.
+                        stats = time_callable(case.run, group=group)
                 except TooSlowToMeasure as e:
                     # A `timeout`: one launch costs more than the whole timing
                     # budget, so this implementation cannot be sampled here.
@@ -981,11 +995,11 @@ def run_jobs(
                 # carry the empty column the schema already defines as "not
                 # observed", rather than a copy of a neighbour's evidence.
                 ksym = ""
-                group = _symbol_group(inv, p.library, impl_id)
-                if group not in observed_here:
+                sym_group = _symbol_group(inv, p.library, impl_id)
+                if sym_group not in observed_here:
                     try:
                         ksym = describe_kernel(case.run)
-                        observed_here.add(group)
+                        observed_here.add(sym_group)
                     except Exception as e:
                         result.skipped.append(
                             f"{label}: no kernel symbol ({type(e).__name__}: {e})")

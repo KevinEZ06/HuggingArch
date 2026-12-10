@@ -250,7 +250,7 @@ def test_the_deepest_history_is_live_through_attention(config, monkeypatch):
     block peaks at the same bytes."""
     from backend.inference import activation_peak
     from backend.inference.step_eval import estimate_peak_activation
-    from backend.inference.framework_bindings import get_binding
+    from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
     seen = []
     original = activation_peak._peak_for_leaves
 
@@ -261,7 +261,8 @@ def test_the_deepest_history_is_live_through_attention(config, monkeypatch):
     monkeypatch.setattr(activation_peak, "_peak_for_leaves", recording)
     resolved = shared_loader().match(config, model_id=MODEL)
     peak = estimate_peak_activation(
-        resolved, batch=1, seq_len=4096, framework_binding=get_binding("vllm"))
+        resolved, batch=1, seq_len=4096, card=UNKNOWN_CARD,
+        framework_binding=get_binding("vllm"))
     assert peak["worst_block"].startswith("block_mla_moe")
     assert "|block_sparse_moe." in peak["peak_node_id"]
     history = 8 * 1 * 4096 * 7168 * 2
@@ -288,11 +289,12 @@ def test_the_deepest_history_is_live_through_attention(config, monkeypatch):
 ])
 def test_models_without_attn_res_hold_no_history(model_id):
     from backend.inference.step_eval import estimate_peak_activation
-    from backend.inference.framework_bindings import get_binding
+    from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
     os.environ["HF_HUB_OFFLINE"] = "1"
     resolved = shared_loader().match(snapshot_config(model_id),
                                      model_id=model_id)
     peak = estimate_peak_activation(
-        resolved, batch=1, seq_len=4096, framework_binding=get_binding("vllm"))
+        resolved, batch=1, seq_len=4096, card=UNKNOWN_CARD,
+        framework_binding=get_binding("vllm"))
     assert not any("attn_res" in row["id"] or "block_residual" in row["id"]
                    for row in peak["top_live_at_peak"])

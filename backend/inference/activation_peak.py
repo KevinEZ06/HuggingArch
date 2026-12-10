@@ -248,8 +248,8 @@ def _tensor_bytes(dims, bytes_per_element):
 def _port_bpe(node, port, precision, program) -> float:
     """Width of one published tensor: the member that emits that port."""
     from backend.arch.eval.launch import FusedNode
-    publishers = node.publishers() if isinstance(node, FusedNode) else ()
-    for origin, _origin_port, name in publishers:
+    ports = node.output_ports if isinstance(node, FusedNode) else {}
+    for origin, name in ports.items():
         if (name or "out") == (port or "out"):
             member = program.by_uid(origin)
             if member is None:
@@ -369,9 +369,11 @@ def _peak_for_leaves(
 # ---------------------------------------------------------------------------
 
 
-def activation_peak_at(step, *, framework_binding=None,
+def activation_peak_at(step, *, card, framework_binding=None,
                        overhead_bytes: int = FRAMEWORK_OVERHEAD_BYTES) -> dict:
-    """A prefill or encode step's activation peak: its cell's liveness
+    """A prefill or encode step's activation peak on the card `card` (a
+    `CardEnvironment`; the build's fusions are that card's): its cell's
+    liveness
     (`Cell.liveness`, folded off the cell's walk once) read at the step's
     point. The liveness reads the whole model's serving layers, timing the
     stacks the walk accounts for (`Program.included_stack_names`) — those
@@ -382,7 +384,7 @@ def activation_peak_at(step, *, framework_binding=None,
             "activation capacity requires a prefill or encode analysis, "
             f"got {walk.rule.phase!r}")
     liveness = step.cell.liveness(framework_binding,
-                                  walk.program.included_stack_names())
+                                  walk.program.included_stack_names(), card)
     return liveness.at(step.point, overhead_bytes=overhead_bytes)
 
 

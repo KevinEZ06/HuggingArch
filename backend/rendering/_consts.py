@@ -40,6 +40,7 @@ STYLE_BY_OP: Dict[str, str] = op_keyed({
     # window axis collapses — is what the card exists to say (same
     # reasoning as combine).
     "sum_reduce": "view",
+    "max_reduce": "view",
     # DSv4's compressed-KV marker is a zero-cost identity on the pooled
     # latent (the pooling is the explicit chain above it), so it reads as a
     # view.

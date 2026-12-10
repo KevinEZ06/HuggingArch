@@ -17,14 +17,18 @@ rewrite pays nothing for the many equally specific plans that share no op.
 """
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+
+from .domain import Answers
 
 
 def refuse_tied_preemption(name: str, fusions: Sequence[Any], index: int,
                            program: Any, analysis: Any, local_shapes: Any,
-                           graft: Any) -> None:
+                           graft: Any, card: Mapping[str, Any]) -> None:
     """Raise when the fusion at `index`, about to apply to `program`, and a
-    later one of equal specificity would both take one node set there."""
+    later one of equal specificity would both take one node set there, on
+    the card `card` (an environment; each probe asks it through an answerer
+    of its own, so the build's domain records none of them)."""
     first = fusions[index]
     pattern = first.scheme.naive_pattern
     rivals = [later for later in fusions[index + 1:]
@@ -32,9 +36,10 @@ def refuse_tied_preemption(name: str, fusions: Sequence[Any], index: int,
               and pattern.may_take_same_nodes(later.scheme.naive_pattern)]
     if not rivals:
         return
-    mine = _taken(first, program, analysis, local_shapes, graft)
+    mine = _taken(first, program, analysis, local_shapes, graft, card)
     for rival in rivals:
-        both = mine & _taken(rival, program, analysis, local_shapes, graft)
+        both = mine & _taken(rival, program, analysis, local_shapes, graft,
+                             card)
         if both:
             raise ValueError(
                 f"{name}: fusion plans {first.scheme_name!r} and "
@@ -45,7 +50,8 @@ def refuse_tied_preemption(name: str, fusions: Sequence[Any], index: int,
 
 
 def _taken(fusion: Any, program: Any, analysis: Any, local_shapes: Any,
-           graft: Any) -> frozenset:
+           graft: Any, card: Mapping[str, Any]) -> frozenset:
     """The node sets `fusion` would take on `program`, each as its members."""
-    _fused, step = fusion.rewrite(program, analysis, local_shapes, graft)
+    _fused, step = fusion.rewrite(program, analysis, local_shapes, graft,
+                                  Answers(card))
     return frozenset(frozenset(members) for members in step.origins.values())

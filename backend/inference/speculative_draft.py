@@ -10,12 +10,10 @@ This module prices the draft forwards, when the request asks for them. The
 draft graph is the model's own MTP stack (`aux_kind: mtp`), priced by the same
 per-op machinery as the verify rows (`pipeline.analyze` with `timed_stacks`),
 so its weight reads, KV/state reads and activations come from the same
-leaves the rest of the estimate uses. Two draft styles, which differ only in
-how the drafted tokens are produced:
-
-  recursive (EAGLE; vLLM's MTP proposer): one draft forward per draft token,
-      each over 1 token per sequence — K forwards.
-  parallel (DFlash): one draft forward over the K positions it predicts.
+leaves the rest of the estimate uses. The draft runs the one way every page
+prices it, EAGLE's (and vLLM's MTP proposer's): one draft forward per draft
+token, each over 1 token per sequence — K forwards. EAGLE serves one draft
+head or several by the same recursion, so K is the only knob.
 
 The draft's time is added to the verify step's. The accepted tokens per step
 do not change, so every rate the decode phase publishes is the same tokens
@@ -33,19 +31,22 @@ several MTP layers is one draft forward through all of them.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from .phase_formulas import table_total
 from .row_roofline import RowRoofline, StepSum
 from .step_eval import evaluate_step
 from backend.arch.eval.dim import value_of
+from backend.arch.eval.transforms import Workload
+from backend.arch.layout.stages import StagePlacement
 
 
-class DraftStyle(str, Enum):
-    RECURSIVE = "recursive"
-    PARALLEL = "parallel"
-
+#: The phase's own forward — prefill's, and a decode step's verify forward
+#: — named for a reader that must say WHICH forward of the step it means.
+#: Both names live here because the distinction exists only when a step
+#: drafts: without a draft a step runs this one forward and nothing has to
+#: be named (`SpeculativeDraft.FORWARD` is the other).
+STEP_FORWARD = "step"
 
 #: The time and traffic columns a draft forward folds, as `(wire key, row key)`.
 #: The wire keys are `PhaseMetrics`' own names, so the decode phase adds the
@@ -64,10 +65,9 @@ _FOLDED = (
 
 @dataclass(frozen=True)
 class SpeculativeDraft:
-    """Which draft a speculative-decode step runs: its style, the number of
-    tokens it drafts (K), and the MTP stacks that are its graph."""
+    """Which draft a speculative-decode step runs: the number of tokens it
+    drafts (K), and the MTP stacks that are its graph."""
 
-    style: DraftStyle
     draft_tokens: int
     stacks: Tuple[str, ...]
 
@@ -106,18 +106,11 @@ class SpeculativeDraft:
         return cls._refusal(cls.stacks_of(program), draft_tokens)
 
     @classmethod
-    def of(cls, program: Any, *, style: str, draft_tokens: int
-           ) -> "SpeculativeDraft":
-        try:
-            draft_style = DraftStyle(style)
-        except ValueError:
-            raise ValueError(
-                f"unknown draft style {style!r}; expected one of "
-                f"{[s.value for s in DraftStyle]}") from None
-        return cls(draft_style, int(draft_tokens), cls.stacks_of(program))
+    def of(cls, program: Any, *, draft_tokens: int) -> "SpeculativeDraft":
+        return cls(int(draft_tokens), cls.stacks_of(program))
 
     @classmethod
-    def drafted_by(cls, program: Any, *, style: str, draft_tokens: int
+    def drafted_by(cls, program: Any, *, draft_tokens: int
                    ) -> Optional["SpeculativeDraft"]:
         """The draft a step of this model drafting `draft_tokens` tokens
         runs — or None when it runs none, because this model declares no
@@ -135,19 +128,28 @@ class SpeculativeDraft:
         without an MTP stack."""
         if cls.refusal(program, draft_tokens=draft_tokens) is not None:
             return None
-        return cls.of(program, style=style, draft_tokens=draft_tokens)
+        return cls.of(program, draft_tokens=draft_tokens)
 
     @classmethod
     def from_wire(cls, wire: Mapping[str, Any]) -> "SpeculativeDraft":
-        return cls(DraftStyle(wire["style"]), int(wire["draft_tokens"]),
-                   tuple(wire["stacks"]))
+        return cls(int(wire["draft_tokens"]), tuple(wire["stacks"]))
+
+    #: Which forward of the step the draft's own per-op rows
+    #: (`per_op_timing_draft`) were timed on, named as every reader of that
+    #: table asks for it — `/inference/compute-graph?forward=draft` draws
+    #: this one. Published here because this module is where that forward is
+    #: defined: a reader that worked the name out for itself (from the table
+    #: it happens to be rendering, say) would be the second place that says
+    #: which walk those rows came from.
+    FORWARD = "draft"
 
     def to_wire(self) -> Dict[str, Any]:
         """Which draft this is, as a decode phase states it (`from_wire`
         reads it back), with the forwards it runs."""
-        return {"style": self.style.value, "stacks": list(self.stacks),
+        return {"stacks": list(self.stacks),
                 "draft_tokens": self.draft_tokens, "forwards": self.forwards,
-                "tokens_per_forward": self.tokens_per_forward}
+                "tokens_per_forward": self.tokens_per_forward,
+                "forward": self.FORWARD}
 
     def cache_scope(self, program: Any) -> FrozenSet[str]:
         """The stacks whose cache a request running this draft keeps: the
@@ -156,40 +158,93 @@ class SpeculativeDraft:
 
     @property
     def forwards(self) -> int:
-        """Draft forwards per step: one per draft token (recursive), or one
-        for all of them (parallel)."""
-        if self.style is DraftStyle.RECURSIVE:
-            return self.draft_tokens
-        return 1
+        """Draft forwards per step: one per draft token."""
+        return self.draft_tokens
 
-    @property
-    def tokens_per_forward(self) -> int:
-        """Tokens per sequence each draft forward runs over."""
-        return self.forward_width(self.draft_tokens)
+    #: Tokens per sequence each draft forward runs over — the verify width
+    #: of the draft forward's own walk, which is not the step's. It is one
+    #: whatever K the step verifies, so a draft forward's walk is the same
+    #: walk at every K.
+    tokens_per_forward = 1
 
-    def forward_width(self, draft_tokens: int) -> int:
-        """Tokens per sequence one forward of THIS style runs over when the
-        step drafts `draft_tokens` of them — the verify width of the draft
-        forward's own walk, which is not the step's.
+    @classmethod
+    def forward_point(cls, point: Mapping[str, Any]) -> Dict[str, Any]:
+        """A step's point (`{symbol name: number}`) as its draft forwards'
+        walk reads it: the step's counts, at the draft's own verify width
+        (`tokens_per_forward`) — where a reader of that walk asks it."""
+        return {**point,
+                Workload.symbols()["s_verify"].name: cls.tokens_per_forward}
 
-        A reader that moves a draft forward's rows to another point of the
-        step's cell reads it here: a recursive draft forward is one token
-        per sequence whatever K the step verifies, so its walk is the same
-        walk at every K, while a parallel draft's widens with K."""
-        return 1 if self.style is DraftStyle.RECURSIVE else int(draft_tokens)
-
-    def step(self, resolved: Any, parallel: Any, *,
+    def walk(self, resolved: Any, parallel: Any, *,
              batch: int, avg_input_tokens: int, avg_output_tokens: int,
              ep_load_factor: Any = 1,
-             precision: Any = None, cells: Any = None) -> Any:
-        """The step one draft forward runs on: a `tokens_per_forward`-token
-        decode step at the verify's cache length and batch. The verify step
-        itself is K + 1 positions wide, which no draft forward is."""
-        return evaluate_step(
-            resolved, parallel, phase="decode", batch=max(1, int(batch or 1)),
-            input_tokens=avg_input_tokens, output_tokens=avg_output_tokens,
-            s_verify=self.tokens_per_forward, ep_load_factor=ep_load_factor,
+             precision: Any = None, cells: Any = None) -> Dict[str, Any]:
+        """How the draft forward's walk is built, as `pipeline.analyze`
+        keywords — THE statement of it, and the only one.
+
+        A draft forward is a walk of its own, not the step's: the step
+        verifies K + 1 positions and this forward runs over one
+        (`tokens_per_forward`), and `s_verify` is a binding of the walk, so
+        no single walk holds both widths. Three facts make it that walk, and
+        a reader that has one needs all three:
+
+          `step_eval` / `s_verify`  one token per sequence, over the verify
+              step's cache and batch — the cache the drafted positions are
+              appended to.
+          `timed_stacks`  the model's MTP stacks alone: the forward runs the
+              draft graph, and the backbone leaves of the same walk belong
+              to the verify forward, at a width this walk does not hold.
+          `stage`  the pipeline stage the draft graph is placed on, which is
+              not the stage the memory account binds. On any other stage its
+              rows come out empty and the draft silently drops out of the
+              step. WHICH stage that is belongs to the layout
+              (`StagePlacement.stack_stage`): an aux stack is placed whole,
+              after its latest computed input. `pp - 1` answers the same for
+              every draft graph that reads the backbone's last hidden state
+              — which is every one in the corpus today — and silently
+              wrongly for one that reads an earlier layer.
+
+        Both readers ask here: the estimate that PRICES this forward
+        (`capacity`, whose rows are `per_op_timing_draft`) and the one that
+        DRAWS it (`/inference/compute-graph?forward=draft`). Either of them
+        naming a width or a stack itself would be the second place that says
+        what this walk is, free to drift from this one with nothing to go
+        red."""
+        step_eval = evaluate_step(
+            resolved, parallel, phase="decode",
+            batch=max(1, int(batch or 1)),
+            input_tokens=avg_input_tokens,
+            output_tokens=avg_output_tokens,
+            s_verify=self.tokens_per_forward,
+            ep_load_factor=ep_load_factor,
             precision=precision, cells=cells)
+        return {
+            "step_eval": step_eval,
+            "s_verify": self.tokens_per_forward,
+            "timed_stacks": frozenset(self.stacks),
+            "stage": self.stage(step_eval, parallel),
+        }
+
+    def stage(self, step_eval: Any, parallel: Any) -> Optional[int]:
+        """The pipeline stage a draft forward runs on — the one its draft
+        graph is placed on, asked of the layout that places it
+        (`StagePlacement.stack_stage`); None at pp = 1, where there is one
+        stage and naming it says nothing.
+
+        A draft graph of several stacks that the layout splits across
+        stages is one forward that no single stage runs, which this cannot
+        answer: it raises rather than pick one and price a forward that is
+        half missing."""
+        if int(parallel.pp) <= 1:
+            return None
+        placement = StagePlacement.of(step_eval.analysis, int(parallel.pp))
+        stages = {stack: placement.stack_stage(stack) for stack in self.stacks}
+        if len(set(stages.values())) != 1:
+            raise ValueError(
+                f"this model's draft graph is split across pipeline stages "
+                f"({stages}), so no one stage runs a draft forward; a draft "
+                f"forward's walk is read on the stage that runs it")
+        return next(iter(stages.values()))
 
     def forward_flops_law(self, step_eval: Any, book: Any) -> Any:
         """One draft forward's unsharded FLOPs — one data-parallel
@@ -307,11 +362,8 @@ class DraftCost:
                 step[k] = per_forward[k] = None
         share = (step["t_sol_s"] / step_t_sol
                  if step["t_sol_s"] is not None and step_t_sol else None)
-        if d.style is DraftStyle.RECURSIVE:
-            symbolic = ("K draft forwards × 1 token/seq, "
-                        "each through the MTP stack")
-        else:
-            symbolic = "1 draft forward × K tokens/seq through the MTP stack"
+        symbolic = ("K draft forwards × 1 token/seq, "
+                    "each through the MTP stack")
         t_fwd = per_forward["t_sol_s"]
         substituted = (
             f"{d.forwards} × {t_fwd:.3e} s = {step['t_sol_s']:.3e} s"

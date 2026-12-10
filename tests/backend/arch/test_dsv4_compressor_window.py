@@ -335,7 +335,7 @@ def test_cp_gathers_the_sequence_before_the_fold():
 
     def window_flops(cp, seq):
         rows = analyze(resolved, parallel=ParallelConfig(cp=cp), batch_size=1,
-                       avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False).per_op_timing
+                       avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None).per_op_timing
         return sum(r["flops_per_rank"] for r in rows
                    if ".compressor." in r["aggregation_id"]
                    and r["op"] in ("position_table_add", "softmax_act",
@@ -436,7 +436,7 @@ def test_a_sequence_cut_gathers_the_projected_tokens_before_the_windows():
                          output_tokens=0)
     layers = serving_layers(step, framework_binding=None, stage=None,
                             timed=step.walk.program.included_stack_names(
-                                include_aux=False))
+                                include_aux=False), gpu=None)
     gathered = {node.uid: node.name for node in layers.pre_program.nodes()
                 if node.provenance == "comm"
                 and node.name.endswith(("__on__gate_usable",
@@ -469,7 +469,7 @@ def test_glm_kpool_compressor_gathers_its_projections_before_the_windows():
                          output_tokens=0)
     layers = serving_layers(step, framework_binding=None, stage=None,
                             timed=step.walk.program.included_stack_names(
-                                include_aux=False))
+                                include_aux=False), gpu=None)
     gathers = {node.uid: node.name for node in layers.pre_program.nodes()
                if node.provenance == "comm"
                and node.display_path.split(".")[-2] == "index_kpool"}

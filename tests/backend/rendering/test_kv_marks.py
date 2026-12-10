@@ -60,7 +60,7 @@ def _serving(model_id: str, phase: str, mesh: str):
         result = analyze(
             resolved, parallel=ParallelConfig.from_dict(MESHES[mesh]),
             framework_binding=get_binding("vllm"), batch_size=1, avg_input_tokens=16, avg_output_tokens=0,
-            phase=phase, breakdown=False)
+            phase=phase, breakdown=False, gpu=None)
     except (ValueError, NotImplementedError) as exc:
         if "dcp" not in MESHES[mesh]:
             raise

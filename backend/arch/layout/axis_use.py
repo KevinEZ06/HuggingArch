@@ -18,10 +18,13 @@ view_*/head_repeat) are exempt as a NAMED set: their coupling is the
 transfer matrix's business.
 
 The `param` of contract/normalize names the whole-axis statistic in op
-terms (sum, softmax, rms, sinkhorn, topk…). This namespace is NOT the
-Value-reducer vocabulary: a Partial only ever carries one of the closed
-three reducers, and only an execution plan declaring an online form
-turns a normalize into one.
+terms (sum, max, softmax, rms, sinkhorn, topk…). This namespace is WIDER
+than the Value-reducer vocabulary, and the two meet at exactly one place:
+a contract param that names a registered payload schema IS that reducer,
+and the Partial the walk leaves carries it. Every other param — softmax,
+rms, top2_sum, group_max — names a statistic with no registered
+accumulator, so it demands the whole axis or its own execution plan, and
+only a plan declaring an online form turns a normalize into a Partial.
 """
 from __future__ import annotations
 
@@ -34,6 +37,8 @@ from backend.arch.axis_propagation import (ROW_SCATTER_AXES,
 from backend.arch.op_names import op_keyed
 from backend.arch.schema.custom_ops import AXIS_USE_CATEGORIES
 from backend.arch.shape_node import ShapeProbe
+
+from .value import PENDING_MERGE_KINDS
 
 SEPARABLE = "separable"
 CONTRACT = "contract"
@@ -51,7 +56,13 @@ assert CATEGORIES == AXIS_USE_CATEGORIES, "one vocabulary, declared in schema"
 #: aggregate classification — MaxN/MinN), but it has no registered schema,
 #: so it demands the whole axis or a dedicated plan — structurally, not
 #: via prose.
-REGISTERED_MERGE_STATISTICS = ("sum", "online_attention")
+#:
+#: Bound to the payload vocabulary rather than restated: a statistic is
+#: admissible here exactly when `value.py` registers a payload schema for
+#: it, so the two cannot drift. Restating the names is what let `max` sit
+#: in PENDING_MERGE_KINDS with a ("value",) schema while this gate still
+#: refused it.
+REGISTERED_MERGE_STATISTICS = PENDING_MERGE_KINDS
 
 
 @dataclass(frozen=True)
@@ -140,6 +151,7 @@ AXIS_USE = {
                                             "hashed row; vocab-parallel "
                                             "yields Partial(sum)")},
     "sum_reduce": {"in": _c("sum")},
+    "max_reduce": {"in": _c("max")},
     "group_top2_sum": {"in": _c("top2_sum", "the axis disappears but the "
                                             "statistic is NOT plain sum: "
                                             "local-top2-then-sum of shards "
@@ -148,9 +160,16 @@ AXIS_USE = {
                                             "or a dedicated merge plan, "
                                             "never Partial(sum)")},
     "group_max": {"in": _c("group_max", "the axis disappears into one "
-                                        "maximum per group: no registered "
-                                        "merge schema, so a sharded arrival "
-                                        "demands the whole axis")},
+                                        "maximum PER GROUP, which is not "
+                                        "the whole-axis `max` statistic: a "
+                                        "shard holding part of every group "
+                                        "could merge by max, but the groups "
+                                        "are a reshape of the same axis the "
+                                        "cut falls on, so promoting it needs "
+                                        "its own case analysis and recosts "
+                                        "the DSv2 router and the M3 indexer. "
+                                        "Until then it demands the whole "
+                                        "axis")},
     "hc_mix": {"n_hidden_copies": _c("sum")},
     "attn_res_combine": {"Sar": _n("softmax"), "d_model": _c("sum")},
     "indexer_logits": {

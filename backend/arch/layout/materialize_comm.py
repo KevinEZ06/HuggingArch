@@ -182,6 +182,13 @@ class PhysicalCollective:
     #: (`materialize_rows.exchange_row`), and every other collective — the
     #: Ulysses CP exchange included — carries None and is priced flat.
     route_fanout: Optional[RouteFanout] = None
+    #: The reduction operator of a reducing collective (`all_reduce`,
+    #: `reduce_scatter`), as the finalized Partial declared it. Price is
+    #: the same for every single-value reducer — the payload is the output
+    #: buffer either way — but the kernel is not (ncclSum vs ncclMax), so
+    #: the record carries which one rather than leaving `op` to imply sum.
+    #: Inert on a non-reducing collective, which keeps the default.
+    reducer: str = "sum"
     meta: Tuple[Tuple[str, Any], ...] = field(default=())
     dedup_key: Optional[Tuple[Any, ...]] = field(
         default=None, compare=False, repr=False
@@ -593,6 +600,12 @@ def _comm_layers(
             "tensor_shape": [as_python(value_of(dim)) for dim in event.payload_shape],
             "tensor_symbolic": tensor_symbolic,
             "op": event.op,
+            # The reduction operator of a reducing collective. `op` alone
+            # cannot say it: an all_reduce(max) and an all_reduce(sum) move
+            # the same bytes at the same price and call different kernels,
+            # so the row carries which. "sum" on every non-reducing
+            # collective, which is the field's inert default.
+            "comm_reducer": event.reducer,
             "flow_in_shape": [as_python(value_of(dim)) for dim in shape_in],
             "collective_in_shape": [as_python(value_of(dim))
                                     for dim in event.collective_in_shape],

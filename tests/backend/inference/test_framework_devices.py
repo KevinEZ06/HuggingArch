@@ -21,41 +21,50 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from backend.inference.framework_bindings import (
     FRAMEWORK_BINDINGS, FrameworkNotOnDevice, ServingDeployment,
     _load_framework_bindings_dir, get_binding)
-from backend.inference.gpu_specs import load_gpu_specs
+from backend.inference.gpu_specs import get_gpu, load_gpu_specs
 
 NPU_CARD = "Ascend-910C-A3"
 CUDA_CARD = "H100-SXM"
 
 
-def _at(sku: str) -> ServingDeployment:
-    return ServingDeployment.at(gpu_sku=sku, activation_dtype="BF16")
+def _device(sku: str) -> str:
+    gpu = get_gpu(sku)
+    assert gpu is not None, sku
+    return gpu.device
+
+
+def _refuse(framework: str, sku: str) -> None:
+    get_binding(framework).refuse_unless_on(_device(sku))
 
 
 class TestDeployRefusesOtherDevices(unittest.TestCase):
 
     def test_cuda_framework_on_npu_card_is_refused(self):
         with self.assertRaises(FrameworkNotOnDevice) as ctx:
-            get_binding("vllm").deployed(_at(NPU_CARD))
+            _refuse("vllm", NPU_CARD)
         self.assertIn("npu", str(ctx.exception))
         # A ValueError, so the API answers it 400.
         self.assertIsInstance(ctx.exception, ValueError)
 
     def test_npu_framework_on_cuda_card_is_refused(self):
         with self.assertRaises(FrameworkNotOnDevice):
-            get_binding("vllm_ascend").deployed(_at(CUDA_CARD))
+            _refuse("vllm_ascend", CUDA_CARD)
 
     def test_each_framework_deploys_on_its_own_devices(self):
         for name, binding in FRAMEWORK_BINDINGS.items():
             for card in load_gpu_specs():
                 if card.device in binding.devices:
-                    binding.deployed(_at(card.sku))  # no raise
+                    binding.refuse_unless_on(card.device)  # no raise
+                    binding.deployed(ServingDeployment.at(
+                        activation_dtype="BF16"))
                 else:
                     with self.assertRaises(FrameworkNotOnDevice,
                                            msg=f"{name} on {card.sku}"):
-                        binding.deployed(_at(card.sku))
+                        binding.refuse_unless_on(card.device)
 
     def test_unknown_device_is_not_refused(self):
         # No card described: the registry's own undeployed state.
+        get_binding("vllm").refuse_unless_on(None)
         get_binding("vllm").deployed(ServingDeployment())
 
 

@@ -317,6 +317,11 @@ def compute_graph_query(model_id: str, parallel: dict, phase: str) -> dict:
     """ComputeGraph.tsx `computeGraphQuery` — query params as a dict."""
     q = {
         "model_id": model_id,
+        # The page draws the graph of the card its estimate ran on, and the
+        # endpoint refuses a request that names none: a kernel the framework
+        # dispatches only on some device or capability is not claimed for a
+        # deployment nobody described.
+        "gpu_sku": INFER_GPU,
         "pp": parallel.get("pp", 1),
         "tp_attention": parallel.get("tp_attention", 1),
         "tp_dense_ffn": parallel.get("tp_dense_ffn", 1),

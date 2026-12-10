@@ -59,6 +59,60 @@ class TestModelIdMatching(unittest.TestCase):
         loader = SpecLoader()
         self.assertIsNone(loader.match(self._cfg("Qwen__Qwen3-8B"), model_id=None))
 
+
+class TestArchDimsFingerprint(unittest.TestCase):
+    """`arch_dims_fingerprint` groups the checkpoints that ARE one model to
+    an engine: one architecture bound at one set of sizes. The Gallery
+    checks one of each by default, so what it groups has to be the
+    architecture and not the name or the base it was parented on."""
+
+    def _resolved(self, mid):
+        import json
+        loader = SpecLoader()
+        cfg = json.loads(
+            (PROJECT_ROOT / "backend/arch/snapshots"
+             / f"{mid.replace('/', '__', 1)}.json").read_text())["config"]
+        got = loader.match(cfg, model_id=mid)
+        self.assertIsNotNone(got, mid)
+        return got
+
+    def _fp(self, mid):
+        from backend.arch.loader import arch_dims_fingerprint
+        return arch_dims_fingerprint(self._resolved(mid))
+
+    def test_one_architecture_at_one_size_is_one_digest(self):
+        # Three names over one architecture at one size — the stubs differ
+        # only in the id they match, which is not an architecture fact.
+        v3 = self._fp("deepseek-ai/DeepSeek-V3")
+        self.assertEqual(v3, self._fp("deepseek-ai/DeepSeek-R1"))
+        self.assertEqual(v3, self._fp("deepseek-ai/DeepSeek-V3.1"))
+
+    def test_another_quantisation_of_one_config_is_another_digest(self):
+        # Kimi-K2-Thinking's config is K2-Instruct's; its spec is not (it
+        # ships quantised), so the two do not draw one curve.
+        self.assertEqual(self._fp("moonshotai/Kimi-K2-Base"),
+                         self._fp("moonshotai/Kimi-K2-Instruct"))
+        self.assertNotEqual(self._fp("moonshotai/Kimi-K2-Instruct"),
+                            self._fp("moonshotai/Kimi-K2-Thinking"))
+
+    def test_one_architecture_at_another_size_is_another_digest(self):
+        # Llama-3.2 1B and 3B are one structure at two sizes: the structure
+        # digest alone collapses them (which is what it is for), and the
+        # dims are what tell them apart. The Gallery must draw both.
+        from backend.arch.loader import arch_fingerprint
+        small, big = (self._resolved("meta-llama/Llama-3.2-1B"),
+                      self._resolved("meta-llama/Llama-3.2-3B"))
+        self.assertEqual(arch_fingerprint(small.spec), arch_fingerprint(big.spec))
+        self.assertNotEqual(self._fp("meta-llama/Llama-3.2-1B"),
+                            self._fp("meta-llama/Llama-3.2-3B"))
+
+    def test_the_digest_does_not_carry_the_spec_name(self):
+        from backend.arch.loader import arch_dims_fingerprint
+        got = self._resolved("deepseek-ai/DeepSeek-V3")
+        before = arch_dims_fingerprint(got)
+        got.spec.name = "renamed"
+        self.assertEqual(before, arch_dims_fingerprint(got))
+
 class TestBlockGraphSourceSchema(unittest.TestCase):
     def test_unknown_component_field_is_rejected(self):
         from backend.arch.spec_parsing import _parse_block_graph

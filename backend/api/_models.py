@@ -6,6 +6,7 @@ request model here, then declare a route in `routes/<domain>.py`.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Literal, Optional, Union, get_args
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -17,7 +18,9 @@ from backend.arch.eval.precision import (PRESETS, PrecisionError,
 from backend.arch.schema.model import ModelLayer
 from backend.arch.spec_migrate import symbol_renames
 from backend.inference.calibration_overlay import looks_up
-from backend.inference.framework_bindings import DEFAULT_FRAMEWORK
+from backend.inference.framework_bindings import (DEFAULT_FRAMEWORK,
+                                                  ServingDeployment)
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.defaults import COMM_LATENCY_US_DEFAULT, LAUNCH_FLOOR_US_DEFAULT
 from backend.measure.scope import NONE as NO_MEASUREMENTS, MeasurementScope
 from backend.inference.frontier import CloudPhase, LineAxis, ViewForm
@@ -90,6 +93,67 @@ def precision_from_query(text: Optional[str]) -> PrecisionProfile:
     except PrecisionError as exc:
         raise ValueError("precision: " + "; ".join(
             e["message"] for e in exc.errors)) from None
+
+
+def card_from_query(gpu_sku: str):
+    """The `gpu_specs.csv` row `gpu_sku` names — the card a GET endpoint's
+    answer is for.
+
+    The one place a named card becomes a card, because the failure is
+    otherwise invisible: `get_gpu` answers an unknown name with `None`, and
+    `None` is also how a caller says "no card described" — the deployment on
+    which no device- or capability-gated kernel is claimed. A typo would
+    therefore not fail, it would answer: a graph no card runs, a price
+    merely optimistic. `Card.of` refuses an unknown name the same way where
+    capacity resolves one; this is the GET side of that rule. The caller
+    maps the ValueError, as it does for `precision_from_query`.
+    """
+    gpu = get_gpu(gpu_sku)
+    if gpu is None:
+        raise ValueError(
+            f"unknown GPU SKU {gpu_sku!r}: it is not a row of gpu_specs.csv. "
+            f"An answer is for a card the sheet carries.")
+    return gpu
+
+
+def deployment_from_query(framework_options: Optional[str],
+                          activation_dtype: Optional[str]
+                          ) -> ServingDeployment:
+    """The serving deployment a GET endpoint's query describes: the server
+    options it set and the activation dtype of the walk it asks about. Not
+    the card — a build asks the card through its own environment
+    (`CardEnvironment`), over the card its caller names beside the binding.
+
+    The one parse of those parameters, so the endpoints that ask a framework
+    binding what it claims (`/inference/compute-graph`, `/fusion/fired`)
+    cannot read them two ways.
+
+    `framework_options` is the estimate body's field of the same name, as
+    JSON text (the way `precision` travels on a query):
+    `{"moe_backend": "deep_gemm"}`. It replaced a comma-separated list of
+    flag names, which could only ever say True, while a dispatch reads
+    VALUES — vLLM's `moe_backend` picks between three MoE kernels and its
+    `linear_backend` between two GEMMs. A deployment the estimate priced
+    with one of those could not be stated here at all, so the graph was
+    drawn, and the fire report written, for the framework's defaults
+    instead.
+    """
+    options = {}
+    if framework_options:
+        try:
+            options = json.loads(framework_options)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"framework_options is not JSON: {e}") from e
+        if not isinstance(options, dict):
+            raise ValueError(
+                f"framework_options is the server options as a JSON object "
+                f"(`{{\"moe_backend\": \"deep_gemm\"}}`), not "
+                f"{type(options).__name__}")
+    # What a server option may BE is the deployment's own rule
+    # (`ServingDeployment.of` refuses anything but a switch, a number or a
+    # name); its ValueError is this function's, and the caller maps it.
+    return ServingDeployment.at(activation_dtype=activation_dtype,
+                                server_flags=options)
 
 
 class PrecisionRequest(BaseModel):
@@ -274,6 +338,19 @@ class ModuleLatencySweepRequest(ModuleBenchRequest):
         return self
 
 
+#: Why a query naming the old flag list is refused by the GET endpoints
+#: that describe a deployment. It is refused rather than ignored because a
+#: dispatch reads a flag's value, and a list of names cannot carry one: the
+#: caller would be answered for the framework's defaults believing it had
+#: said otherwise.
+FRAMEWORK_FLAGS_RETIRED = (
+    "`framework_flags` is retired: send `framework_options` as JSON, the "
+    "estimate body's own field (`{\"moe_backend\": \"deep_gemm\"}`, "
+    "`{\"enable_fused_qk_norm_rope\": true}`) — a server option is a "
+    "switch, a number or a name, and a comma-separated list could only "
+    "ever say True")
+
+
 #: Why a request naming the old verify window is refused, in every place
 #: that accepts speculative decoding: the estimate body and the GET
 #: endpoints' query.
@@ -320,10 +397,9 @@ class InferenceEstimateRequest(PrecisionRequest):
     acceptance_rate: float = Field(1.0, gt=0.0, le=1.0)
     # Count the draft's own forwards in the decode step, priced off the
     # model's MTP stack (`inference/speculative_draft.py`). None = the verify
-    # forward alone. "recursive" (EAGLE): K one-token forwards;
-    # "parallel" (DFlash): one forward over K tokens. A model with no
-    # MTP stack is refused with the reason.
-    speculative_draft: Optional[Literal["recursive", "parallel"]] = None
+    # forward alone. "recursive" is the one draft form, EAGLE's: K one-token
+    # forwards. A model with no MTP stack is refused with the reason.
+    speculative_draft: Optional[Literal["recursive"]] = None
     # Aux module weight accounting. The language model's aux groups (MTP,
     # tagged `aux_kind` in the spec) are dropped from per_op_timing
     # FLOPs by default (text-only serving anchor). This toggle aligns
@@ -447,12 +523,10 @@ class InferenceEstimateRequest(PrecisionRequest):
     # Absent → single deployment (byte-identical to today).
     decode: Optional[dict] = None
     # Disagg KV-handoff link bandwidth (GB/s) for the prefill→decode KV cache
-    # transfer. Only used when `decode` is set. None → the link the two
-    # clusters' placement puts between them (`disagg.HandoffLink.between`):
-    # the decode GPU's cross-node RDMA bandwidth (`gpu.rdma_gbps`), or the
-    # card's scale-up fabric where both clusters sit inside one scale-up
-    # domain wider than a chassis. Pass a value to state a measured link or
-    # a slower fabric.
+    # transfer. Only used when `decode` is set. None → default to the decode
+    # GPU's cross-node RDMA bandwidth (`gpu.rdma_gbps`), the realistic
+    # cross-node disaggregation link; pass a value to model NVLink (same node)
+    # or a slower fabric.
     kv_transfer_bw_gbps: Optional[float] = None
 
     def resolved_selection_mode(self) -> str:
@@ -753,8 +827,9 @@ class BenchPlanJobsRequest(PrecisionRequest):
     Every field here is an input of `kernel_bench.plan.build_jobs_over_points`
     under the name that builder reads it by; the route passes them and adds
     nothing. The workload fields are the estimate's own
-    (`/inference/compute-graph` takes the same four), so the shapes a job is
-    keyed at are the shapes the per-op table showed: the prompt, how much of
+    (`/inference/compute-graph` takes the same four, and the same card and ρ),
+    so the shapes a job is keyed at are the shapes the per-op table showed:
+    the prompt, how much of
     it the step found cached, the drafted tokens the verify forward covers
     (K → `s_verify = K + 1`, `phases.Speculation`) and the batch the phase
     ran at.

@@ -16,7 +16,7 @@ from backend.arch.eval.precision import PRESETS
 from backend.arch.eval.cache_view import cache_view_from_analysis
 from backend.arch.eval.program import Program
 from backend.arch.eval.transforms import Deployment
-from backend.arch.loader import get_default_loader
+from backend.arch.loader import arch_dims_fingerprint, get_default_loader
 from backend.arch.snapshots import iter_snapshot_ids, load_release_date, snapshot_path
 from backend.measure import pool
 from backend.inference.capacity import sweep_points
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 KV_SEQ_LENS = [262144, 1048576]
 # The same stamp for a model's deployment-independent facts entry
 # (`model_facts_cached`) — bump when `_model_facts_into` changes its fields.
-_FACTS_SCHEMA = "gallery-facts-v6"
+_FACTS_SCHEMA = "gallery-facts-v7"
 KV_TITLE = "Per-request KV cache"
 #: The KV leaderboard's precisions: every preset that sets nothing but the
 #: cache (as shipped sets nothing). The leaderboard draws the cache alone,
@@ -103,15 +103,27 @@ _GALLERY = KeyedCache(
 )
 
 # A model's decode-frontier entry (`gallery_frontier`) is megabytes of JSON,
-# most of it each point's step as a function of the floors at every K
-# (`FloorForm`) — DeepSeek-V3 on H100 with every layout: 9.0 MB, Kimi-K3:
-# 0.85 MB, DeepSeek-V4-Flash: 30.7 MB; all 63 models on H100: 357 MB
-# (measured 2026-11-10) — one per model per GPU view (6 GPUs × every
-# model, ~2.3 GB of JSON). It is kept in two parts on disk and in the
-# remote tier only (`_FRONTIER`): no process holds an entry in memory. On
+# most of it each point's step as a function of the floors (`FloorForm`) —
+# DeepSeek-V3 on H100 with every layout: 9.0 MB, DeepSeek-V4-Flash: 30.7 MB;
+# all 63 models on H100: 357 MB (measured 2026-11-10) — one per model per
+# GPU view (6 GPUs × every model, ~2.3 GB of JSON). Each point also has a
+# step at every speculative K, counted two ways (the verify alone; with the
+# draft): those are kept apart, one part per K and count
+# (`gallery_frontier._splitSteps`), so plain decode's view parses plain
+# decode's steps alone and a K view one part beside them. A part is about
+# the size of the plain steps (Kimi-K3, one layout on H100: plain 672 KB,
+# each K's verify-alone part 665–677 KB; measured 2026-12-02), so a K view
+# parses about twice what plain decode's does. It is kept on disk and in
+# the remote tier only (`_FRONTIER`): no process holds an entry in memory. On
 # disk an entry is gzip level 1 (`DiskBackend(compress=True)`, declared on
-# the artifact's tier): DeepSeek-V3 1.6 MB, V4-Flash 5.3 MB, the six GPUs'
-# set ~0.4 GB inside this tier's share; reading V4-Flash's costs 0.69 s
+# the artifact's tier): DeepSeek-V3 1.6 MB, V4-Flash 5.3 MB, ~0.4 GB inside
+# this tier's share for the six cards the picker offered when that was
+# measured. An entry is per model and CARD, so each card the picker gains
+# adds its own, even where it only restamps a kept walk — and not a flat
+# share each: a card's entry carries one point per layout, and the
+# tensor-parallel span a layout may take is the card's NODE width
+# (`parallel_sweep.frontier_layouts`), so a 72-wide GB200 or GB300 entry
+# holds more layouts than an 8-wide B200 or B300 one. Reading V4-Flash's costs 0.69 s
 # against 0.61 s plain, writing it 0.19 s more. The remote tier keeps the
 # JSON (jsonb), so an entry above its 8 MiB limit stays local.
 # What a page reads is a view's drawing — the frontier points under its
@@ -127,10 +139,14 @@ _GALLERY = KeyedCache(
 # warm process — so a container holds (workers + 1) × the budget × ~4 (a
 # value's Python objects over its JSON, measured 4.0 on a frontier entry):
 # on the 6 GiB VM's 2 workers, 3 × 8 MiB × 4 ≈ 0.1 GiB beside the cells
-# cache (fly.toml). Drawing a view not yet kept parses the entry's first
+# cache (fly.toml). Drawing a view not yet kept parses the entry's plain
 # part (DeepSeek-V3: 9.7 MB of JSON, 0.2 s; Kimi-K3: 24 MB, ~0.13 GiB of
-# objects), and a Kernel Bench snapshot not yet folded parses the measures
-# once per model and GPU view (Kimi-K3: 126 MB, ~0.5 GiB of objects). Each
+# objects) and, at K, that K's part (about as much again: Kimi-K3 ~0.26 GiB
+# in all), and a Kernel Bench snapshot not yet folded parses the measures
+# once per model and GPU view (Kimi-K3: 126 MB, ~0.5 GiB of objects). A
+# fold reads plain decode's pool records alone, or at K the one view's
+# measure-table records (`sol_law.splitMeasureViews`), never every K's
+# (Kimi-K3, one layout: 175 KB a K view against plain decode's 165 KB). Each
 # is one compute job's transient, inside the ~0.85 GiB fly.toml already
 # allows a worker's job while it runs; a worker runs one job at a time.
 FRONTIER_VIEW_MEMORY_BYTES = 8 << 20
@@ -215,6 +231,11 @@ def _model_facts_into(
         raise ValueError(f"config unavailable for {model_id}")
     if resolved is None:
         return
+    # What this model IS, as one digest: equal digests are one architecture
+    # at one set of sizes, so they answer alike wherever the answer reads
+    # the model alone. The page checks one of each by default instead of
+    # drawing `DeepSeek-R1`, `V3` and `V3.1` three times over one curve.
+    entry["arch_identity"] = arch_dims_fingerprint(resolved)
     entry["attention_families"] = _attention_families(resolved)
     # --- main params (aux groups like MTP excluded, matching the
     # convention analyzer._analyze_from_spec uses for the dashboard) ---
@@ -228,9 +249,6 @@ def _model_facts_into(
     main = analysis.main_total()
     entry["total_params"] = int(main.params)
     entry["active_params"] = int(main.active_params)
-    # MoE = the graph declares a dispatch zone (tokens routed to
-    # experts) — the fact, not the active/total ratio it implies.
-    entry["is_moe"] = analysis.program.has_dispatch_zone
 
     # Per-request KV cache (total) at each context length, under each
     # leaderboard precision — architecture × context × cache format only,
@@ -259,6 +277,10 @@ def _empty_facts(model_id: str) -> Dict[str, Any]:
         # Attention display labels (MLA / DSA / KDA / GQA / ...). A hybrid
         # model can have several; empty until a spec resolves.
         "attention_families": [],
+        # `arch_dims_fingerprint` — one architecture at one set of sizes,
+        # as one digest. Models that share it answer alike wherever the
+        # answer reads the model alone; None until a spec resolves.
+        "arch_identity": None,
         "total_params": None,
         "active_params": None,
         # By leaderboard precision (`KV_PRECISIONS`), then context: the
@@ -271,8 +293,6 @@ def _empty_facts(model_id: str) -> Dict[str, Any]:
         # By leaderboard precision: the element dtypes the cache is stored
         # in at the longest context, most bytes first.
         "kv_dtypes": {},
-        # Sparse-activation (MoE) vs dense — drives the model-type filter.
-        "is_moe": None,
         # Per-checkpoint release date ("YYYY-MM-DD" from the repo's initial
         # public commit), stored in the snapshot JSON. None when undated —
         # timeline omits those.

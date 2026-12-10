@@ -25,8 +25,10 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.arch.eval.domain import Answers
 from backend.arch.eval.launch import FusedNode
-from backend.inference.framework_bindings import (ServingDeployment,
+from backend.inference.framework_bindings import (CardEnvironment,
+                                                  ServingDeployment,
                                                   get_binding)
 from backend.inference.gpu_specs import get_gpu
 from backend.inference.parallel_config import ParallelConfig
@@ -34,6 +36,8 @@ from backend.inference.pipeline import analyze
 from tests.snapshots import resolve_snapshot, snapshot_config
 
 BATCH = 8
+#: The card every build here runs on.
+H100 = CardEnvironment.of(get_gpu("H100-SXM"))
 
 
 def _config(model: str) -> Dict[str, Any]:
@@ -51,7 +55,7 @@ def _rows(model: str, framework: str, *, parallel: Optional[dict] = None,
         parallel=(ParallelConfig.from_dict(parallel) if parallel
                   else ParallelConfig()),
         framework_binding=get_binding(framework).deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="bf16")),
+            ServingDeployment.at(activation_dtype="bf16")),
         batch_size=BATCH, gpu=gpu, phase="decode",
         avg_input_tokens=1024, avg_output_tokens=64, breakdown=False,
         peak_flops_per_sec=gpu.bf16_tflops * 1e12,
@@ -208,8 +212,8 @@ def _two_template_step() -> Tuple[Any, Any]:
                              output_tokens=8).analysis
     served = rewrite_serving_graph(
         analysis, framework_binding=get_binding("vllm").deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM",
-                                 activation_dtype="bf16")))
+            ServingDeployment.at(activation_dtype="bf16")),
+        answers=Answers(H100))
     return analysis, served
 
 
@@ -330,7 +334,7 @@ def test_a_seam_moves_no_weight_read() -> None:
         batch=1, input_tokens=256)
     framework = Framework.of(
         get_binding("vllm").deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="bf16")), FUSION_SCHEMES)
+            activation_dtype="bf16")), FUSION_SCHEMES, H100)
     naive = shared_walk(deployment)
     fused = shared_walk(deployment.fused(framework))
     assert any(isinstance(node, FusedNode) and node.previous_iteration
@@ -359,8 +363,9 @@ def _no_seam_launch_takes_a_run_its_own_layer_reads(
         if parallel else ParallelConfig(), phase="prefill", batch=1,
         input_tokens=512, output_tokens=8)
     binding = get_binding("vllm").deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="bf16"))
-    served = rewrite_serving_graph(step.analysis, framework_binding=binding)
+        activation_dtype="bf16"))
+    served = rewrite_serving_graph(step.analysis, framework_binding=binding,
+                                   answers=Answers(H100))
     program, rewrite = served.program, served.rewrite
     taken = {}
     for launch in program.nodes():
@@ -381,7 +386,7 @@ def _no_seam_launch_takes_a_run_its_own_layer_reads(
                 assert reader.uid == launch.uid, (
                     reader.display_path, run.written, launch.display_path)
     # And the liveness of every layer closes.
-    activation_peak_at(step, framework_binding=binding)
+    activation_peak_at(step, card=H100, framework_binding=binding)
 
 
 def test_a_walked_reader_in_its_own_layer_keeps_its_run() -> None:
@@ -419,13 +424,14 @@ def test_a_reader_in_some_layers_keeps_only_their_seams(monkeypatch) -> None:
     n_layers = _config(model)["num_hidden_layers"]
     taps = {2, n_layers // 2, n_layers - 3}
     binding = get_binding("vllm").deployed(ServingDeployment.at(
-        gpu_sku="H100-SXM", activation_dtype="bf16"))
+        activation_dtype="bf16"))
 
     def served():
         step = evaluate_step(resolve_snapshot(model), ParallelConfig(),
                              phase="decode", batch=2, input_tokens=64,
                              output_tokens=8)
-        out = rewrite_serving_graph(step.analysis, framework_binding=binding)
+        out = rewrite_serving_graph(step.analysis, framework_binding=binding,
+                                    answers=Answers(H100))
         (launch,) = [node for node in out.program.nodes()
                      if isinstance(node, FusedNode)
                      and node.previous_iteration

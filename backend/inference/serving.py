@@ -9,6 +9,8 @@ reading at a point and the roofline rows are `pipeline`'s.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+
+import sympy as sp
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
 
 from backend.arch.eval import cache as cache_mod
@@ -25,6 +27,7 @@ from backend.arch.eval.fusion import (
     rebase_shapes,
     union_consts,
 )
+from backend.arch.eval.domain import Answers, pinned_domain
 from backend.arch.eval.layer import Layer, Rewrite
 from backend.arch.eval.access import LeafAccess, routed_launches
 from backend.arch.eval.values import Cost, Shape
@@ -33,7 +36,7 @@ from backend.arch.layout.physical_cost import PhysicalProjection
 from backend.arch.layout.stages import StagePlacement
 from backend.arch.spec_tree import SpecIRTree
 
-from .framework_bindings import FrameworkBinding
+from .framework_bindings import UNKNOWN_CARD, CardEnvironment, FrameworkBinding
 from .fusion_plans import FUSION_SCHEMES
 from .materialize_cast import (CastGraft, cast_facts, exchange_widths,
                               materialize_casts)
@@ -67,6 +70,7 @@ def rewrite_serving_graph(
     stage: Any = None,
     timing_scope: Optional[FrozenSet[str]] = None,
     local_shapes: Any = None,
+    answers: Optional[Answers] = None,
 ) -> ServingRewrite:
     """`analysis → materialize_comm → materialize_casts → Framework.rewrite`.
 
@@ -77,7 +81,9 @@ def rewrite_serving_graph(
     `local_shapes` is the walk's per-rank kernel shape layer
     (`physical_kernel_shapes`), read by fusion where a launch takes in a
     cast across views (`fusion.ViewChains`): a scale group is the rank's.
-    Derived here when the caller holds none.
+    Derived here when the caller holds none. `answers` is the build's
+    recording answerer over its card (none: the unknown card, on which no
+    card-gated entry fires; the binding carries no card).
     """
     from backend.arch.layout.materializer import materialize_comm_tree
 
@@ -97,10 +103,11 @@ def rewrite_serving_graph(
         program, rewrite = pre_program, Rewrite()
     else:
         program, rewrite = Framework.of(
-            framework_binding, FUSION_SCHEMES).rewrite(
+            framework_binding, FUSION_SCHEMES,
+            UNKNOWN_CARD if answers is None else answers.env).rewrite(
                 pre_program, analysis,
                 (physical_kernel_shapes(analysis) if local_shapes is None
-                 else local_shapes), casts.rewrite)
+                 else local_shapes), casts.rewrite, answers)
     # What a cast on a model input reads is its first reader's input
     # (`CastGraft.rewrite`), across fusion as before it.
     rewrite = casts.rewrite.then(rewrite)
@@ -225,6 +232,11 @@ class ServingLayers:
     rewrite: Rewrite
     fusion_matches: Tuple[Mapping[str, Any], ...]
     post_tree: Any
+    #: The counts the walk took as numbers, by symbol name (`Cell.pins`).
+    pins: Mapping[str, Any]
+    #: The card the build asked (`CardEnvironment`): a point is read with
+    #: it beside its counts (`admit`).
+    card: Mapping[str, Any]
     pre_cost: Layer[Cost]
     cost: Layer[Cost]
     pre_full_cost: Layer[Cost]
@@ -292,11 +304,20 @@ class ServingLayers:
     written: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
     pre_written: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
 
-    def at(self, point: Point) -> "LayersAt":
-        """The layers read at `point`, which the walk — and every condition
-        a reader of it recorded — must admit: each layer as a reader asks
-        for it (`LayersAt`)."""
+    def admit(self, point: Point) -> None:
+        """Refuse `point` where these layers do not answer it: the walk's
+        formulas' conditions (`Analysis.admit`) and where its dispatch is
+        right (`WalkDomain.admit`, `AnotherWalk`); a count the point leaves
+        unset is read at the number the walk pinned it to, and the card at
+        the card it was built on. An anchor (`Point.anchor`) still meets the
+        formulas' conditions."""
         self.analysis.admit(point.counts)
+        point.admit_in(self.rewrite.domain.restrict(self.card), self.pins)
+
+    def at(self, point: Point) -> "LayersAt":
+        """The layers read at `point` (`admit`): each layer as a reader asks
+        for it (`LayersAt`)."""
+        self.admit(point)
         return LayersAt(self, point)
 
 
@@ -330,13 +351,23 @@ _UNREAD = object()
 def build_serving_layers(cell: Any, *,
                           framework_binding: Optional[FrameworkBinding],
                           stage: Optional[int],
-                          timed: FrozenSet[str]) -> ServingLayers:
+                          timed: FrozenSet[str],
+                          card: CardEnvironment) -> ServingLayers:
     """A cell's serving layers for one reader configuration
-    (`Cell.serving`), off its walk, its per-rank projections
-    (`Cell.physical`) and into its book of laws (`Cell.laws`). The readers
-    run under the walk's conditions (`Analysis.assumed`): a condition one of
-    them states on the point joins the ones the point is checked against."""
+    (`Cell.serving`) on the card `card`, off its walk, its per-rank
+    projections (`Cell.physical`) and into its book of laws (`Cell.laws`).
+    The readers run under the walk's conditions (`Analysis.assumed`): a
+    condition one of them states on the point joins the ones the point is
+    checked against.
+
+    Every card fact the build reads — a fusion entry's card keys, a
+    launch's, a required edge's, the peak columns a matmul's families need
+    — is asked through one recording answerer over `card`
+    (`domain.Answers`), and the build's domain is every decision it took
+    (`rewrite.domain`): where another card answers them alike, it reads
+    this build (`Cell.serving`)."""
     analysis = cell.built_walk()
+    answers = Answers(card)
     launches = (framework_binding.precision_launches_for()
                 if framework_binding is not None else ())
     unavailable_launches = (
@@ -348,7 +379,8 @@ def build_serving_layers(cell: Any, *,
     # Resolved here with the launches, and before them in `edge_dtype`'s
     # order, because an edge is what a launch's operand arrives as.
     required = (framework_binding.edge_dtypes_for(
-        analysis.program, analysis) if framework_binding is not None else ())
+        analysis.program, analysis, answers)
+        if framework_binding is not None else ())
     # One condition, read twice: a launch resolution happens when the
     # framework took one, or when a candidate it declares went unavailable on
     # a card whose capability table participates (an audit gap, never a
@@ -356,22 +388,27 @@ def build_serving_layers(cell: Any, *,
     # drift apart: with `required` alone pushing the gate open, a second
     # spelling here resolved launches for a cardless walk and invented
     # selector gaps nothing had answered.
+    if not card.known:
+        # No card was described: a launch its card keys gate is no
+        # candidate here (nothing could answer them), and nothing asks.
+        launches = tuple(launch for launch in launches
+                         if launch.card is sp.true)
     apply_launches = bool(launches) or bool(
-        unavailable_launches and framework_binding.deployment.peak_families)
-    if apply_launches or required:
-        # The binding has already answered each launch's `when:` for this
-        # deployment. Materialize the ordered candidates before access reads
-        # matmul dtypes: the walk's scheme says what a checkpoint allows,
-        # while the card's peak columns and this list say what the selected
-        # launch feeds to hardware.
-        precision = analysis.resolved_precision
-        if apply_launches:
-            precision = precision.with_launches(
-                launches,
-                peak_families=framework_binding.deployment.peak_families,
-                unavailable_launches=unavailable_launches)
-        if required:
-            precision = precision.with_required_edge_dtypes(required)
+        unavailable_launches and card.known)
+    # The binding has answered each launch's deployment keys. Materialize
+    # the ordered candidates before access reads matmul dtypes: the walk's
+    # scheme says what a checkpoint allows, while the card (asked through
+    # the answerer) and this list say what the selected launch feeds to
+    # hardware, and what each matmul runs at there (`runs_at`). A build on
+    # no card asks none.
+    precision = analysis.resolved_precision.on_card(
+        answers if card.known else None)
+    if apply_launches:
+        precision = precision.with_launches(
+            launches, unavailable_launches=unavailable_launches)
+    if required:
+        precision = precision.with_required_edge_dtypes(required)
+    if card.known or apply_launches or required:
         analysis = replace(analysis, precision=precision)
         projection = PhysicalProjection(analysis)
     else:
@@ -410,6 +447,7 @@ def build_serving_layers(cell: Any, *,
             stage=view,
             timing_scope=timed,
             local_shapes=local_shapes,
+            answers=answers,
         )
         materialized = serving.materialized
         casts = serving.casts
@@ -670,11 +708,19 @@ def build_serving_layers(cell: Any, *,
     pre_flops_bindings = _on_program(
         cost_plan.flops_bindings, pre_program,
         None if cast_layers is None else cast_layers.flops_bindings)
+    # Where the build is right (`WalkDomain`): every decision it took off
+    # what it did not fix — the card, asked through its answerer, and the
+    # extents the walk left laws — and the counts its walk took as numbers
+    # (a pinned count read at another number is another walk). Stated once
+    # every layer is built: no card is asked after this.
+    rewrite = replace(rewrite, domain=rewrite.domain.meet(
+        answers.close()).meet(pinned_domain(cell.pins)))
     return ServingLayers(
         analysis=analysis, pre_tree=pre_tree, materialized=materialized,
         pre_program=pre_program, program=program, rewrite=rewrite,
         fusion_matches=matches,
         post_tree=materialize_tree(pre_program, program, rewrite),
+        pins=dict(cell.pins), card=card,
         pre_cost=pre_cost, cost=cost, pre_full_cost=pre_full_cost,
         full_cost=full_cost, replica_cost=replica_cost,
         pre_shapes=pre_shapes, shapes=shapes,

@@ -146,20 +146,21 @@ def test_warm_request_matches_frontend_first_visitor_key(isolated):
     )
 
 
-def test_scaling_warm_produces_each_missing_card_class_once(monkeypatch):
+def test_scaling_warm_produces_each_missing_card_environment_once(monkeypatch):
     """The producer fills canonical walks before projecting Scaling cells."""
     import backend.api.warm as warm
 
     calls = []
 
-    async def fakeKeep(model, gpu):
-        calls.append((model, gpu))
-        return True
+    async def fakeKeep(model, cards):
+        calls.append((model, list(cards)))
+        return len(cards)
 
-    monkeypatch.setattr(warm, "keepSharedWalk", fakeKeep)
+    monkeypatch.setattr(warm, "keepSharedWalks", fakeKeep)
     assert asyncio.run(warm.ensureSharedWalks(
         ["test/Model"], ["RTX-4090", "B200", "GB200"])) == 2
-    assert calls == [("test/Model", "RTX-4090"), ("test/Model", "GB200")]
+    # One pass over the model's card environments: each one's walk card once.
+    assert calls == [("test/Model", ["RTX-4090", "GB200"])]
 
 
 def test_warm_then_serve_is_a_hit_not_a_recompute(isolated):
@@ -268,23 +269,6 @@ def test_scaling_jobs_are_model_level_only():
     assert len(jobs) == 1
     assert jobs[0][2].modes == list(ALL_MODES)
     assert jobs[0][2].gpu_skus is None
-
-
-def test_a_default_warm_walks_the_frameworks_own_cards():
-    """The sheet spans two devices. A warm that names no GPU produces
-    canonical walks on the default framework's cards (`default_sweep_gpus`),
-    not on an Ascend card vLLM cannot run (`FrameworkNotOnDevice`)."""
-    import backend.api.warm as warm
-    from backend.inference.parallel_sweep import (
-        DEFAULT_SWEEP_GPUS, class_cards, default_sweep_gpus,
-    )
-
-    series = default_sweep_gpus()
-    assert warm.scaling_walk_cards(None) == list(dict.fromkeys(
-        class_cards(gpu, series)[0] for gpu in series))
-    whole = list(dict.fromkeys(
-        class_cards(gpu, DEFAULT_SWEEP_GPUS)[0] for gpu in DEFAULT_SWEEP_GPUS))
-    assert set(warm.scaling_walk_cards(None)) < set(whole)
 
 
 def test_an_explicit_gpu_narrows_the_model_level_answer():

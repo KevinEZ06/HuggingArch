@@ -38,7 +38,7 @@ def _analyze(model_name: str, parallel: ParallelConfig, *,
         framework_binding=fb,
         batch_size=1,
         avg_input_tokens=64, avg_output_tokens=0,
-        breakdown=True,
+        breakdown=True, gpu=None,
     )
 
 
@@ -540,7 +540,7 @@ class TestCpAttentionShardMatchesCommScheme(unittest.TestCase):
             resolved_spec=resolved,
             parallel=ParallelConfig(cp=cp, cp_scheme=scheme, dcp=dcp),
             batch_size=1,
-            phase=phase, avg_input_tokens=64, avg_output_tokens=0, breakdown=True)
+            phase=phase, avg_input_tokens=64, avg_output_tokens=0, breakdown=True, gpu=None)
         for node in res.program.nodes():
             shape = res.shapes.values.get(node.uid)
             inputs = [_axes(dims) for dims in shape.ins] if shape else []

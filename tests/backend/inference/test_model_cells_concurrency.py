@@ -7,6 +7,7 @@ import threading
 import time
 
 from backend.inference import capacity
+from backend.inference.framework_bindings import UNKNOWN_CARD
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference import walk_registry
 from tests.snapshots import resolve_snapshot
@@ -67,17 +68,17 @@ def test_one_cell_builds_a_serving_reading_once_for_two_threads(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     builds = []
 
-    def build(cell, *, framework_binding, stage, timed):
+    def build(cell, *, framework_binding, stage, timed, card):
         builds.append(threading.get_ident())
         entered.set()
         assert release.wait(30)
-        return object()
+        return _layers(card)
 
     monkeypatch.setattr(step_eval, "build_serving_layers", build)
     got = {}
 
     def ask(name):
-        got[name] = cell.serving(None, None, frozenset({"lm"}))
+        got[name] = cell.serving(None, None, frozenset({"lm"}), UNKNOWN_CARD)
 
     first = threading.Thread(target=ask, args=("first",))
     first.start()
@@ -108,9 +109,9 @@ def test_a_cell_reading_is_the_one_its_key_builds(monkeypatch):
 
     built = []
 
-    def build(cell, *, framework_binding, stage, timed):
+    def build(cell, *, framework_binding, stage, timed, card):
         built.append((framework_binding, stage, timed))
-        return object()
+        return _layers(card)
 
     folded = []
 
@@ -125,10 +126,25 @@ def test_a_cell_reading_is_the_one_its_key_builds(monkeypatch):
         assert not any(name.startswith("build")
                        for name in inspect.signature(method).parameters)
     with pytest.raises(TypeError):
-        cell.serving(None, None, frozenset({"lm"}), lambda *a, **k: object())
+        cell.serving(None, None, frozenset({"lm"}), UNKNOWN_CARD,
+                     builder=lambda *a, **k: object())
     lm, mtp = frozenset({"lm"}), frozenset({"lm", "mtp"})
-    assert cell.serving(None, None, lm) is cell.serving(None, None, lm)
-    assert cell.serving(None, None, lm) is not cell.serving(None, None, mtp)
+    nowhere = UNKNOWN_CARD
+    assert (cell.serving(None, None, lm, nowhere)
+            is cell.serving(None, None, lm, nowhere))
+    assert (cell.serving(None, None, lm, nowhere)
+            is not cell.serving(None, None, mtp, nowhere))
     assert built == [(None, None, lm), (None, None, mtp)]
-    cell.liveness(None, mtp)
-    assert folded == [cell.serving(None, None, mtp)]
+    cell.liveness(None, mtp, nowhere)
+    assert folded == [cell.serving(None, None, mtp, nowhere)]
+
+
+def _layers(card):
+    """A stand-in for the serving layers a build returns: what the cell
+    reads of one to keep it — the decisions it took, none here, and the
+    card it was built on."""
+    from types import SimpleNamespace
+
+    from backend.arch.eval.domain import EVERYWHERE
+    return SimpleNamespace(rewrite=SimpleNamespace(domain=EVERYWHERE),
+                           card=card)

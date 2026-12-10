@@ -54,14 +54,14 @@ def _walk(model: str, framework: str = "vllm"):
     # Not a fixture: a failing test's traceback prints its arguments, and
     # rendering a whole walk outlives any timeout.
     #
-    # The binding is DEPLOYED, as serving deploys it: the kernels a
-    # framework runs only on some cards or some activation dtypes
-    # (`when:`) are answered for this deployment, so the plans that bear on
-    # a promoted product — Hy4's iHC post — are the ones a served step
-    # runs. An undeployed binding silently drops every conditioned plan.
+    # The binding is DEPLOYED, as serving deploys it, and read on its card
+    # (`gpu=`): the kernels a framework runs only on some cards or some
+    # activation dtypes (`when:`) are answered for this deployment, so the
+    # plans that bear on a promoted product — Hy4's iHC post — are the ones
+    # a served step runs. An undeployed binding, or one read on no card,
+    # silently drops every conditioned plan.
     resolved = resolve_snapshot(model)
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        gpu_sku=GPU,
         activation_dtype=ResolvedPrecision(
             AS_SHIPPED, Program.of(resolved)).model_dtype))
     return analyze(resolved, parallel=config_for_degree("tp_tp", 1),

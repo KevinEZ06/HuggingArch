@@ -24,12 +24,11 @@ invalidation pass runs.
 The code a value was computed by is the value's own: every entry is stored
 with the id of its trace (`backend.code_trace.provider`), the trace body
 once beside it (`TRACES`, and the remote tier for a shareable entry). A read
-returns a value only while the code this process runs still satisfies its
-trace, and hands the trace to every recording open around the read — a hit
-names the code it did not run. A stale entry reads as a miss, and the
-recomputed value overwrites it. Under `GlobalHash` the trace is the code
-hash the key already carries, so every stored entry is valid. Stdlib only
-(and `backend.code_trace`, which is).
+returns a value only while its trace matches this process's global engine
+hash. A stale entry reads as a miss, and the recomputed value overwrites it.
+Under `GlobalHash` the trace is the code hash the key already carries, so
+every stored entry of the current engine is valid. Stdlib only (and
+`backend.code_trace`, which is).
 """
 
 from __future__ import annotations
@@ -49,7 +48,7 @@ import sys
 import threading
 import types
 import zlib
-from typing import Any, Callable, FrozenSet, Optional, Tuple
+from typing import Any, Callable, FrozenSet, List, Optional, Tuple
 
 from backend.code_trace.provider import TRACES, Trace, provider, recording
 
@@ -99,6 +98,11 @@ class MemoryBackend:
         self._size_of = size_of or _json_size_of
         self._store: "collections.OrderedDict[str, Any]" = collections.OrderedDict()
         self._sizes: dict[str, int] = {}
+        #: Keys whose value grew since it was measured (`resize`), their
+        #: stored size now a floor rather than the truth. Measured at the
+        #: next decision this tier makes (`_measure_grown`, under `put`),
+        #: never on the growth itself.
+        self._grown: set[str] = set()
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -113,6 +117,7 @@ class MemoryBackend:
         size = 0
         if self._max_bytes is not None:
             size = int(nbytes) if nbytes is not None else self._size_of(value)
+        self._measure_grown()
         with self._lock:
             self._drop(key)
             if self._max_bytes is not None and size > self._max_bytes:
@@ -133,10 +138,33 @@ class MemoryBackend:
         walk lazily). Its owner re-accounts it when a reader has finished
         building; if it no longer fits, it is evicted while the caller keeps
         the reference it already holds.
+
+        Measuring a working value means walking its object graph
+        (`deep_size_of`), which for a walk family is a fifth of the time the
+        walk itself took (measured 2026-12-04: 8.11s a layout with every
+        growth measured, 6.48s with none). The size is read for one
+        question — must something be evicted — so growth without a size is
+        remembered (`_grown`) and measured at the next decision rather than
+        where it happened, and a caller that grows a value four times pays
+        one measurement. A caller that states `nbytes` is measuring nothing
+        and is accounted here, as before.
+
+        What this tier then guarantees is bounded as of its last `put`: it
+        was within budget when it last decided what to hold, and growth
+        since is uncounted until the next one. A warm worker puts once per
+        layout, so the window is one layout; a long-lived server puts least
+        often of all, and its uncounted growth is the gap to watch if this
+        budget is ever the thing that failed.
         """
         if self._max_bytes is None:
             return key in self._store
-        size = int(nbytes) if nbytes is not None else self._size_of(value)
+        if nbytes is None:
+            with self._lock:
+                if key not in self._store:
+                    return False
+                self._grown.add(key)
+                return True
+        size = int(nbytes)
         with self._lock:
             if key not in self._store:
                 return False
@@ -154,15 +182,44 @@ class MemoryBackend:
                     return False
             return True
 
+    def _measure_grown(self) -> None:
+        """Account every value that grew since it was measured (`_grown`),
+        then evict down to the budget. Runs where this tier decides what it
+        holds, so no decision reads a stale size; the measurement itself is
+        outside the lock, as `put`'s is, because it walks an object graph."""
+        while True:
+            with self._lock:
+                key = next(iter(self._grown), None)
+                if key is None:
+                    return
+                self._grown.discard(key)
+                value = self._store.get(key)
+            if value is None:
+                continue
+            size = self._size_of(value)
+            with self._lock:
+                if key not in self._store:
+                    continue
+                if size > self._max_bytes:
+                    self._drop(key)
+                    continue
+                self._bytes += size - self._sizes[key]
+                self._sizes[key] = size
+                while len(self._store) > self._max or (
+                        self._bytes > self._max_bytes):
+                    self._drop(next(iter(self._store)))
+
     def _drop(self, key: str) -> None:
         if key in self._store:
             del self._store[key]
             self._bytes -= self._sizes.pop(key)
+            self._grown.discard(key)
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
             self._sizes.clear()
+            self._grown.clear()
             self._bytes = 0
 
 
@@ -234,6 +291,43 @@ def _deep_walk(value: Any, ignore: FrozenSet[int]) -> Tuple[int, set[int]]:
             else:
                 stack.extend(gc.get_referents(obj))
     return total, seen
+
+
+#: The derivation registries a worker's job fills: each is state about the
+#: MODEL the job ran, so the next job's model has no use for it, and kept it
+#: is the several-GB growth that OOMs a 12-worker warm. A registry declares
+#: itself here where it is defined (`per_job`), and the warm's between-jobs
+#: hook drops all of them (`api.offload.clear_offline_worker_caches`) — one
+#: declaration per registry, rather than a list of names in the hook that a
+#: new registry is missed from (`capacity._KEPT_OVERLAYS` held 64 overlay
+#: walks of ~28MB each, 1.8GB a worker, for exactly that reason).
+_PER_JOB: List[Callable[[], Any]] = []
+
+
+def per_job(clear: Callable[[], Any]) -> Callable[[], Any]:
+    """Declare `clear` as the way to drop one per-job derivation registry
+    (`_PER_JOB`); returns it, so a definition can wrap its own `clear`.
+
+    Declared where the registry is defined, so the declaration runs when
+    the module is imported — and a module this process never imported holds
+    no bytes of its own to drop. The hook therefore needs no import of its
+    own; adding one would put the list of names back in the hook. `clear`
+    must drop only what THIS PROCESS holds (`KeyedCache.clear_local`), never
+    a tier other processes read."""
+    _PER_JOB.append(clear)
+    return clear
+
+
+def clears_per_job() -> Tuple[Callable[[], Any], ...]:
+    """Every registered registry's clear, for a caller that drops them all
+    (the warm) or asserts the set (the gate)."""
+    return tuple(_PER_JOB)
+
+
+def clear_per_job() -> None:
+    """Drop every per-job derivation registry (`per_job`)."""
+    for clear in _PER_JOB:
+        clear()
 
 
 _SIZE_UNITS = {"": 1, "b": 1, "k": 1 << 10, "kib": 1 << 10, "kb": 1 << 10,
@@ -598,20 +692,9 @@ class KeyedCache:
         remote_if: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         """Store `value`, computed by the code `trace` names — by default
-        what the computation open around this call (`code_trace.provider.
-        recording`) has run so far. With no computation open there is no
-        telling what computed the value, and it is not stored."""
+        this process's global engine trace."""
         if trace is None:
-            p = provider()
-            trace = p.snapshot()
-            if trace is None:
-                message = (f"cache {self.name}: {key} put outside any "
-                           f"recorded computation (code_trace.provider."
-                           f"recording); nothing says what computed it")
-                if p.strict:
-                    raise RuntimeError(message)
-                _log.warning("%s; not stored", message)
-                return
+            trace = provider().trace()
         self._store(key, value, trace, remote_ok, remote_if)
 
     def resize(self, key: str, value: Any) -> bool:
@@ -648,10 +731,8 @@ class KeyedCache:
         if not (isinstance(stored, dict) and TRACE_FIELD in stored):
             return None
         trace = self._trace(stored[TRACE_FIELD], remote_ok)
-        p = provider()
-        if trace is None or not p.valid(trace):
+        if trace is None or not provider().valid(trace):
             return None
-        p.merge(trace)
         return stored["value"]
 
     def _trace(self, tid: str, remote_ok: bool) -> Optional[Trace]:
@@ -736,3 +817,12 @@ class KeyedCache:
         self._backend.clear()
         if self._remote is not None:
             self._remote.clear()
+
+    def clear_local(self) -> None:
+        """Drop what THIS PROCESS holds, leaving the shared tier alone: the
+        only clear a per-job registry may declare (`per_job`). `clear`
+        empties the remote tier too — every process's answers, and other
+        deployments' — which a worker finishing one model must never do.
+        `WALK_CELLS` binds no remote today, so registering `clear` was
+        right only by construction."""
+        self._backend.clear()

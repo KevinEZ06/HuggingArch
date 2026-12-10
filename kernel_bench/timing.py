@@ -11,7 +11,7 @@ answered "no GPU" and every row it produced was a CPU wall-clock number
 wearing an accelerator's SKU."""
 from __future__ import annotations
 
-from typing import Callable, List, Optional, Protocol, Tuple
+from typing import Any, Callable, List, Optional, Protocol
 
 from .device import DeviceBackend, detect_backend
 from .providers import LatencyStats
@@ -35,6 +35,45 @@ class RankGroup(Protocol):
         its last rank has."""
 
 
+class DistRankGroup:
+    """`RankGroup` over a `torch.distributed` process group, on any device.
+
+    The one implementation of the three meeting points. The CUDA group
+    (`comm._Rank`) and the external harness's ranks (`rankworker`) both
+    are one, so "a measurement's latency is the group's" is decided in
+    one place, inside the clock, before any row exists: every rank's
+    `build_row` then sees the group's samples and derives its achieved
+    columns from them. Aggregating per-rank ROWS afterwards was the second
+    producer that let a row's bandwidth and its latency disagree.
+
+    float32 on the wire: it is the one reduction type both NCCL and HCCL
+    carry for MAX without qualification, and a microsecond sample keeps
+    far more precision in it than the four decimals a row is written with.
+    """
+
+    def __init__(self, dist: Any, tensor_device: Any) -> None:
+        import torch
+        self._dist = dist
+        self._where = tensor_device
+        self._one = torch.zeros(1, dtype=torch.float32, device=tensor_device)
+
+    def _max(self, values: List[float]) -> List[float]:
+        import torch
+        t = torch.tensor([float(v) for v in values], dtype=torch.float32,
+                         device=self._where)
+        self._dist.all_reduce(t, op=self._dist.ReduceOp.MAX)
+        return [float(x) for x in t.tolist()]
+
+    def agree(self, value: float) -> float:
+        return self._max([value])[0]
+
+    def align(self) -> None:
+        self._dist.all_reduce(self._one)
+
+    def slowest(self, samples: List[float]) -> List[float]:
+        return self._max(samples)
+
+
 # Wall-clock a single (provider, shape) measurement may take. `iters` samples
 # of a microsecond kernel cost nothing, but the grid also contains cells that
 # run for seconds apiece, and 75 of those is an hour on one cell with no output
@@ -56,8 +95,6 @@ def time_callable(
     flush_l2: bool = True,
     budget_s: float = TIME_BUDGET_S,
     device: Optional[DeviceBackend] = None,
-    align: Optional[Callable[[], None]] = None,
-    agree: Optional[Callable[[int, int], Tuple[int, int]]] = None,
     group: Optional[RankGroup] = None,
 ) -> LatencyStats:
     """Time `call`, reducing per-launch samples to p50/p95/mean microseconds.
@@ -96,28 +133,30 @@ def time_callable(
     inside either window moves the difference, both ways), not only the
     launch's own tail.
 
-    `align`, when given, runs once at the start of every sample — before
-    the three windows, not inside them. A collective group uses it for
-    `dist.barrier(); device.synchronize()` so ranks do not drift from one
-    sample into the next; a single process leaves it None and the clock
-    is unchanged.
-
     `group` (an accelerator): this call is one rank of a collective, and
-    every rank of it is in this same function now. The sizing reads the
-    slowest rank's probe, each window opens after an on-device meeting
-    point, and each sample is the slowest rank's (`RankGroup`). Without it,
-    nothing changes. `agree` is the other meeting, for a harness that
-    broadcasts the sample counts rather than handing the clock a group."""
+    every rank of it is in this same function now. Every decision a rank
+    could make differently is made from the group's value (`agree`): the
+    probe that sizes the samples — so the too-slow refusal and the counts
+    are one decision, not N — the host time, and whether the sweep held.
+    Each window opens after an on-device meeting point (`align`) and each
+    sample is the slowest rank's (`slowest`), so the stats returned here,
+    and everything a row derives from them, are the group's. Without it,
+    nothing changes."""
     import torch
     dev = device if device is not None else detect_backend()
     if dev is None:
+        if group is not None:
+            # No device clock means no on-device meeting point and no
+            # slowest-rank samples: a group timed here would publish one
+            # rank's wall clock as the group's.
+            raise RuntimeError(
+                "a collective group is timed on its device's clock; this "
+                "process has no accelerator")
         import time
         for _ in range(warmup):
             call()
         us = []
         for _ in range(iters):
-            if align is not None:
-                align()
             t0 = time.perf_counter()
             call()
             us.append((time.perf_counter() - t0) * 1e6)
@@ -140,6 +179,10 @@ def time_callable(
     dev.synchronize()
     per_call = max(_time.perf_counter() - _t0, 1e-9)
     if group is not None:
+        # BEFORE the threshold below, so every rank of a group tests the
+        # same number against it: the refusal and the sample counts are
+        # then the same on every rank, and no rank leaves the others
+        # waiting at a meeting point it will never reach.
         per_call = group.agree(per_call)
 
     remaining = max(1, warmup - 2)
@@ -152,26 +195,6 @@ def time_callable(
         # Spend a fifth of what is left on warmup, the rest on samples.
         remaining = max(1, affordable // 5)
         iters = max(3, affordable - remaining)
-
-    # In a group, the counts above must be the SAME on every rank. Each
-    # decided them from its own `per_call`, and the test is a threshold --
-    # so two ranks either side of it run different numbers of samples,
-    # while `align` makes every sample a collective. Unequal counts mean
-    # the faster rank leaves the barrier the slower one is still waiting
-    # on, and the group hangs until the reaper kills it: a timeout, not an
-    # error, which is the expensive way to find out.
-    #
-    # One node hid this because sibling ranks on one card measure nearly
-    # the same `per_call`. Across a fabric the spread is an order of
-    # magnitude wider and the threshold sits inside it.
-    #
-    # So rank 0's numbers win. Not a fixed constant: a cell whose launch
-    # is genuinely slow still gets its budget cut, and the cut is simply
-    # agreed rather than computed twice. A `group` already agreed
-    # `per_call`, so the counts came out the same; this broadcast is the
-    # harness that does not hand the clock a group.
-    if agree is not None:
-        remaining, iters = agree(remaining, iters)
 
     # Host time to issue one call: how long the CPU takes to queue its
     # kernels, read off the warmup launches (no sync inside the measurement).
@@ -266,6 +289,11 @@ def time_callable(
         # Measured on a 910C, 4096^3 bf16 matmul (per_call 666 us, host 62
         # us typical): holding the queue 8x longer moved the result 0.1%.
         sweep_holds = (_sweep_gpu_s(dev, sweep) + per_call) > host_s
+        if group is not None:
+            # Each rank timed its own sweep, so each could answer this
+            # differently and the group's one row would carry whichever
+            # method rank 0 saw. Held only if it held on every rank.
+            sweep_holds = group.agree(0.0 if sweep_holds else 1.0) == 0.0
 
     def window(body, cold=True):
         start = dev.event()
@@ -293,8 +321,6 @@ def time_callable(
     # between samples lands on all of them rather than on the difference.
     samples = []
     for _ in range(iters):
-        if align is not None:
-            align()
         if sweep is None:
             samples.append((window(call),))
         else:

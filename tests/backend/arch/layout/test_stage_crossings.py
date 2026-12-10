@@ -376,7 +376,7 @@ def test_an_encoder_element_is_no_row_of_any_stage():
     def sends(stage):
         rows = pipeline.analyze(resolved, parallel=Serving(pp=32),
                                 batch_size=1, avg_input_tokens=64, avg_output_tokens=0,
-                                stage=stage, breakdown=False).per_op_timing
+                                stage=stage, breakdown=False, gpu=None).per_op_timing
         return sorted((r["source_occurrence"]["iteration"], r["cut"])
                       for r in rows if r.get("comm_op") == "send_recv")
 

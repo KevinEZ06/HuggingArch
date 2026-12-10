@@ -24,9 +24,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from backend.arch.eval.fusion import FusedProgram
 from backend.arch.eval.launch import FusedNode
+from backend.arch.eval.domain import Answers
 from backend.inference.framework_bindings import (
-    ServingDeployment, get_binding)
+    CardEnvironment, ServingDeployment, get_binding)
 from backend.inference.fusion_plans import FUSION_SCHEMES
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.parallel_config import ParallelConfig
 from tests.snapshots import resolve_snapshot
 
@@ -41,7 +43,8 @@ def _served(model: str, phase: str = "decode") -> Any:
                          output_tokens=8)
     return rewrite_serving_graph(
         step.analysis, framework_binding=get_binding("vllm").deployed(
-            ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="bf16")))
+            ServingDeployment.at(activation_dtype="bf16")),
+        answers=Answers(CardEnvironment.of(get_gpu("H100-SXM"))))
 
 
 def _launches(served: Any):

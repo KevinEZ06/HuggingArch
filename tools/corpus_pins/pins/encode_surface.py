@@ -99,6 +99,7 @@ def measure_case(resolved: Any, degree: int, reference: str) -> Dict[str, Any]:
         physical_artifacts, resident_weights)
     from backend.inference.activation_peak import activation_peak_at
     from backend.inference.encode_phase import EncoderOutputCache
+    from backend.inference.framework_bindings import UNKNOWN_CARD
     from backend.inference.step_eval import evaluate_encode
     program = Program.of(resolved)
     media = reference_media(program, reference)
@@ -128,10 +129,19 @@ def measure_case(resolved: Any, degree: int, reference: str) -> Dict[str, Any]:
             # The encode step's own activation peak, read where the serving
             # path reads it (`activation_peak_at` of the step
             # `encode_phase.plan` bills this encoder by), with no framework
-            # fusion and no framework overhead.
+            # fusion and no framework overhead. The card is named because
+            # the peak is a card's — the build's fusions are that card's —
+            # and this surface is the card-free one, so it names the card
+            # that gates no kernel (`UNKNOWN_CARD`), which is what pairs
+            # with the `framework_binding=None` above. Before 18fe6a034 made
+            # the argument required this call passed no card and the default
+            # was this; the pin was the one call site that commit's sweep of
+            # them missed, so every snapshot's surface raised TypeError in
+            # the nightly lane from 11-16.
             "act_peak_bytes_per_rank": int(activation_peak_at(
                 evaluate_encode(resolved, parallel, stack=stack, batch=1,
                                 media=deployment.media),
+                card=UNKNOWN_CARD,
                 overhead_bytes=0)["peak_activation_bytes_per_rank"]),
             "handoff_rows": {
                 h.name: [t.rows for t in handed[h.name]]

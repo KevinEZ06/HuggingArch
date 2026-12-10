@@ -17,15 +17,12 @@ import {
   patchRow,
   readSweepParams,
   readSweepPhase,
-  SPEC_PRESETS,
-  specDraftStyle,
   sweepRequestBodies,
   SWEEP_BATCH_GRID,
   SWEEP_MIN_ROWS,
   SWEEP_MAX_ROWS,
   SWEEP_OUTPUT_TOKENS,
   SWEEP_SEQ_LENS,
-  type SpecDraftStyle,
   type SweepCfg,
   type SweepHit,
   type SweepPhase,
@@ -38,6 +35,7 @@ import { axis, EMPTY_PARALLEL, loadFactorError, parallelOf, parseLoadFactor, use
 import { filterAndSortModels, ModelOptions, useSupportedModels } from "../supportedModels";
 import { readHash, RETIRED_PRECISION_KEYS, writeHash } from "../url";
 import { AS_SHIPPED, mergePrecisionHash, PREDATES_PROFILES_NOTICE, precisionBody, readPrecisionHash } from "../precision";
+import { SPEC_ACCEPTANCE_DEFAULT, SPEC_DRAFT_TOKENS } from "../speculative";
 import { PrecisionApplied } from "../PrecisionPresets";
 import { gpuOptionLabel, skuOf } from "../gpu";
 import { PlanCard, type Calibration, type GpuItem } from "./PlanCard";
@@ -127,18 +125,19 @@ export function Inference() {
   const [outTok, setOutTok] = useState(SWEEP_OUTPUT_TOKENS);
   const [prefixLen, setPrefixLen] = useState(0);
   const [prefillChunk, setPrefillChunk] = useState(DEFAULT_PREFILL_CHUNK_SIZE);
-  const [specMode, setSpecMode] = useState("none");
-  // Custom speculative K: drafted tokens per step (the verify covers K + 1).
-  const [specK, setSpecK] = useState(4);
-  const [specAlpha, setSpecAlpha] = useState(0.65);
+  // Speculative decoding (the one form, EAGLE's): K drafted tokens per step,
+  // verified over K + 1 positions, kept at acceptance α; the step counted as
+  // the target's verify alone, or with the draft's forwards through the
+  // model's MTP stack (`specCountDraft`). Off is plain autoregressive decode.
+  const [specOn, setSpecOn] = useState(false);
+  const [specCountDraft, setSpecCountDraft] = useState(false);
+  const [specK, setSpecK] = useState(SPEC_DRAFT_TOKENS[0]);
+  const [specAlpha, setSpecAlpha] = useState(SPEC_ACCEPTANCE_DEFAULT);
   const [includeAux, setIncludeAux] = useState(false);
   // Keep the model's lookup tables (Engram / PLE n-gram tables) in host
   // memory, as vLLM does by default; they then leave the per-GPU weights.
   const [tablesOnHost, setTablesOnHost] = useState(true);
-  // Count the speculative draft's forwards in the decode step; "" = the
-  // verify forward alone (the default).
-  const [specDraft, setSpecDraft] = useState<SpecDraftStyle | "">("");
-  // Whether this model + window + pp can count a draft, and why not — the
+  // Whether this model + K + pp has a draft to count, and why not — the
   // backend's answer (`/inference/speculative-draft`).
   const [draftAvail, setDraftAvail] = useState<{ available: boolean; reason: string | null } | null>(null);
   const [tieTp, setTieTp] = useState(true);
@@ -214,8 +213,8 @@ export function Inference() {
   const formKeyOf = (usePar: Parallel) => JSON.stringify([
     modelId.trim(), gpuSku, frac, commLatencyUs, launchFloorUs, precPreset,
     inTok, outTok, usePar, cpScheme,
-    epLoadText, prefixLen, prefillChunk, specMode, specK,
-    specAlpha, specDraft, includeAux, tablesOnHost, selectionMode,
+    epLoadText, prefixLen, prefillChunk, specOn, specK,
+    specAlpha, specCountDraft, includeAux, tablesOnHost, selectionMode,
     framework.trim(), calibrateMine, decodeOn, decodeOn ? decPar : null,
     decodeOn ? kvBw : null, mediaDraft, encodeBatch, decBatch, kvBlock,
   ]);
@@ -244,13 +243,13 @@ export function Inference() {
       tie_tp: tieTp,
       prefix_cached_tokens: prefixLen,
       prefill_chunk_size: prefillChunk,
-      speculative_mode: specMode,
+      speculative_mode: specOn ? "eagle" : "none",
       speculative_draft_tokens: specK,
       acceptance_rate: specAlpha,
-      // Dropped only once the backend has said this deployment cannot count a
-      // draft; before it answers (a shared link's first run) the request
+      // Dropped once the backend has said this deployment has no draft to
+      // count; before it answers (a shared link's first run) the request
       // carries it and the estimate gives the same refusal if there is one.
-      speculative_draft: draftAvail && !draftAvail.available ? "" : specDraft,
+      speculative_draft: specCountDraft && draftAvail?.available !== false ? "recursive" : "",
       include_aux_weights: includeAux,
       host_offload: tablesOnHost,
     };
@@ -338,8 +337,10 @@ export function Inference() {
     if (h.in_tok) setInTok(axis(Number(h.in_tok)));
     if (h.out_tok) setOutTok(Math.max(0, Number(h.out_tok) || 0));
     if (h.frac) setFrac(Number(h.frac) || 0.9);
-    if (h.comm_lat && Number.isFinite(Number(h.comm_lat))) setCommLatencyUs(Math.max(0, Number(h.comm_lat)));
-    if (h.launch_floor && Number.isFinite(Number(h.launch_floor))) setLaunchFloorUs(Math.max(0, Number(h.launch_floor)));
+    // `"0"` is a floor the link states, not an absent one: a reader who
+    // priced a frontier with no launch floor gets that same floor here.
+    if (h.comm_lat !== undefined && Number.isFinite(Number(h.comm_lat))) setCommLatencyUs(Math.max(0, Number(h.comm_lat)));
+    if (h.launch_floor !== undefined && Number.isFinite(Number(h.launch_floor))) setLaunchFloorUs(Math.max(0, Number(h.launch_floor)));
     if (h.tie_tp === "0") setTieTp(false);
     if (h.tie_tp === "1") setTieTp(true);
     if (h.cp_scheme) setCpScheme(h.cp_scheme);
@@ -349,11 +350,15 @@ export function Inference() {
       setPrefillChunk(Math.max(0, Math.round(Number(h.prefill_chunk)) || 0));
     }
     if (h.dec_batch != null && h.dec_batch !== "") setDecBatch(h.dec_batch);
-    if (h.spec_mode) setSpecMode(h.spec_mode);
-    if (h.spec_drafts) setSpecK(Math.max(0, Math.round(Number(h.spec_drafts)) || 0));
-    else if (h.spec_k) setSpecK(draftTokensFromLegacyWindow(h.spec_k) ?? 4);
-    if (h.spec_alpha) setSpecAlpha(Number(h.spec_alpha) || 0.65);
-    setSpecDraft(specDraftStyle(h.spec_draft) ?? "");
+    // Any mode but "none" is the one form (an older link's preset name too);
+    // its K and α ride beside it.
+    if (h.spec_mode) setSpecOn(h.spec_mode !== "none");
+    if (h.spec_drafts) setSpecK(Math.max(1, Math.round(Number(h.spec_drafts)) || 1));
+    else if (h.spec_k) setSpecK(Math.max(1, draftTokensFromLegacyWindow(h.spec_k) ?? SPEC_DRAFT_TOKENS[0]));
+    if (h.spec_alpha) setSpecAlpha(Number(h.spec_alpha) || SPEC_ACCEPTANCE_DEFAULT);
+    // Any draft style a link names counts the draft (the retired "parallel"
+    // too: there is one draft form).
+    setSpecCountDraft(!!h.spec_draft);
     if (h.include_aux === "1") setIncludeAux(true);
     if (h.include_aux === "0") setIncludeAux(false);
     if (h.host_tables === "1") setTablesOnHost(true);
@@ -437,17 +442,17 @@ export function Inference() {
       prefix_len: String(prefixLen),
       prefill_chunk: String(prefillChunk),
       dec_batch: decBatch,
-      spec_mode: specMode,
+      spec_mode: specOn ? "eagle" : "none",
       spec_drafts: String(specK),
       spec_alpha: String(specAlpha),
-      spec_draft: specDraft,
+      spec_draft: specCountDraft ? "recursive" : "",
       include_aux: includeAux ? "1" : "0",
       host_tables: tablesOnHost ? "1" : "0",
     }, (hash) => mergePrecisionHash(mergeSweepPhase(
       mergeSweep(hash, mode === "sweep" ? encodeSweep(rows, template) : null),
       mode === "sweep" ? icPhase : null,
     ), precPreset));
-  }, [hydrated, modelId, gpuSku, precPreset, selectionMode, framework, kvBlock, inTok, outTok, frac, commLatencyUs, launchFloorUs, tieTp, par, cpScheme, epLoadText, decodeOn, decPar, kvBw, prefixLen, prefillChunk, decBatch, specMode, specK, specAlpha, specDraft, includeAux, tablesOnHost, mode, rows, template, icPhase]);
+  }, [hydrated, modelId, gpuSku, precPreset, selectionMode, framework, kvBlock, inTok, outTok, frac, commLatencyUs, launchFloorUs, tieTp, par, cpScheme, epLoadText, decodeOn, decPar, kvBw, prefixLen, prefillChunk, decBatch, specOn, specK, specAlpha, specCountDraft, includeAux, tablesOnHost, mode, rows, template, icPhase]);
 
   useEffect(() => {
     fetchJson<GpusResponse>("/inference/gpus")
@@ -567,9 +572,8 @@ export function Inference() {
   // A reset notice is about one model under one scheme.
   useEffect(() => setCpResetNotice(null), [modelId, cpScheme]);
 
-  // The drafted tokens the request will carry, from the same body builder the
-  // estimate posts — not recomputed here.
-  const specDraftTokens = estimateCfgFields({ speculative_mode: specMode, speculative_draft_tokens: specK, acceptance_rate: specAlpha }).speculative_draft_tokens ?? 0;
+  // Asked at the K the page would send: "Draft + target" is offered only
+  // where there is a draft to count.
   useEffect(() => {
     const id = modelId.trim();
     if (!id || !isRequestableModelId(id)) {
@@ -580,7 +584,7 @@ export function Inference() {
     const timer = window.setTimeout(() => {
       fetchJson<{ available?: boolean; unavailable_reason?: string | null }>(
         `/inference/speculative-draft?model_id=${encodeURIComponent(id)}`
-          + `&speculative_draft_tokens=${encodeURIComponent(String(specDraftTokens))}`
+          + `&speculative_draft_tokens=${encodeURIComponent(String(specK))}`
           + `&pp=${encodeURIComponent(String(par.pp))}`,
         { signal: ctrl.signal },
       )
@@ -597,7 +601,7 @@ export function Inference() {
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [modelId, specDraftTokens, par.pp]);
+  }, [modelId, specK, par.pp]);
 
   const run = useCallback(async (parOverride?: Parallel) => {
     const id = modelId.trim();
@@ -712,7 +716,7 @@ export function Inference() {
       setStatus(`Failed: ${why}`);
       setStatusKind("err");
     }
-  }, [modelId, gpuSku, frac, commLatencyUs, launchFloorUs, precPreset, inTok, outTok, par, cpScheme, epLoad, epLoadErr, prefixLen, prefillChunk, decBatch, specMode, specK, specAlpha, specDraft, draftAvail, includeAux, tablesOnHost, selectionMode, framework, kvBlock, calibrateMine, loadCalibration, decodeOn, decPar, kvBw, mediaSpec, mediaDraft, encodeBatch]);
+  }, [modelId, gpuSku, frac, commLatencyUs, launchFloorUs, precPreset, inTok, outTok, par, cpScheme, epLoad, epLoadErr, prefixLen, prefillChunk, decBatch, specOn, specK, specAlpha, specCountDraft, draftAvail, includeAux, tablesOnHost, selectionMode, framework, kvBlock, calibrateMine, loadCalibration, decodeOn, decPar, kvBw, mediaSpec, mediaDraft, encodeBatch]);
 
   useEffect(() => {
     // After hydrate, and once the caller's calibration is known (signed in,
@@ -915,15 +919,10 @@ export function Inference() {
           onPrefillChunk={setPrefillChunk}
           decBatch={decBatch}
           onDecBatch={setDecBatch}
-          specMode={specMode}
-          onSpecMode={(v) => {
-            setSpecMode(v);
-            const p = SPEC_PRESETS[v];
-            if (p && v !== "custom") {
-              setSpecK(p.K);
-              setSpecAlpha(p.alpha);
-            }
-          }}
+          specOn={specOn}
+          onSpecOn={setSpecOn}
+          specCountDraft={specCountDraft}
+          onSpecCountDraft={setSpecCountDraft}
           specK={specK}
           onSpecK={setSpecK}
           specAlpha={specAlpha}
@@ -933,8 +932,6 @@ export function Inference() {
           tablesOnHost={tablesOnHost}
           onTablesOnHost={setTablesOnHost}
           lookupTableBytes={result?.data?.memory?.host_offload_bytes_per_gpu}
-          specDraft={specDraft}
-          onSpecDraft={setSpecDraft}
           draftAvailable={draftAvail?.available ?? false}
           draftUnavailableReason={draftAvail ? draftAvail.reason : "checking whether this model has a draft graph…"}
           inTok={inTok}

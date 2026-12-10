@@ -115,6 +115,13 @@ function legendOpts(names?: string[]) {
   };
 }
 
+/** An axis of the frontier chart: a scale a reader can measure a curve
+ *  against, not just two numbers at the ends. ECharts' five divisions
+ *  across a decade of throughput leave nothing to read a mid-curve point
+ *  off, so there are about ten labelled ones, each with its own line, and
+ *  an unlabelled line between them to halve the distance by eye. Labels
+ *  that would collide are dropped rather than overprinted, so a narrow
+ *  chart loses labels and keeps the grid. */
 function axis(
   type: "log" | "value",
   name: string,
@@ -127,19 +134,51 @@ function axis(
     nameLocation: "middle" as const,
     nameGap,
     ...AXIS,
+    splitNumber: 10,
+    minorTick: { show: true, splitNumber: 2, lineStyle: { color: "#e5e7eb" } },
+    minorSplitLine: { show: true, lineStyle: { color: "#f8fafc" } },
     axisLabel: {
       ...AXIS.axisLabel,
+      hideOverlap: true,
       formatter: fmt ? (v: string | number) => fmt(Number(v)) : undefined,
+    },
+  };
+}
+
+/** The line that follows the mouse down the plot, with the value it sits
+ *  on in a chip on the axis. The chart's tooltip answers for ONE point —
+ *  which curve, which layout, which batch — and that is the wrong shape
+ *  for "how do these two curves compare here": the reader is asking about
+ *  a place on the axis, not about a point. The line is that place, held
+ *  still across every curve so they can be read against each other.
+ *  It does not drag the tooltip with it (`triggerTooltip`), so hovering a
+ *  point still answers about the point. */
+function axisPointer(fmt: (n: number) => string) {
+  return {
+    show: true,
+    snap: false,
+    triggerTooltip: false,
+    lineStyle: { color: "#94a3b8", width: 1, type: "dashed" as const },
+    label: {
+      show: true,
+      formatter: (p: unknown) => fmt(Number((p as { value: number | string }).value)),
+      backgroundColor: "#475569",
+      color: "#ffffff",
+      fontSize: 10,
+      padding: [3, 5, 3, 5],
     },
   };
 }
 
 export function ScatterChart({
   title, subtitle, series, xTitle, yTitle, xLog, yLog, xFmt, yFmt, xInterval, height = 420, empty = "no points",
-  note,
+  note, controls,
 }: {
   title: string;
   subtitle?: string;
+  /** Extra header matter (how many points are plotted), right of the title.
+   *  Not part of the title, which names the image the toolbox saves. */
+  controls?: ReactNode;
   series: LineSeries[];
   xTitle: string;
   yTitle: string;
@@ -173,21 +212,32 @@ export function ScatterChart({
     const id = requestAnimationFrame(() => chartRef.current?.resize());
     return () => cancelAnimationFrame(id);
   }, [layoutKey]);
+  const head = (
+    <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1">
+      <h2 className="text-base font-semibold text-gray-800">{title}</h2>
+      {controls}
+    </div>
+  );
   if (!pts.length) {
     return (
       <section className="card p-5 mb-6">
-        <h2 className="text-base font-semibold text-gray-800 mb-1">{title}</h2>
+        {head}
         {subtitle ? <p className="text-xs text-gray-400 mb-3">{subtitle}</p> : null}
         <div className="text-xs text-gray-400 py-10 text-center">{empty}</div>
         {note}
       </section>
     );
   }
-  const grid = { left: 72, right: 24, top: 36, bottom: 96 };
+  // The legend sits under the x-axis name and wraps: every row past the
+  // first is height the plot gives up, or the legend climbs over the axis.
+  const legendH = legendRows(series.map((s) => s.label), width,
+    { iconPx: 10, gapPx: 10, charPx: 6 }) * 16;
+  const chartH = height + Math.max(0, legendH - 16);
+  const grid = { left: 72, right: 24, top: 36, bottom: 80 + legendH };
   // Labels stay inside the plot: one at the right edge goes to the left of
   // its bubble rather than off the card.
   const scatterLayout = makeScatterLabelLayout({
-    top: grid.top, bottom: height - grid.bottom,
+    top: grid.top, bottom: chartH - grid.bottom,
     ...(width ? { left: grid.left, right: width - grid.right } : {}),
   }, bubbles);
   // Room past the outermost bubbles, so none is cut in half by the plot edge.
@@ -262,10 +312,10 @@ export function ScatterChart({
   };
   return (
     <section className="card p-5 mb-6">
-      <h2 className="text-base font-semibold text-gray-800 mb-1">{title}</h2>
+      {head}
       {subtitle ? <p className="text-xs text-gray-400 mb-3">{subtitle}</p> : null}
       <div ref={box}>
-        <HaChart option={option} height={height} onInstance={(c) => { chartRef.current = c; }} />
+        <HaChart option={option} height={chartH} onInstance={(c) => { chartRef.current = c; }} />
       </div>
       {note}
     </section>
@@ -470,6 +520,49 @@ function at(p: FrontierPt, field: string): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+/** Which of a curve's three lines a point was read off: the roofline, the
+ *  measured line, or the blend of the two. A page that acts on a click has
+ *  to know — the number the reader just looked at is the track's, and a
+ *  page that opens that point elsewhere under another track is showing
+ *  them a different number for the thing they clicked. */
+export type FrontierTrack = "sol" | "measured" | "partial";
+/** Every line a curve may be drawn as, in the order a pick prefers them
+ *  when two land on one pixel: the roofline is the one always drawn. */
+const TRACKS: readonly FrontierTrack[] = ["sol", "measured", "partial"];
+/** How far from a CURVE a click still means that curve. Measured to the
+ *  line, not to its points: on a frontier two points can be most of the
+ *  plot apart, and the stretch between them is as much a place a reader
+ *  points at as the points are. Generous on purpose — the alternative is
+ *  the chart's own five-pixel symbol and two-pixel stroke. */
+const PICK_RADIUS_PX = 36;
+
+/** How near a point a click must land to be about THAT POINT rather than
+ *  about the curve it sits on. Two different questions, so two radii: the
+ *  curve is a generous target (`PICK_RADIUS_PX`, a reader aims at the line
+ *  between two points as readily as at either), while opening a point is
+ *  an act on one layout and asks to be aimed at. */
+const POINT_RADIUS_PX = 12;
+
+/** A curve is drawn as several series: the curve itself at its key, and one
+ *  per track beside it. The separator is this module's, so a caller's key
+ *  must not contain it — `curveOf` is how a click finds its curve back, and
+ *  a key with a bar in it would send the click to a curve that is not
+ *  there. Build and read the ids only through this pair. */
+const SEP = "|";
+const trackId = (key: string, track: FrontierTrack | "end") => `${key}${SEP}${track}`;
+const curveOf = (id: string) => id.split(SEP)[0];
+
+/** How far `(px, py)` is from the segment `a`–`b`, all in pixels. */
+function gapToSegment(a: number[], b: number[], px: number, py: number): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = dx * dx + dy * dy;
+  // A segment of no length is its own endpoint.
+  const t = len === 0 ? 0
+    : Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / len));
+  return Math.hypot(a[0] + t * dx - px, a[1] + t * dy - py);
+}
+
 export type FrontierSeries<P extends FrontierPt = FrontierPt> = {
   /** The series' id on the chart: unique, and stable across updates. */
   key: string;
@@ -496,6 +589,20 @@ export type FrontierSeries<P extends FrontierPt = FrontierPt> = {
    *  forty lines names none. */
   endLabel?: boolean;
 };
+
+/** The forms a line can take beside its colour, as `FrontierSeries`
+ *  carries them: three dashes and seven markers, so a chart that has run
+ *  out of colours (several cards under one model's colour, several
+ *  layouts under one card's) still tells its lines apart. Declared with
+ *  the fields they fill, so no page keeps a second table of them. */
+export const LINE_TYPES = ["solid", "dashed", "dotted"] as const;
+export const SYMBOLS = ["circle", "rect", "triangle", "diamond", "roundRect", "pin", "arrow"];
+
+/** The nth form: the pair repeats only every 21 (3 dashes, 7 markers), so
+ *  the forms a chart deals are distinct well past the cards there are. */
+export function seriesForm(i: number): { lineType: "solid" | "dashed" | "dotted"; symbol: string } {
+  return { lineType: LINE_TYPES[i % LINE_TYPES.length], symbol: SYMBOLS[i % SYMBOLS.length] };
+}
 
 /** Decode Pareto frontier: tokens/s one request sees (x) against tokens/s
  *  each GPU outputs (y), one line per model through its frontier points.
@@ -525,7 +632,10 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
    *  reads the chart's controls, so it shares the chart's stale note. */
   footer?: ReactNode;
   /** A click on a frontier point. */
-  onPoint?: (s: FrontierSeries<P>, p: P) => void;
+  /** A click on a point: the curve, the point, and which of its three
+   *  lines the point was read off. A chart that takes this does not also
+   *  pin the curve — one click, one thing. */
+  onPoint?: (s: FrontierSeries<P>, p: P, track: FrontierTrack) => void;
   /** Drawn inside another card: no card of its own, a smaller heading. */
   bare?: boolean;
 }) {
@@ -533,6 +643,10 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
   const drawn = series.filter(
     (s) => s.points.some((p) => at(p, axes.sol[0]) != null
       && at(p, axes.sol[1]) != null));
+  // Before the early return below: every hook this component calls has to
+  // be called on every render, and a chart with nothing to draw returns
+  // before the plot is built.
+  const [chart, setChart] = useState<EChartsType | null>(null);
   // A click on a line pins it: the rest fade, it is drawn on top and named.
   // A second click on it, or Esc, unpins; other lines unpin it too.
   const [pin, setPin] = useState<string | null>(null);
@@ -543,16 +657,119 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
   // A series is found by its id, never its index: the chart merges an
   // update into the series it has (`merge`), so a line that arrives later
   // can take an index another held.
-  const byId = (id: unknown) => {
-    const key = String(id ?? "").replace(/\|(measured|partial|end)$/, "");
-    return drawn.find((s) => s.key === key);
+  const byId = (id: unknown) => drawn.find((s) => s.key === curveOf(String(id ?? "")));
+  /** The points one of a curve's three lines DRAWS, and the fields they
+   *  are drawn from — null when this chart does not draw that line at
+   *  all. One producer: the series below and the click above read the
+   *  same answer, so nothing can be clickable that is not on screen. */
+  const lineOf = (s: FrontierSeries<P>, track: FrontierTrack)
+    : { points: P[]; fields: [string, string] } | null => {
+    const pair = track === "sol" ? axes.sol
+      : track === "measured" ? axes.measured : axes.partial;
+    if (!pair) return null;
+    const raw = track === "sol" ? s.points
+      : track === "measured" ? (s.measured || []) : (s.partial || []);
+    // Sorted as the chart draws them: a segment is between NEIGHBOURS on
+    // screen, and a picker walking another order would measure to lines
+    // nobody drew.
+    const points = raw
+      .filter((p) => at(p, pair[0]) != null && at(p, pair[1]) != null)
+      .sort((a, b) => (at(a, pair[0]) ?? 0) - (at(b, pair[0]) ?? 0));
+    return points.length ? { points, fields: pair } : null;
   };
+  /** Where each of those points sits on screen, in order; a point the
+   *  chart cannot place, or places off the plot (a zoom leaves its
+   *  points in the series and crops them), is not a target. */
+  const pixels = (s: FrontierSeries<P>, track: FrontierTrack): (number[] | null)[] => {
+    const line = lineOf(s, track);
+    if (!chart || !line) return [];
+    return line.points.map((p) => {
+      const v = (f: string) => (p as unknown as Record<string, number>)[f];
+      const xy = chart.convertToPixel({ gridIndex: 0 }, [v(line.fields[0]), v(line.fields[1])]) as number[] | null;
+      if (!xy || !Number.isFinite(xy[0]) || !Number.isFinite(xy[1])) return null;
+      return chart.containPixel({ gridIndex: 0 }, xy) ? xy : null;
+    });
+  };
+  /** What a click means for one line: how far it is from the LINE, and
+   *  the point to open — the nearer end of the segment pointed at. A
+   *  reader aims at the curve between two points as readily as at a
+   *  point, and on a frontier two points can be most of the plot apart,
+   *  so measuring to the points alone leaves the long middles dead. */
+  const aimedAt = (
+    s: FrontierSeries<P>, track: FrontierTrack, at: { offsetX: number; offsetY: number },
+  ): { p: P; gap: number; dot: number } | null => {
+    const line = lineOf(s, track);
+    if (!line) return null;
+    const { points } = line;
+    const xy = pixels(s, track);
+    let best: { p: P; gap: number; dot: number } | null = null;
+    const take = (p: P, gap: number, dot: number) => {
+      if (!Number.isFinite(gap)) return;
+      if (!best || gap < best.gap) best = { p, gap, dot };
+    };
+    const to = (a: number[]) => Math.hypot(a[0] - at.offsetX, a[1] - at.offsetY);
+    for (let i = 0; i < points.length; i += 1) {
+      const a = xy[i];
+      if (!a) continue;
+      const b = xy[i + 1];
+      // The last point, or one whose neighbour is not on the plot, is a
+      // target on its own.
+      if (!b) {
+        take(points[i], to(a), to(a));
+        continue;
+      }
+      const near = to(a) <= to(b);
+      take(near ? points[i] : points[i + 1],
+           gapToSegment(a, b, at.offsetX, at.offsetY),
+           near ? to(a) : to(b));
+    }
+    return best;
+  };
+  // Every point, not every pixel of a symbol. The chart hit-tests a
+  // five-pixel symbol and a two-pixel line, which is not a target a
+  // reader can aim at — measured on this chart, a click had to land
+  // within two pixels of a point to count. So the click is taken at the
+  // canvas (what `onInstance` exists for), and the point NEAREST it
+  // opens: within `PICK_RADIUS_PX`, over every curve and all three of
+  // each curve's lines, so what opens is what the reader was aiming at.
+  // A click with nothing near it does nothing.
   useEffect(() => {
-    if (!pinned) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setPin(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pinned]);
+    if (!chart || chart.isDisposed()) return;
+    const zr = chart.getZr();
+    const pick = (e: { offsetX: number; offsetY: number }) => {
+      if (!chart.containPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY])) return;
+      let best: { s: FrontierSeries<P>; p: P; track: FrontierTrack; gap: number; dot: number } | null = null;
+      for (const s of drawn) {
+        // An envelope is no curve to pin — it is the band over all of them,
+        // drawn eight pixels wide right on top of whichever curve is best,
+        // so taking clicks would fade every line the reader was aiming at.
+        if (s.envelope) continue;
+        for (const track of TRACKS) {
+          const aim = aimedAt(s, track, e);
+          if (aim && (best == null || aim.gap < best.gap)) {
+            best = { s, p: aim.p, track, gap: aim.gap, dot: aim.dot };
+          }
+        }
+      }
+      if (!best || best.gap > PICK_RADIUS_PX) {
+        // Nothing aimed at: the same click that clears a pin.
+        setPin(null);
+        return;
+      }
+      // Which of the two gestures this was: a click near a POINT is about
+      // that point and opens it; anywhere else along the curve is about
+      // the curve, and only highlights it (clicking it again, or Esc,
+      // lets it go). Opening leaves the curve pinned rather than unpinning
+      // it under the act.
+      const aimedAtPoint = best.dot <= POINT_RADIUS_PX;
+      setPin((k) => (aimedAtPoint ? (best as NonNullable<typeof best>).s.key
+        : k === (best as NonNullable<typeof best>).s.key
+          ? null : (best as NonNullable<typeof best>).s.key));
+      if (aimedAtPoint) onPoint?.(best.s, best.p, best.track);
+    };
+    zr.on("click", pick);
+    return () => { zr.off("click", pick); };
+  }, [chart, onPoint, drawn]);
   // A caller that draws its own header (the Scaling panel: one header for
   // every form of its section) passes neither, and gets no empty row.
   const head = title || controls ? (
@@ -604,16 +821,6 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
     min: 0,
     max: (v: { max: number }) => v.max * 1.05,
   };
-  // The first `drawn.length` series are the SOL frontiers, in order.
-  const events = {
-    click: (raw: unknown) => {
-      const it = raw as { seriesId?: string; data?: { pt?: P } };
-      const s = byId(it.seriesId);
-      if (!s) return;
-      setPin((k) => (k === s.key ? null : s.key));
-      if (onPoint && it.data?.pt) onPoint(s, it.data.pt);
-    },
-  };
   const option: EChartsOption = {
     color: drawn.map((s) => s.color),
     ...interactiveBits({ name: title }),
@@ -648,11 +855,14 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
     legend: legendOpts(names),
     xAxis: {
       ...axis("value", xTitle, fmtCompact, 28), ...linearSpan,
-      axisLabel: { ...AXIS.axisLabel, formatter: (v: string | number) => fmtCompact(Number(v)), showMinLabel: true, showMaxLabel: false },
+      axisLabel: { ...AXIS.axisLabel, hideOverlap: true, formatter: (v: string | number) => fmtCompact(Number(v)), showMinLabel: true, showMaxLabel: false },
+      // Vertical, because the question it answers is "these curves, at
+      // this interactivity".
+      axisPointer: axisPointer(perUser),
     },
     yAxis: {
       ...axis("value", yTitle, fmtCompact, 52), ...linearSpan,
-      axisLabel: { ...AXIS.axisLabel, formatter: (v: string | number) => fmtCompact(Number(v)), showMinLabel: true, showMaxLabel: false },
+      axisLabel: { ...AXIS.axisLabel, hideOverlap: true, formatter: (v: string | number) => fmtCompact(Number(v)), showMinLabel: true, showMaxLabel: false },
     },
     series: [
       ...drawn.map((s) => {
@@ -667,9 +877,7 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
         triggerLineEvent: true,
         // The best layout is named where it changes along the curve;
         // hovering a curve names every point.
-        data: s.points
-          .filter((p) => at(p, xField) != null && at(p, yField) != null)
-          .sort((a, b) => xOf(a) - xOf(b))
+        data: (lineOf(s, "sol")?.points ?? [])
           .map((p, i, sorted) => ({
             value: [xOf(p), yOf(p)],
             pt: p,
@@ -704,7 +912,7 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
         if (!pair || !pts.length) return [];
         return [{
           type: "line" as const,
-          id: `${s.key}|measured`,
+          id: trackId(s.key, "measured"),
           name: s.label,
           data: [...pts]
             .sort((a, b) => (at(a, pair[0]) ?? 0) - (at(b, pair[0]) ?? 0))
@@ -723,7 +931,7 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
         if (!pair || !pts.length) return [];
         return [{
           type: "line" as const,
-          id: `${s.key}|partial`,
+          id: trackId(s.key, "partial"),
           name: s.label,
           data: [...pts]
             .sort((a, b) => (at(a, pair[0]) ?? 0) - (at(b, pair[0]) ?? 0))
@@ -743,7 +951,7 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
           .reduce((a, b) => (xOf(b) > xOf(a) ? b : a));
         return {
           type: "scatter" as const,
-          id: `${s.key}|end`,
+          id: trackId(s.key, "end"),
           name: s.label,
           data: [{ value: [xOf(last), yOf(last)], name: s.label, itemStyle: { color: s.color } }],
           symbolSize: 6,
@@ -770,9 +978,20 @@ export function FrontierChart<P extends FrontierPt = FrontierPt>({
       {head}
       {subtitle ? <p className="text-xs text-gray-400 mb-3">{subtitle}</p> : null}
       {staleNote}
-      <div ref={box} className={stale ? "opacity-40 transition-opacity" : "transition-opacity"} aria-busy={stale ? true : undefined}>
+      <div
+        ref={box}
+        // The plot's inset inside the canvas, as the chart itself states
+        // it. A reader never sees this; a test that has to put the mouse
+        // on a point does — a point on a canvas is not an element, and
+        // the alternative is a second copy of these four numbers living
+        // in the test, drifting the next time the legend grows a row.
+        data-plot-inset={`${grid.left},${grid.right},${grid.top},${grid.bottom}`}
+        className={stale ? "opacity-40 transition-opacity" : "transition-opacity"}
+        aria-busy={stale ? true : undefined}
+      >
         {/* Merged, not replaced: a pin restyles the same series in place. */}
-        <HaChart option={option} height={chartH} onEvents={events} merge />
+        <HaChart option={option} height={chartH} merge
+          onInstance={setChart} />
         {footer}
       </div>
     </section>

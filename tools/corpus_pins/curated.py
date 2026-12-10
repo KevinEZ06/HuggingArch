@@ -211,17 +211,13 @@ CURATED_OUT_OF_SCOPE: Tuple[CuratedSet, ...] = (
     CuratedSet('tests/backend/arch/layout/test_layout_weight_adapter.py', 'LANE_COHORT',
                'the chosen lane cohort, read from its golden',
                artifact='tests/golden/shardv3_lane_snapshots.json'),
-    CuratedSet('tests/backend/inference/test_ascend_calibration_overlay.py',
-               'CORPUS',
-               'the Ascend rows measured on one 910C die, kept as the fixed '
-               'evidence that a row written by `kernel_bench run` is found '
-               'again by `calibration_overlay` — a round trip, not a corpus '
-               'sweep: a new model does not join it and the admitter never '
-               'writes it',
-               artifact='tests/golden/ascend_vllm_ascend.csv'),
     CuratedSet('tests/backend/arch/eval/test_absorbed_latent_read.py', 'CASES', "a chosen cohort for this test's behaviour, not the corpus"),
     CuratedSet('tests/backend/inference/test_serving_measure_law.py', 'LONG_CASES',
                "a MoE, an MTP MoE and a hybrid-attention MoE whose stored measure keys are checked against a direct estimate, not the corpus"),
+    CuratedSet('tests/backend/inference/test_serving_measure_law.py', '_ONE_WALK_CASES',
+               "a chosen spread of decode families (KDA, dense, MTP, GDN, Mamba, MoE) whose speculating walk read at width 1 is checked against a width-1 walk, not the corpus"),
+    CuratedSet('tests/backend/inference/test_card_domain.py', '_CASES',
+               "a model whose card decisions split the sheet's card environments (Kimi-K3 on vLLM), one whose decision leaves a batch residual (Qwen3.8-Flash-Next on sglang) and an MXFP4 launch table (gpt-oss), whose serving builds are checked against a fresh build per card, not the corpus"),
     CuratedSet('tests/backend/inference/test_pipeline_parallel_compute.py',
                '_PP_EXTRA_TP',
                'the one model whose pp=8 point needs a tensor cut to have a '
@@ -304,11 +300,19 @@ CURATED_OUT_OF_SCOPE: Tuple[CuratedSet, ...] = (
                'three (model, cards, layout, context, card) tuples whose '
                'cloud point is checked against its own Context x Batch '
                'walk: one priced on the card it was walked on, one '
-               'restamped onto another card of its class at a context the '
+               'restamped onto another card of its environment at a context the '
                'walk was not taken at, and one under pp=4 where the card '
                'checked is not the walk card; not a corpus sweep '
                '(registered with the branch that folded it into the '
                'manifest, a9d78a4de added the list)'),
+    CuratedSet('tests/backend/inference/test_graph_is_the_priced_step.py',
+               'CASES',
+               'two deployments whose drawn compute graph is held to the step '
+               'its per-op table prices: a sharded MoE whose fused launches '
+               'are card- and world-gated (DeepSeek-V3 at ep=64, the case the '
+               'page drew without `mla_q_concat_kv_insert`) and a dense '
+               'control at tp=2; not a corpus sweep — a new model is held to '
+               'the law by the two routes agreeing, not by this list'),
     CuratedSet('tests/backend/inference/test_point_row_template.py', 'CASES',
                'the point-row oracle’s chosen structure cases: a MoE, a '
                'dense model, the widest DSA model, and the two warm-time '
@@ -422,19 +426,19 @@ CURATED_OUT_OF_SCOPE: Tuple[CuratedSet, ...] = (
                "sliding window (gpt-oss). Substitution agreeing with a walk is "
                "a property of the laws, not of a model, so the corpus does not "
                "join this",),
-    CuratedSet('tests/backend/api/test_gallery_frontier_class_walk.py', 'CASES',
-               "one layout per walk class the Gallery prices: three Hopper "
+    CuratedSet('tests/backend/api/test_gallery_frontier_environment_walk.py', 'CASES',
+               "one layout per card environment the Gallery prices: three Hopper "
                "cards of different HBM with an MTP draft and a collective, the "
                "NVL72 card walking for the 8-GPU Blackwell node across a node "
-               "boundary, a routed Hopper layout, and the class of one card. "
-               "A class walk priced on a card agreeing with that card's own "
+               "boundary, a routed Hopper layout, and the environment of one card. "
+               "A bundle walk priced on a card agreeing with that card's own "
                "walk is a property of the pricing, not of a model, so the "
                "corpus does not join this",),
-    CuratedSet('tests/backend/api/test_gallery_frontier_class_walk.py', 'LAW_CASES',
+    CuratedSet('tests/backend/api/test_gallery_frontier_environment_walk.py', 'LAW_CASES',
                "the law road's oracle: one model whose per-op rows differ by "
-               "walk class (DeepSeek-V4-Flash, Blackwell-only activation "
+               "environment (DeepSeek-V4-Flash, Blackwell-only activation "
                "casts) on a Hopper and a Blackwell card, and one whose rows do "
-               "not (Llama-3.2-3B). A card priced off its own class's law is a "
+               "not (Llama-3.2-3B). A card priced off its own environment's law is a "
                "property of the pricing, not of a model, so the corpus does "
                "not join this",),
     CuratedSet('tests/backend/inference/test_step_sum.py', '_CASES',

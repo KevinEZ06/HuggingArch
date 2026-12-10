@@ -21,7 +21,8 @@ from backend.inference.calibration_overlay import (
     build_deployment_context,
     point_keys,
 )
-from backend.inference.framework_bindings import DEFAULT_FRAMEWORK, get_binding
+from backend.inference.framework_bindings import (DEFAULT_FRAMEWORK, UNKNOWN_CARD,
+                                                 get_binding)
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
 
@@ -79,6 +80,8 @@ def emit_suggest_shapes(
         resolved,
         parallel=parallel,
         framework_binding=framework_binding,
+        # A key-coverage check, on no card: the walk and its keys alike.
+        gpu=None,
         batch_size=batch_size,
         avg_input_tokens=seq_len, avg_output_tokens=0,
         precision=precision,
@@ -104,7 +107,8 @@ def emit_suggest_shapes(
         WorkloadShape.of_walk(ar, seq_len=max(1, int(seq_len))),
         build_deployment_context(framework=framework,
                                  framework_binding=framework_binding,
-                                 parallel=parallel, gpu_sku="", phase=PREFILL),
+                                 parallel=parallel, gpu_sku="",
+                                 card=UNKNOWN_CARD, phase=PREFILL),
         model_id=model_id, spec_hash=spec_hash)
 
     buf = io.StringIO()

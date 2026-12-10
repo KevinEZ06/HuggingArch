@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from backend.api import gallery_frontier, sweep_runtime
 from backend.api.gallery_frontier import _resolve_one
 from backend.inference.defaults import GPU_MEMORY_FRACTION_DEFAULT
-from backend.inference.parallel_sweep import class_cards, frontier_layouts, sweep_caps
+from backend.inference.parallel_sweep import environment_cards, frontier_layouts, sweep_caps
 
 MODEL = "Qwen/Qwen3-8B"
 PLAIN_DENSE_MODEL = "meta-llama/Llama-3.2-1B"
@@ -50,7 +50,7 @@ def _assert_plain(result):
 def test_a_frontier_layout_returns_plain_laws():
     layout = frontier_layouts(sweep_caps({}, resolved=_resolve_one(MODEL)[1]), "B300")[0]
     result = gallery_frontier._layout_law(
-        (MODEL, class_cards("B300"), GPU_MEMORY_FRACTION_DEFAULT,
+        (MODEL, environment_cards("B300"), GPU_MEMORY_FRACTION_DEFAULT,
          gallery_frontier._GALLERY_PRECISION.canonical(), layout.to_dict()))
     assert result.get("schema") == gallery_frontier.walkRecordSchema, result
     _assert_plain(result)

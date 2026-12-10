@@ -29,7 +29,7 @@ def _graph(model_id: str):
     resolved = resolve_snapshot(model_id)
     res = analyze(resolved, parallel=ParallelConfig(),
                   framework_binding=get_binding("vllm"),
-                  batch_size=1, avg_input_tokens=4, avg_output_tokens=0, phase="prefill", breakdown=False)
+                  batch_size=1, avg_input_tokens=4, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
     return serialize_post_tree(
         res.post_tree, resolved, pre_tree=res.comm_tree,
         fusion_matches=res.fusion_matches, program=res.program,

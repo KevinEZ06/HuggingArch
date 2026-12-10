@@ -114,16 +114,37 @@ class TestVerifyES256:
         claims = _auth.verify_supabase_jwt(token)
         assert claims["sub"] == "abc"
 
-    def test_jwks_fetch_failure_returns_401(self, ec_keypair, monkeypatch):
-        """When JWKS endpoint is unreachable, surface a clean 401 instead
-        of leaking urllib internals."""
+    def test_unreachable_jwks_is_the_servers_outage_not_a_bad_token(
+            self, ec_keypair, monkeypatch):
+        """The real PyJWKClient against a refused port (production on
+        2026-12-01: the host's proxy was down): 502, so neither the sign-in
+        page nor /api/auth/me reads it as an expired or invalid token."""
+        import jwt
+        from fastapi import HTTPException
+        from backend.service import auth as _auth
+        priv_pem, _ = ec_keypair
+        client = jwt.PyJWKClient("http://127.0.0.1:1/auth/v1/.well-known/jwks.json")
+        monkeypatch.setattr(_auth, "_get_jwks_client", lambda: client)
+
+        import time
+        token = sign_es256({"sub": "x", "aud": "authenticated",
+                            "iat": int(time.time()), "exp": int(time.time()) + 60},
+                           priv_pem)
+        with pytest.raises(HTTPException) as exc:
+            _auth.verify_supabase_jwt(token)
+        assert exc.value.status_code == 502
+        assert "unreachable" in exc.value.detail.lower()
+
+    def test_a_key_the_jwks_does_not_hold_is_rejected(self, ec_keypair, monkeypatch):
+        import jwt
         from fastapi import HTTPException
         from backend.service import auth as _auth
         priv_pem, _ = ec_keypair
 
-        def _explode():
-            raise RuntimeError("simulated network failure")
-        monkeypatch.setattr(_auth, "_get_jwks_client", _explode)
+        class _NoSuchKey:
+            def get_signing_key_from_jwt(self, _token):
+                raise jwt.PyJWKClientError("Unable to find a signing key that matches")
+        monkeypatch.setattr(_auth, "_get_jwks_client", _NoSuchKey)
 
         import time
         token = sign_es256({"sub": "x", "aud": "authenticated",
@@ -132,7 +153,6 @@ class TestVerifyES256:
         with pytest.raises(HTTPException) as exc:
             _auth.verify_supabase_jwt(token)
         assert exc.value.status_code == 401
-        assert "jwks" in exc.value.detail.lower()
 
     def test_rejects_unknown_alg(self):
         from fastapi import HTTPException

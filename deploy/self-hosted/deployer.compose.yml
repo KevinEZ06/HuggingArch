@@ -3,9 +3,35 @@
 # that it restarts with the Docker VM.
 name: huggingarch-deployer
 
+# What both services read: the host's secrets and the route's port on the VM.
+x-host: &host
+  HA_ENV_FILE: /secrets/prod.env
+  HA_EGRESS_PORT: "3128"
+
 services:
-  deployer:
+  # The host's one route out (autodeploy.py, Route): the app's containers,
+  # its image build and the deployer reach the internet through it. Here, not
+  # in the app's stack, because it must outlive every roll of that stack.
+  egress:
     build: ./deployer
+    image: huggingarch-deployer:local
+    command: ["egress"]
+    restart: unless-stopped
+    init: true
+    # The VM's own network: containers reach it at this host's bridge
+    # address (`route_host`, passed to the app's stack as HA_EGRESS_HOST),
+    # the deployer at loopback, and its own way to the host's proxy is not a
+    # container's (the egress rules drop containers' private destinations).
+    network_mode: host
+    environment: *host
+    volumes:
+      - secrets:/secrets:ro
+
+  deployer:
+    image: huggingarch-deployer:local       # built by the egress service
+    pull_policy: never
+    depends_on:
+      - egress
     restart: unless-stopped
     # Docker's init as PID 1 reaps orphans: a git killed on its timeout leaves
     # its git-remote-https child behind, and python as PID 1 never reaps it.
@@ -15,12 +41,12 @@ services:
     network_mode: host
     cap_add: [NET_ADMIN]
     environment:
+      <<: *host
       HA_REPO_URL: https://github.com/shenh10/HuggingArch.git
       # main in production; another branch only for a trial of the deployer.
       HA_BRANCH: ${HA_BRANCH:-main}
       # The check run a commit must have passed: deploy.yml's job.
       HA_GATE_CHECK: release-gate
-      HA_ENV_FILE: /secrets/prod.env
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - work:/work

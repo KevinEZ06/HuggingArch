@@ -28,7 +28,7 @@ from backend.arch.eval.cache import is_view
 from backend.arch.eval.fusion import Framework
 from backend.arch.eval.program import Program
 from backend.arch.eval.transforms import Deployment
-from backend.inference.framework_bindings import get_binding
+from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from tests.snapshots import shared_loader, shared_program, shared_walk
 
@@ -102,7 +102,7 @@ def indexer_scores(program: Any) -> Set[int]:
 
 
 def _framework(name: str) -> Framework:
-    return Framework.of(get_binding(name), FUSION_SCHEMES)
+    return Framework.of(get_binding(name), FUSION_SCHEMES, UNKNOWN_CARD)
 
 
 def _shape_key(shape: Any) -> Tuple[str, ...]:

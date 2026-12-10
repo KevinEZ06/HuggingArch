@@ -19,15 +19,17 @@ def test_a_bundle_is_written_once_and_reads_the_same_records(tmp_path):
                for i in range(20)]
 
     assert pool.write(who, records, metadata={"surface": "test"})
-    # An existing immutable bundle wins; the second writer is a no-op, not an
-    # overwrite.
+    # A second writer never overwrites what the bundle holds: offered
+    # records it lacks, it grows (`write`), and every record already there
+    # keeps the bytes and the order the first writer gave it.
     assert pool.write(who, [(f"other-{i}", i) for i in range(3)])
-    assert pool.recordIds(who.key) == tuple(name for name, _ in records)
-    assert list(pool.records(who.key)) == records
+    assert pool.recordIds(who.key) == (
+        *(name for name, _ in records), "other-0", "other-1", "other-2")
+    assert list(pool.records(who.key))[:len(records)] == records
     assert pool.record(who.key, "record-7") == records[7][1]
     view = pool.sequence(who.key)
     assert view is not None
-    assert len(view) == len(records)
+    assert len(view) == len(records) + 3
     assert view[3] == records[3][1]
     assert view[8:10] == [value for _name, value in records[8:10]]
 

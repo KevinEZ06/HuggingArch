@@ -50,19 +50,26 @@ def test_environment_facts_use_the_same_owner_as_the_producer():
     ) == ServingWalkFacts.producer()
 
 
-def test_a_walk_key_names_the_card_class_once():
+def test_a_walk_key_names_the_cards_environment_once():
     facts = ServingWalkFacts.producer()
     key = ServingWalkKey.of_card("version", model="org/model",
                                  card=Card.of("H100-SXM"), facts=facts)
-    assert key.card_class == Card.of("H100-SXM").klass.key()
+    assert key.card == Card.of("H100-SXM").environment.key()
     assert key.identity.content == {
         "model": "org/model", "layout": None,
-        "card_class": key.card_class, "precision": facts.precision,
+        "card": key.card, "precision": facts.precision,
         "pp_stage": None, "anchor": facts.to_anchor(),
     }
     assert key.identity.scope == NONE
 
     assert key.precision == facts.precision
+    # Two cards share a bundle key exactly where they share an
+    # environment: H200 asks every build as H100 does, B200 does not.
+    def of(sku):
+        return ServingWalkKey.of_card("version", model="org/model",
+                                      card=Card.of(sku), facts=facts)
+    assert of("H200").identity.key == key.identity.key
+    assert of("B200").identity.key != key.identity.key
 
 
 def test_a_layout_record_key_is_canonical_and_stable():

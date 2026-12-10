@@ -2312,7 +2312,7 @@ function OpTable({ results, colorOf, phase, onPhase, gpuSku, gpus, onGpuSku }: {
             moduleRows={row.timings?.[phase]?.module_rows}
             total={opTotal(row, phase)}
             byDeclaration={[]}
-            phase={phase}
+            step={{ phase }}
             id={`pg-op-${colKey(row)}`}
             caption={rowLabel(row)}
             measured={row.timings?.[phase]?.t_measured_s ?? null}

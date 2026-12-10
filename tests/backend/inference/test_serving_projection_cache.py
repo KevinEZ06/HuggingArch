@@ -239,11 +239,17 @@ def test_public_gallery_and_scaling_axes_share_one_projection(monkeypatch):
         prefill_batches=(1,) * len(SCALING_BATCH_GRID),
     )
 
+    # A served record states its cards' capacity facts (`cards`); this one
+    # covers every shared context, so both requests widen to the envelope.
+    record = {"cards": {"capacity": [
+        {"gpu_sku": gallery.card, "context": context, "max_decode_batch": 1}
+        for context in GALLERY_SEQ_LENS
+    ]}}
     galleryRows = projectServingLawPoints(
-        {}, gallery, floorForms=True, publicEnvelope=True,
+        record, gallery, floorForms=True, publicEnvelope=True,
         recordDigest="record")
     scalingRows = projectServingLawPoints(
-        {}, scaling, floorForms=False, publicEnvelope=True,
+        record, scaling, floorForms=False, publicEnvelope=True,
         recordDigest="record")
 
     assert calls == [(tuple(GALLERY_SEQ_LENS), tuple(
@@ -278,10 +284,10 @@ def test_a_record_without_envelope_contexts_stays_exact(monkeypatch):
             point["decode_batch_size"] for point in FRONTIER_BATCH_GRID),
         prefill_batches=(1,) * len(FRONTIER_BATCH_GRID),
     )
-    record = {"capacity": [
+    record = {"cards": {"capacity": [
         {"gpu_sku": request.card, "context": context, "max_decode_batch": 1}
         for context in GALLERY_SEQ_LENS
-    ]}
+    ]}}
 
     projectServingLawPoints(
         record, request, publicEnvelope=True, recordDigest="record")

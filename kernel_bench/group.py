@@ -67,70 +67,69 @@ def visible_devices_env(device: Optional[str], dies: Sequence[int]) -> Dict[str,
     """Remap the group's dies to 0..N-1 in the child.
 
     After this, `set_device(local_rank)` lands on `dies[local_rank]`.
+    Reads the device's declaration (`device.collective_harness_of`) — no
+    branch on the device name here, and a device that declares nothing
+    raises there rather than returning an empty mapping (which would leave
+    every rank of the group on die 0).
     """
-    joined = ",".join(str(d) for d in dies)
-    if device == "npu":
-        return {"ASCEND_RT_VISIBLE_DEVICES": joined}
-    if device == "cuda":
-        return {"CUDA_VISIBLE_DEVICES": joined}
-    return {}
+    from .device import collective_harness_of
+    key = collective_harness_of(device).visible_devices_key
+    if not key:
+        return {}
+    return {key: ",".join(str(d) for d in dies)}
 
 
 def dist_backend(device: Optional[str]) -> str:
-    if device == "npu":
-        return "hccl"
-    if device == "cuda":
-        return "nccl"
-    return "gloo"
+    """The `torch.distributed` backend for this device's groups.
 
-
-def spread_note(values: Sequence[float]) -> str:
-    """Provenance for the cross-rank clock, no new CSV column.
-
-    `max/min` is 1 in the steady state the barrier is for; a slow rank
-    makes it large, which is how a later reader tells 'the fabric was
-    slow' from 'one die stalled'.
+    From the declaration, so this and `visible_devices_env` cannot disagree
+    about a device. `gloo` is reached only for a box with NO accelerator
+    (`device is None`): a NAMED device that declares no backend raises,
+    because gloo there would run the collective on the CPU while the row
+    it writes names a card.
     """
-    nums = [float(v) for v in values if v is not None]
-    if not nums:
-        return ""
-    lo, hi = min(nums), max(nums)
-    ratio = (hi / lo) if lo > 0 else float("inf")
-    return f"rank_spread max/min={ratio:.4g} min_us={lo:.4f} max_us={hi:.4f}"
+    from .device import collective_harness_of
+    return collective_harness_of(device).dist_backend_name
 
 
-def aggregate_latency(rows: Sequence[Dict[str, str]]) -> Dict[str, str]:
-    """Rank 0's row, with every latency column the max across ranks."""
+#: Latency columns every rank of one group must already agree on, and the
+#: columns a row derives from them (`emit.achieved_from_latency`). They are
+#: listed together because that is the invariant: a row's throughput is
+#: computed from its own latency, so if the first four agree the last two
+#: do too, and if they did not this function could not repair it — the
+#: derivation happened in the rank that built the row.
+_GROUP_COLUMNS = ("p50_us", "latency_us", "p95_us", "mean_us",
+                  "achieved_tflops", "achieved_bw_gbps")
+
+
+def one_row_of_the_group(rows: Sequence[Dict[str, str]]) -> Dict[str, str]:
+    """The group's row, from the per-rank rows that must already be it.
+
+    Every rank timed this cell inside one clock whose samples are the
+    slowest rank's (`timing.DistRankGroup`), so each built a row from the
+    GROUP's latency and derived its throughput from that same number. The
+    rows are therefore the same row, and this returns rank 0's.
+
+    It does not reduce anything. A max taken here would be a SECOND
+    producer of "how long did the group take", and the derived columns —
+    computed in the child, from the latency it had — would keep answering
+    the first one: that is exactly how 18 published rows came to state a
+    bandwidth their own latency does not give. Ranks that disagree are a
+    broken group, not a number to pick from.
+    """
     if not rows:
         raise GroupFailed("no rank returned a row")
     by_rank = sorted(rows, key=lambda r: int(r.get("_rank", 0) or 0))
     out = dict(by_rank[0])
-    p50s, p95s, means = [], [], []
-    for row in by_rank:
-        if row.get("p50_us"):
-            p50s.append(float(row["p50_us"]))
-        if row.get("p95_us"):
-            p95s.append(float(row["p95_us"]))
-        if row.get("mean_us"):
-            means.append(float(row["mean_us"]))
-        outcome = row.get("outcome") or "measured"
-        if outcome != (out.get("outcome") or "measured"):
-            raise GroupFailed(
-                f"ranks disagreed on outcome: {out.get('outcome')} vs {outcome}")
-    if p50s:
-        out["p50_us"] = out["latency_us"] = f"{max(p50s):.4f}"
-    if p95s:
-        out["p95_us"] = f"{max(p95s):.4f}"
-    if means:
-        out["mean_us"] = f"{max(means):.4f}"
-    note = spread_note(p50s)
-    if note:
-        out["_rank_spread"] = note
-        launch = out.get("launch_signature") or ""
-        if launch:
-            out["launch_signature"] = f"{launch}; {note}"
-        else:
-            out["launch_signature"] = note
+    for row in by_rank[1:]:
+        for column in ("outcome", *_GROUP_COLUMNS):
+            mine, theirs = out.get(column) or "", row.get(column) or ""
+            if mine != theirs:
+                raise GroupFailed(
+                    f"rank {row.get('_rank')} and rank {out.get('_rank')} "
+                    f"disagree on {column} ({theirs!r} vs {mine!r}): every "
+                    f"rank times one group on one clock, so a difference "
+                    f"here means they did not measure one collective")
     out.pop("_rank", None)
     return out
 
@@ -284,7 +283,8 @@ def measure_job(
                       run_id=run_id, box=box,
                       local_ranks=local_ranks,
                       rank_offset=int(node_rank) * local_ranks,
-                      master_addr=master_addr, master_port=master_port)
+                      master_addr=master_addr, master_port=master_port,
+                      node_rank=int(node_rank))
     finally:
         _kill_all(procs)
         if lock is not None:
@@ -298,7 +298,8 @@ def _spawn(job: dict, *, env, n_ranks: int, dies: List[int],
            run_id: str = "", box: str = "",
            local_ranks: Optional[int] = None, rank_offset: int = 0,
            master_addr: str = "127.0.0.1",
-           master_port: Optional[int] = None) -> List[Dict[str, str]]:
+           master_port: Optional[int] = None,
+           node_rank: int = 0) -> List[Dict[str, str]]:
     import multiprocessing as mp
 
     from .rankworker import entry as live_entry
@@ -372,7 +373,16 @@ def _spawn(job: dict, *, env, n_ranks: int, dies: List[int],
     # the other half's rows are not ours to write: each node emits its
     # share and the corpus is where they meet.
     reports = _reap(procs, queue, here, timeout_s)
-    # One aggregated row per kernel_impl the children measured.
+    # B3: in a multi-node group every node reaps its own children and they all
+    # measured the SAME collective. Only node 0 publishes the row; the rest
+    # return an empty list so the corpus contains exactly one row per cell, not
+    # one per node. The reap still happens on every node so a rank that hangs
+    # or crashes is caught here — the guard is for publishing, not for watching.
+    if node_rank != 0:
+        return []
+    # One row per kernel_impl the children measured: every rank of this
+    # node's share already timed one group on one clock, so their rows
+    # for one impl are the same row.
     by_impl: Dict[str, List[dict]] = {}
     for report in reports:
         for row in report.get("rows") or []:
@@ -384,4 +394,4 @@ def _spawn(job: dict, *, env, n_ranks: int, dies: List[int],
                 f"rank {report['rank']} skipped: {report['skipped']}")
     if not by_impl:
         raise GroupFailed("every rank returned no rows")
-    return [aggregate_latency(group) for group in by_impl.values()]
+    return [one_row_of_the_group(group) for group in by_impl.values()]

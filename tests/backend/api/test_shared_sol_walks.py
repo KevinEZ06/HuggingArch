@@ -8,7 +8,8 @@ import pytest
 
 from backend.code_trace.provider import recording
 from backend.measure.cache import KeyedCache, MemoryBackend
-from backend.inference.sol_data import ServingWalkFacts, StepLawKey
+from backend.inference.sol_data import (ServingLawPool, ServingWalkFacts,
+                                        StepLawKey)
 from backend.inference.sol_pool import SolPool
 from backend.inference.parallel_config import ParallelConfig
 from tests.snapshots import snapshot_config
@@ -20,10 +21,11 @@ PARALLEL = ParallelConfig(
     tp_attention=2, tp_dense_ffn=2, tp_moe_expert=2).to_dict()
 
 
-def test_a_refused_class_merges_with_a_serving_class():
-    """One card class's refusal is that class's absence, not the whole cell's:
-    another class can still serve the same deployment."""
-    from backend.api.sweep_runtime import _absentCards, _mergeClassCards
+def test_a_refused_card_merges_with_a_serving_card():
+    """One bundle's refusal is the absence of that bundle's cards, not the
+    whole cell's: another bundle's cards can still serve the same
+    deployment."""
+    from backend.api.sweep_runtime import _absentCards, _mergeBundleCards
 
     refused = {"cards": _absentCards(
         {"refused": "the roomiest card does not fit"}, ["B200"], 2)}
@@ -31,7 +33,7 @@ def test_a_refused_class_merges_with_a_serving_class():
         {"sol": {"max_batch_per_gpu": 8}},
         {"sol": {"max_batch_per_gpu": 6}},
     ]}}
-    merged = _mergeClassCards(refused, served)
+    merged = _mergeBundleCards(refused, served)
     assert set(merged["cards"]) == {"B200", "H100-SXM"}
     assert all(entry["refused"] == "layout" for entry in merged["cards"]["B200"])
     assert merged["cards"]["H100-SXM"] == served["cards"]["H100-SXM"]
@@ -49,9 +51,9 @@ def _record_name(gallery, view, layout):
 def _one_computation():
     """Each test drives the worker side of a Gallery job directly — the
     fold, the read, a bundle written — so each is one recorded computation,
-    as the job it stands in for is (`measure.pool.submit` runs every job in
-    one: `code_trace.provider.run_recorded`). What it keeps is stored with
-    the code it ran."""
+    as the job it stands in for is (Gallery wraps `_layout_law` in
+    `code_trace.provider.run_recorded`). What it keeps is stored with the
+    global code trace."""
     with recording():
         yield
 
@@ -72,17 +74,15 @@ def shared(monkeypatch, tmp_path):
         "sweep-step", MemoryBackend()))
     view = gallery.FrontierView("H100-SXM")
     cards = view.walk_cards()
-    law = gallery._layout_law(
+    laws = gallery._layout_laws(
         (MODEL, cards, 0.9, gallery._GALLERY_PRECISION.canonical(), PARALLEL))
     stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
-    record_name = _record_name(gallery, view, PARALLEL)
     assert gallery.sharedSolPool.write(
         stored.walk_identity(view),
-        [(record_name,
-          {"parallel": PARALLEL, "walk": law})],
+        gallery.walkRecords(stored.serving_key(view), PARALLEL, laws),
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
+            "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
         })
@@ -328,9 +328,16 @@ def test_gallery_and_scaling_compile_the_same_law_graph_once(
     # The decode step is read off its floor terms (`_FloorTerms`), whose
     # program is compiled once per law like the prefill's graph.
     law._floorTerms.cache_clear()
+    # Projections are cached too (`SERVING_PROJECTION`): a cold one per test,
+    # so what this one compiles is its own.
+    import backend.inference.serving_projection as projection
+    projection.SERVING_PROJECTION.clear()
     before = compiled.cache_info().misses
     gallery._restamp(MODEL, walk, "H100-SXM", view)
-    assert compiled.cache_info().misses - before == 2  # prefill and decode
+    # Prefill and decode of each of the layout's two walks — plain decode's
+    # and the speculating one's — a graph the two share compiled once.
+    compiledByGallery = compiled.cache_info().misses - before
+    assert 2 <= compiledByGallery <= 4
     restamped = gallery._restamp(MODEL, walk, "H100-SXM", view)
     assert "_laws" not in restamped
     assert "_law" not in restamped["_theory"][0]
@@ -338,7 +345,8 @@ def test_gallery_and_scaling_compile_the_same_law_graph_once(
     req = _estimateRequest(scaling, gpu_sku="H100-SXM")
     assert set(scaling._sharedWalkResults(
         scaling._ESTIMATE, scaling._estimate_plan(req))) == {0}
-    assert compiled.cache_info().misses - before == 2
+    # Scaling compiles nothing of its own.
+    assert compiled.cache_info().misses - before == compiledByGallery
 
     monkeypatch.setattr(
         law.LawGraph, "evaluate",
@@ -348,7 +356,7 @@ def test_gallery_and_scaling_compile_the_same_law_graph_once(
 
     nondefault = gallery.FrontierView("H100-SXM", gpu_memory_fraction=.8)
     gallery._restamp(MODEL, walk, "H100-SXM", nondefault)
-    assert compiled.cache_info().misses - before == 2
+    assert compiled.cache_info().misses - before == compiledByGallery
 
 
 def test_gallery_and_scaling_reuse_the_same_projected_rows(
@@ -373,15 +381,21 @@ def test_gallery_and_scaling_reuse_the_same_projected_rows(
 
     monkeypatch.setattr(projection, "servingLawPoints", counted)
     galleryEntry = gallery._restamp(MODEL, walk, "H100-SXM", view)
+    # The Gallery projects plain decode and each K of the verify alone, all
+    # over the one public envelope.
+    assert len(calls) == 1 + len(gallery.SPEC_DRAFT_TOKENS)
+    galleryCalls = len(calls)
     sweepCells = scaling._sharedWalkResults(
         scaling._ESTIMATE, scaling._estimate_plan(req))
 
-    assert len(calls) == 1
+    # Scaling's plain sweep reads the Gallery's projection: no call of its own.
+    assert len(calls) == galleryCalls
     assert set(sweepCells) == {0}
-    assert calls[0][0] == tuple(projection.GALLERY_SEQ_LENS)
-    assert calls[0][1] == tuple(
-        point["decode_batch_size"]
-        for point in projection.FRONTIER_BATCH_GRID)
+    for contexts, batches in calls:
+        assert contexts == tuple(projection.GALLERY_SEQ_LENS)
+        assert batches == tuple(
+            point["decode_batch_size"]
+            for point in projection.FRONTIER_BATCH_GRID)
     assert not galleryEntry.get("error")
     assert sweepCells[0]
 
@@ -448,8 +462,8 @@ def test_an_infeasible_rtx_context_has_no_step_on_either_path(
         stored.walk_identity(view),
         [(record_name, {"parallel": PARALLEL, "walk": law})],
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
+            "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
         })
@@ -505,7 +519,7 @@ def test_the_producer_bundle_covers_every_parallelism_cell(shared):
     resolved = gallery._resolve_one(MODEL)[1]
     view = gallery.FrontierView("H100-SXM")
     produced = {_record_name(gallery, view, layout) for layout in
-                gallery._walk_plan(resolved, view, scaling=True)["layouts"]}
+                gallery._walk_plan(resolved, view)["layouts"]}
     req = _request(scaling, gpu_skus=None)
     plan = scaling._parallel_plan(req)
     assert plan.cells
@@ -516,25 +530,32 @@ def test_the_producer_bundle_covers_every_parallelism_cell(shared):
             for degree in SCALING_DEGREES} <= produced
 
 
-def test_the_gallery_plan_does_not_pay_for_scaling_tail_rungs(shared):
+def test_a_gallery_request_does_not_pay_for_scaling_tail_rungs(shared):
+    """A cold Gallery request walks the layouts the page draws; the ladder's
+    rungs past the frontier are the warm's to keep.
+
+    One plan answers both (`_walk_plan`): `drawLayouts` is what a request
+    pays for and a view draws, `layouts` is what the environment's bundle
+    holds. The sets used to be two plans a caller chose between with a
+    flag, and the narrower one, written first, stood."""
     gallery, _scaling, _pool, _calls = shared
     resolved = gallery._resolve_one(MODEL)[1]
     view = gallery.FrontierView("H100-SXM")
-    frontier = gallery._walk_plan(resolved, view)
-    scaling = gallery._walk_plan(resolved, view, scaling=True)
+    plan = gallery._walk_plan(resolved, view)
     assert all(gallery.ParallelConfig.from_dict(layout).cluster_size <= 64
-               for layout in frontier["layouts"])
-    frontier_ids = {_record_name(gallery, view, layout)
-                    for layout in frontier["layouts"]}
-    scaling_ids = {_record_name(gallery, view, layout)
-                   for layout in scaling["layouts"]}
-    assert frontier_ids < scaling_ids
+               for layout in plan["drawLayouts"])
+    drawn_ids = {_record_name(gallery, view, layout)
+                 for layout in plan["drawLayouts"]}
+    held_ids = {_record_name(gallery, view, layout)
+                for layout in plan["layouts"]}
+    assert drawn_ids < held_ids
 
 
-def test_a_card_of_another_class_reads_its_own_class_bundle(shared, monkeypatch):
+def test_a_card_of_another_environment_reads_its_own_bundle(shared, monkeypatch):
     """A Hopper bundle — even one whose manifest claims B200 among its cards
-    — is not B200's to read: B200 (compute capability 10.0) is another walk
-    class, whose rows differ, and it names its own class's bundle. With none
+    — is not B200's to read: B200 (compute capability 10.0) is another card
+    environment, whose rows differ, and it names its own environment's
+    bundle. With none
     kept for it the cell runs rather than pricing B200 off Hopper rows; a
     series of Hopper cards alone still projects."""
     gallery, scaling, pool, _calls = shared
@@ -543,16 +564,16 @@ def test_a_card_of_another_class_reads_its_own_class_bundle(shared, monkeypatch)
     monkeypatch.setattr(scaling, "sharedSolPool", claims)
     stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
     hopper = gallery.FrontierView("H100-SXM")
-    record_name = _record_name(gallery, hopper, PARALLEL)
-    item = pool.record(stored.walk_identity(hopper).key,
-                       record_name)
+    # The layout's every record: plain decode's walk, the speculating walk
+    # and its measure tables (`walkRecords`).
+    records = list(pool.records(stored.walk_identity(hopper).key))
     cards = [*hopper.walk_cards(), "B200"]
     assert claims.write(
         stored.walk_identity(hopper),
-        [(record_name, item)],
+        records,
         metadata={
-            "cards": cards,
-            "layoutsByCard": {sku: [PARALLEL] for sku in cards},
+            "cards": list(cards),
+            "viewLayoutsByCard": {sku: [PARALLEL] for sku in cards},
             "facts": ServingWalkFacts.producer().to_json(),
             "recordSchema": gallery.walkRecordSchema,
         })
@@ -565,6 +586,233 @@ def test_a_card_of_another_class_reads_its_own_class_bundle(shared, monkeypatch)
     blackwell = _estimateRequest(scaling, gpu_sku="B200")
     assert scaling._sharedWalkResults(
         scaling._ESTIMATE, scaling._estimate_plan(blackwell)) == {}
-    # The Gallery reads B200's own class's bundle, not this one.
+    # The Gallery reads B200's own environment's bundle, not this one.
     assert stored.shared_walk(gallery.FrontierView("B200")) is None
     assert stored.shared_walk(hopper) is not None
+
+
+@pytest.mark.regression  # walks a model's Gallery layouts on two cards, twice
+def test_cards_walked_together_keep_what_each_walked_alone_keeps(
+        monkeypatch, tmp_path):
+    """Oracle: a model's card bundles kept in one pass
+    (`keepSharedWalks`: each layout one job for every bundle, the serving
+    build read across the cards whose decisions agree) hold, record for
+    record, what each card's bundle kept alone (`keepSharedWalks` per card)
+    holds — the same names and the same values. Every job starts cold, as a
+    warm worker's does (`offload.clear_offline_worker_caches`), so the
+    bundles kept alone share nothing; and the pass that keeps them together does
+    build fewer serving layers — Llama-3.2-3B's decisions agree on H100 and
+    B200 — or it would test no reuse at all."""
+    import json
+
+    import backend.api.gallery_frontier as gallery
+    from backend.api import offload
+    from backend.inference import step_eval
+    from backend.inference.card import Card
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    cards = ["H100-SXM", "B200"]
+    job = gallery._layoutLawsOnCards
+
+    def cold_job(item):
+        offload.clear_offline_worker_caches()
+        return job(item)
+
+    monkeypatch.setattr(gallery, "_layoutLawsOnCards", cold_job)
+    built = []
+    build = step_eval.build_serving_layers
+    monkeypatch.setattr(step_eval, "build_serving_layers",
+                        lambda *a, **k: built.append(1) or build(*a, **k))
+
+    def kept(pool, together):
+        monkeypatch.setattr(gallery, "sharedSolPool", pool)
+        built.clear()
+        if together:
+            assert asyncio.run(gallery.keepSharedWalks(
+                MODEL, cards)) == len(cards)
+        else:
+            for card in cards:
+                assert asyncio.run(gallery.keepSharedWalks(
+                    MODEL, [card])) == 1
+        out = {}
+        stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
+        for card in cards:
+            key = stored.serving_key(gallery.FrontierView(card)).identity.key
+            for name in pool.recordIds(key):
+                out[(Card.of(card).environment.key(), name)] = json.dumps(
+                    pool.record(key, name), sort_keys=True, default=str)
+        return out, len(built)
+
+    alone, built_alone = kept(ServingLawPool(SolPool(tmp_path / "alone")),
+                              together=False)
+    together, built_together = kept(ServingLawPool(SolPool(
+        tmp_path / "together")),
+                                    together=True)
+    assert alone and set(together) == set(alone)
+    assert [name for name in alone if together[name] != alone[name]] == []
+    assert 0 < built_together < built_alone, (built_together, built_alone)
+
+
+def test_a_gallery_view_reads_a_bundle_kept_with_the_scaling_ladder(
+        monkeypatch, tmp_path):
+    """A bundle kept with the Scaling ladder's layouts beside the Gallery's
+    (`keepSharedWalks`: one bundle holds what every reader of its
+    environment asks for) is read by a Gallery view as its own frontier: the
+    layouts the Gallery draws (`viewLayoutsByCard`, not the ladder's), each
+    found, and priced (`_restamp`)."""
+    import backend.api.gallery_frontier as gallery
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.setattr(gallery, "sharedSolPool", SolPool(tmp_path / "pool"))
+    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["H100-SXM"])) == 1
+    view = gallery.FrontierView("H100-SXM")
+    stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
+    walk = stored.shared_walk(view)
+    assert walk is not None
+    plan = gallery._walk_plan(gallery._resolve_one(MODEL)[1], view)
+    assert (walk["viewLayoutsByCard"]["H100-SXM"]
+            == plan["viewLayoutsByCard"]["H100-SXM"])
+    entry = gallery._restamp(MODEL, walk, "H100-SXM", view)
+    assert entry["layouts"]
+
+
+@pytest.mark.regression  # a model's Gallery layouts on two cards, twice
+def test_a_layouts_content_is_one_whichever_card_walks_it(monkeypatch,
+                                                           tmp_path):
+    """Oracle (docs R6): a layout's laws are kept once, under what they are a
+    function of (`sol_data.contentDigest`), and each environment's bundle
+    links to them. Kept with the cards in opposite orders — each job cold,
+    as a warm worker's — every bundle's record links the same content bundle
+    and reads the same bytes; and cards that answer the walk's recorded
+    decisions alike link one content bundle between them though their
+    environments differ (Llama-3.2-3B on B200 and B300: H100 would not, its
+    attention provider is FlashAttention 3, gated at [9.0, 10.0)), so the
+    second card walked nothing — counted, since each card walking its own
+    would keep the same bytes."""
+    import backend.api.gallery_frontier as gallery
+    from backend.api import offload
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    job = gallery._layoutLawsOnCards
+
+    def cold_job(item):
+        offload.clear_offline_worker_caches()
+        return job(item)
+
+    monkeypatch.setattr(gallery, "_layoutLawsOnCards", cold_job)
+    walked = []
+    walk = gallery._layout_laws
+    monkeypatch.setattr(gallery, "_layout_laws",
+                        lambda item: walked.append(item) or walk(item))
+    stored = gallery._Stored(MODEL, gallery._resolve_one(MODEL)[2])
+
+    def kept(pool, order):
+        monkeypatch.setattr(gallery, "sharedSolPool", pool)
+        walked.clear()
+        assert asyncio.run(gallery.keepSharedWalks(
+            MODEL, order)) == len(order)
+        # The second card reads the first's walk (`_layoutLawsOff`): one
+        # walk per layout, not one per environment. Equal content alone would
+        # not show it — each card walking its own keeps the same bytes.
+        layouts = {str(item[4]) for item in walked}
+        assert len(walked) == len(layouts), (len(walked), len(layouts))
+        out = {}
+        for card in order:
+            key = stored.serving_key(gallery.FrontierView(card)).identity.key
+            for name in pool.recordIds(key):
+                out[(card, name)] = (pool.content_key(key, name),
+                                     pool.record_digest(key, name))
+        return out
+
+    forward = kept(ServingLawPool(SolPool(tmp_path / "forward")),
+                   ["B200", "B300"])
+    backward = kept(ServingLawPool(SolPool(tmp_path / "backward")),
+                    ["B300", "B200"])
+    assert forward and forward == backward
+    shared = [name for (card, name), (content, _digest) in forward.items()
+              if card == "B200" and content is not None
+              and forward.get(("B300", name), (None,))[0] == content]
+    assert shared, "no layout's content is shared between the cards"
+
+
+
+@pytest.mark.regression  # a model's Gallery layouts walked on one card
+def test_the_request_path_reads_another_cards_kept_walk(monkeypatch,
+                                                        tmp_path):
+    """The Gallery's request path walks with the warm's producer
+    (`_layoutLawsOnCards`): a view whose environment has no bundle reads the
+    walk a sibling bundle kept where its card answers every recorded decision
+    alike — Llama-3.2-3B on B200 off B300's — and walks nothing; a view at
+    another HBM fraction reads no kept bundle (they are the producer
+    fraction's) and walks."""
+    import backend.api.gallery_frontier as gallery
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.setattr(gallery, "sharedSolPool",
+                        ServingLawPool(SolPool(tmp_path / "pool")))
+    assert asyncio.run(gallery.keepSharedWalks(MODEL, ["B300"])) == 1
+    walked = []
+    walk = gallery._layout_laws
+    monkeypatch.setattr(gallery, "_layout_laws",
+                        lambda item: walked.append(item) or walk(item))
+
+    def frontier(view):
+        walked.clear()
+        # What the read hands a view it cannot draw (`_frontier_read`).
+        got = {"walk": gallery._walk_plan(gallery._resolve_one(MODEL)[1],
+                                          view)}
+        entry = asyncio.run(gallery._compute_frontier(
+            MODEL, view, (gallery.NO_MEASUREMENTS, "none"), got))
+        assert not entry.get("error"), entry
+        return len(walked)
+
+    assert frontier(gallery.FrontierView("B200")) == 0
+    assert frontier(gallery.FrontierView("B200",
+                                         gpu_memory_fraction=0.8)) > 0
+
+
+@pytest.mark.regression  # two producers of one entry, one model, one card
+def test_the_warm_and_a_cold_request_build_one_entry(monkeypatch, tmp_path):
+    """Oracle: the entry a warm produces for a card equals the entry a cold
+    request produces for it — the layouts it lists and each context's
+    frontier points.
+
+    The two producers walk different sets: the warm walks the environment's
+    whole bundle (the Scaling ladder's rungs past the Gallery's 64-GPU
+    frontier included) and a request walks what the page draws. Only the
+    DRAWN set may reach the entry (`_restamp` reads `viewLayoutsByCard`);
+    with both read off the walked set, the warm's entry carried the ladder's
+    rungs and a request's did not, under one entry key. The repo's other
+    fixtures stub every layout source to one layout, so they cannot tell the
+    two sets apart.
+    """
+    import backend.api.gallery_frontier as gallery
+
+    snapshot_config(MODEL)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    view = gallery.FrontierView("H100-SXM")
+    resolved = gallery._resolve_one(MODEL)[1]
+    plan = gallery._walk_plan(resolved, view)
+    assert len(plan["layouts"]) > len(plan["drawLayouts"]), (
+        "the bundle must hold more than the page draws for this to test "
+        "anything")
+
+    def entry_of(layouts):
+        monkeypatch.setattr(gallery, "sharedSolPool",
+                            ServingLawPool(SolPool(tmp_path / str(len(layouts)))))
+        base = (MODEL, list(plan["cards"]), float(view.gpu_memory_fraction),
+                gallery._GALLERY_PRECISION.canonical())
+        with recording():
+            results = [gallery._layout_laws((*base, p)) for p in layouts]
+            return gallery._finish_frontier(MODEL, view, plan, results,
+                                            layouts)
+
+    warmed = entry_of(plan["layouts"])          # the warm's set
+    asked = entry_of(plan["drawLayouts"])       # a cold request's set
+    assert ([row["parallel"] for row in warmed["layouts"]]
+            == [row["parallel"] for row in asked["layouts"]])
+    assert warmed["frontier"] == asked["frontier"]

@@ -25,7 +25,6 @@ from backend.inference.sol_law import (
     FloorCard,
     LawGraph,
     cardBinding,
-    draftForwardsLaw,
     servingLawPoints,
     servingLawPoint,
     servingLawRecord,
@@ -38,7 +37,9 @@ DRAFT_MODEL = "deepseek-ai/DeepSeek-V3"
 NESTED_EXTREMUM_MODEL = "Qwen/Qwen3.8-Flash-Next"
 
 
-def _environment(gpu: str = "H100-SXM"):
+def _environment(gpu: str = "H100-SXM", **speculation):
+    """A walk's environment; `speculation` (`speculative_draft_tokens`, …)
+    walks it at a speculative verify width."""
     snapshot_config(MODEL)
     request = InferenceEstimateRequest(
         model_id=MODEL,
@@ -49,6 +50,7 @@ def _environment(gpu: str = "H100-SXM"):
         avg_input_tokens=4096,
         avg_output_tokens=256,
         selection_mode="envelope",
+        **speculation,
     )
     return resolve_estimate_environment(request)
 
@@ -144,8 +146,9 @@ def test_a_decode_floor_form_is_the_law_at_every_floor():
     floors is the law evaluated with those floors bound into the card
     (`cardBinding`) — a second road through the graph, not through the
     form. Exercises the link-latency arms of a TP2 all-reduce ladder and
-    the launch arms, across batches and verify widths."""
-    environment = _environment()
+    the launch arms, across batches and verify widths — of a speculating
+    walk, the width its symbol."""
+    environment = _environment(speculative_draft_tokens=2)
     parallel = ParallelConfig(tp_attention=2, tp_dense_ffn=2,
                               tp_moe_expert=2)
     record = servingLawRecord(
@@ -174,7 +177,8 @@ def test_a_decode_floor_form_is_the_law_at_every_floor():
     # Without the flag a point publishes the time alone.
     [[plain, _]] = servingLawPoints(
         record, card=card, contexts=(8192,), decodeBatches=(1, 64),
-        outputTokens=256, comm_latency_us=COMM_LATENCY_US_DEFAULT,
+        outputTokens=256, verifyWidth=3,
+        comm_latency_us=COMM_LATENCY_US_DEFAULT,
         launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
     assert "floors" not in plain["phases"]["decode"]
 
@@ -221,46 +225,43 @@ def test_a_batched_floor_form_is_the_point_one():
             decodeBatch=batch, **floors)
 
 
-def test_a_law_binds_no_card_of_another_walk_class():
-    """A law's terms are the rows of one walk, and which rows exist is a fact
-    of the card's walk class (`Card.klass`): a record names the card it was
-    walked on, and a card of another class can neither bind into its laws nor
-    carry capacity facts in it — it walks its own record. Without the gate
-    the symbols bind and the number looks right: DeepSeek-V4-Flash's H100
-    decode priced off a B300 walk carried four `quantise_activation` rows
-    H100's own walk does not have (260 rows against 256, +2.0% t_sol)."""
-    environment = _environment()
-    parallel = ParallelConfig(tp_attention=2, tp_dense_ffn=2,
-                              tp_moe_expert=2)
-    with pytest.raises(ValueError, match="card class"):
-        servingLawRecord(
-            environment, gpu_sku="H100-SXM", anchorContext=4096,
-            outputTokens=256, parallel=parallel,
-            capacityCards=("H100-SXM", "B200"), capacityContexts=(8192,))
+def test_a_law_binds_only_a_card_its_record_is_right_on():
+    """A law's terms are the rows of one walk and its tables name one set of
+    providers; a card enters a record only where it answers every decision
+    the record's walks and providers took alike (`recordOn`). Without the
+    gate the symbols bind and the number looks right: DeepSeek-V4-Flash's
+    H100 decode priced off a B300 walk carried four `quantise_activation`
+    rows H100's own walk does not have (260 rows against 256, +2.0% t_sol).
+    MiniMax-M2.7 ships FP8 weights: walked on H100 its matmuls run FP8
+    because the card lists the column (`peak_fp8`); H200 reads the record,
+    an A100 — a forged capacity fact or not — does not."""
+    model = "MiniMaxAI/MiniMax-M2.7"
+    snapshot_config(model)
+    parallel = ParallelConfig(tp_attention=8, tp_dense_ffn=8, ep_moe=8)
+    environment = resolve_estimate_environment(InferenceEstimateRequest(
+        model_id=model, gpu_sku="H100-SXM", parallel=parallel.to_dict(),
+        precision={"canonical": AS_SHIPPED.canonical()},
+        avg_input_tokens=4096, avg_output_tokens=256,
+        selection_mode="theoretical_only"))
     record = servingLawRecord(
         environment, gpu_sku="H100-SXM", anchorContext=4096,
         outputTokens=256, parallel=parallel,
         capacityCards=("H100-SXM", "H200"), capacityContexts=(8192,))
-    assert record["walked_on"] == "H100-SXM"
-    # B200 (compute capability 10.0) is refused even with a capacity fact
-    # forged for it: the gate is the binding, not the capacity lookup.
-    forged = {**record, "capacity": [
-        *record["capacity"], {**record["capacity"][0], "gpu_sku": "B200"}]}
-    with pytest.raises(ValueError, match="card class"):
-        cardBinding(forged, Card.of("B200"),
+    cardBinding(record, Card.of("H200"),
+                comm_latency_us=COMM_LATENCY_US_DEFAULT,
+                launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
+    facts = record["cards"]["capacity"]
+    forged = {**record, "cards": {**record["cards"], "capacity": [
+        *facts, {**facts[0], "gpu_sku": "A100-80G-SXM"}]}}
+    with pytest.raises(ValueError, match="answers otherwise"):
+        cardBinding(forged, Card.of("A100-80G-SXM"),
                     comm_latency_us=COMM_LATENCY_US_DEFAULT,
                     launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
-    with pytest.raises(ValueError, match="card class"):
-        servingLawPoint(forged, card=Card.of("B200"), context=8192,
+    with pytest.raises(ValueError, match="answers otherwise"):
+        servingLawPoint(forged, card=Card.of("A100-80G-SXM"), context=8192,
                         outputTokens=256, decodeBatch=8,
                         comm_latency_us=COMM_LATENCY_US_DEFAULT,
                         launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
-    # A record that does not say what it was walked on binds no card.
-    unnamed = {k: v for k, v in record.items() if k != "walked_on"}
-    with pytest.raises(KeyError):
-        cardBinding(unnamed, Card.of("H100-SXM"),
-                    comm_latency_us=COMM_LATENCY_US_DEFAULT,
-                    launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
 
 
 def test_cse_keeps_an_as_written_extremum_over_cases():
@@ -285,9 +286,9 @@ def test_cse_keeps_an_as_written_extremum_over_cases():
     record = servingLawRecord(
         environment, gpu_sku="RTX-4090", anchorContext=1024,
         outputTokens=256, parallel=parallel,
-        capacityCards=("RTX-4090",), capacityContexts=(1024,),
-        draft_forwards=draftForwardsLaw)
+        capacityCards=("RTX-4090",), capacityContexts=(1024,))
     law = record["phases"]["decode"]["law"]
+    assert "draft_forwards" in law["inputs"]
     assert law["definitions"]
     assert "program" not in law
     encoded = json.dumps(record, separators=(",", ":"))
@@ -301,25 +302,42 @@ def test_cse_keeps_an_as_written_extremum_over_cases():
         launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
     answer = graph.evaluate({**binding, "B": 1, "s_input": 1024,
                              "s_output": 256, "s_prefix": 0, "s_verify": 2,
-                             "rho": 0.8})
+                             "draft_forwards": 1, "rho": 0.8})
     assert 0 < answer["t_sol_s"] < 1
     for batch in (1, None):
         expected = servingLawPoint(
                 record, card=Card.of("RTX-4090"), context=1024,
                 outputTokens=256, decodeBatch=batch, prefillBatch=1,
-                verifyWidth=2, draftTokens=1, acceptanceRate=.8,
+                verifyWidth=2, draftTokens=1, countDraft=True,
+                acceptanceRate=.8,
                 comm_latency_us=COMM_LATENCY_US_DEFAULT,
                 launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
         other = servingLawPoint(
                 record, card=Card.of("RTX-4090"), context=1024,
                 outputTokens=256, decodeBatch=batch, prefillBatch=1,
-                verifyWidth=2, draftTokens=1, acceptanceRate=.6,
+                verifyWidth=2, draftTokens=1, countDraft=True,
+                acceptanceRate=.6,
                 comm_latency_us=COMM_LATENCY_US_DEFAULT,
                 launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
         assert (other["phases"]["decode"]["t_sol_s"]
                 == expected["phases"]["decode"]["t_sol_s"])
         assert (other["phases"]["decode"]["throughput"]["sol"]["per_gpu"]
                 != expected["phases"]["decode"]["throughput"]["sol"]["per_gpu"])
+    # The same walk read the other way: the target's verify alone, the
+    # draft's forwards bound to none.
+    verifyOnly = servingLawPoint(
+        record, card=Card.of("RTX-4090"), context=1024, outputTokens=256,
+        decodeBatch=1, prefillBatch=1, verifyWidth=2, draftTokens=1,
+        acceptanceRate=.8, comm_latency_us=COMM_LATENCY_US_DEFAULT,
+        launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
+    drafted = servingLawPoint(
+        record, card=Card.of("RTX-4090"), context=1024, outputTokens=256,
+        decodeBatch=1, prefillBatch=1, verifyWidth=2, draftTokens=1,
+        countDraft=True, acceptanceRate=.8,
+        comm_latency_us=COMM_LATENCY_US_DEFAULT,
+        launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
+    assert (0 < verifyOnly["phases"]["decode"]["t_sol_s"]
+            < drafted["phases"]["decode"]["t_sol_s"])
 
 
 def test_draft_rows_enter_the_collective_sidecar(monkeypatch):

@@ -561,7 +561,14 @@ symbols:
       same experts, under its own name because in a measurement cell that name
       is already the experts ONE LAUNCH runs (a grouped GEMM's bank, the ones
       the step's rows reach), which is a per-rank count and not this one.
-    derived: n_experts
+      A MEASUREMENT CELL'S AXIS AND NOT A FRAME SYMBOL: the exchange states it
+      (`benchmark_identity`, from `comm.route_fanout.placed`), nothing reads it
+      off a model's dim frame, and no component or model yaml binds it. It had
+      `derived: n_experts` until 2026-12-07, which filled it into every MoE
+      model's resolved dims and so published a third name for the same number
+      on every walk that has no exchange at all — `test_payload_fields` caught
+      it as a field in the payload nobody asked for.
+    used_by: kernel_bench routed-exchange identity (routed_all_to_all)
   n_expert_copies:
     kind: expert_copies
     shardable_by: [moe_copies]

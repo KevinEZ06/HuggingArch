@@ -53,8 +53,8 @@ def stored_key(table: Mapping[str, Any], entry: int, *,
                gpu: str) -> tuple[Key, dict[str, Any]]:
     """Entry `entry` of a serving-law measure table (`sol_law`'s
     `measure-points` schema) as the key a card looks up, and what the
-    selection reads of it beside the key. The table is a walk class's and
-    names no card: the card is stamped here, at the read, and nowhere
+    selection reads of it beside the key. The table is a walk's, shared by
+    every card it is right on, and names no card: the card is stamped here, at the read, and nowhere
     else."""
     fields = [column[entry] for column in table["keyColumns"]]
     shape_row = table["shapes"][fields[1]]
@@ -167,8 +167,10 @@ class MeasureMatrix:
 
     @classmethod
     def of_record(cls, table: Mapping[str, Any], *, card: Any,
-                  wanted: Sequence[tuple[int, int, int]]) -> "MeasureMatrix":
-        """One canonical record's compact measure table as a matrix."""
+                  wanted: Sequence[tuple[int, int, int, bool]]) -> "MeasureMatrix":
+        """One canonical record's compact measure table as a matrix: each
+        wanted point by its context, batch, K and whether the draft is
+        counted."""
         strings = table["strings"]
         keyColumns = table["keyColumns"]
         physical: list[Key] = []
@@ -194,22 +196,25 @@ class MeasureMatrix:
         labels: list[str] = []
         inputs: list[Any] = []
 
-        rows_for_points: dict[tuple[int, int, int], int] = {}
+        rows_for_points: dict[tuple[int, int, int, bool], int] = {}
         selected: list[Mapping[str, Any]] = []
-        for context, batch, draft_tokens in wanted:
+        for context, batch, draft_tokens, count_draft in wanted:
             for point in table["points"]:
                 if (int(point["context"]) == int(context)
                         and int(point["batch"]) == int(batch)
-                        and int(point.get("draftTokens", 0)) == int(draft_tokens)):
+                        and int(point["draftTokens"]) == int(draft_tokens)
+                        and bool(point["countDraft"]) == bool(count_draft)):
                     rows_for_points[
-                        (int(context), int(batch), int(draft_tokens))
+                        (int(context), int(batch), int(draft_tokens),
+                         bool(count_draft))
                     ] = len(selected)
                     selected.append(point)
                     break
             else:
                 raise KeyError(
                     f"the serving law has no measured point for {card.sku} "
-                    f"at {context} tokens, batch {batch}, K={draft_tokens}")
+                    f"at {context} tokens, batch {batch}, K={draft_tokens}"
+                    f"{' with the draft' if count_draft else ''}")
 
         # Fill this context's key-entry × op-label slot table once. The same
         # entry under another op label is another selection question; the same

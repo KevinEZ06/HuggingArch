@@ -795,6 +795,62 @@ def arch_fingerprint(spec: ArchSpec) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def arch_dims_fingerprint(resolved: ResolvedSpec) -> str:
+    """What a model IS to a walk, as one digest. Everything a walk of the
+    model ALONE reads, which is the structure (`arch_fingerprint` — a
+    rename or a re-parent is not a difference) and four things the
+    resolution took from the config:
+
+    - the values it bound the dims to;
+    - the `model_type` a dispatch can branch on;
+    - the precision the checkpoint ships the tensors no quant scheme
+      covers at (`shipped_dtype`, which is the spec's declaration, else
+      `config.torch_dtype` / the checkpoint header);
+    - what each appended stream resolved to. These are here because a
+      stream's `after:` / `before:` may name a config path directly
+      (`after: config.vision_config.deepstack_visual_indexes`), so a
+      config can move the walk without moving one bound dim.
+
+    Two resolutions that share the digest answer alike wherever the answer
+    takes no deployment: the serving frontier, the cache, the parameter
+    counts. `DeepSeek-R1 / V3.1 / V3` share one digest and `Kimi-K2-Base /
+    K2-Instruct` another, while `Kimi-K2-Thinking` (one config, another
+    quantisation) and `GLM-5.2` (one structure, other dims) stand on
+    their own.
+
+    The claim is the point — the Gallery draws ONE curve for a digest and
+    leaves the group's other checkpoints unchecked, so a fact left out
+    here is a curve silently not drawn. `test_declared_identities`
+    re-asks it the other way round: for every pair the corpus folds, it
+    walks both and compares what came out.
+
+    Three digests over the same spec, and they answer different questions:
+    `arch_fingerprint` is the structure alone (goldens, drift);
+    `ResolvedSpec.identity_hash` adds the dims, the `model_type` AND the
+    spec's name and source path, because a calibration row belongs to one
+    model; `fingerprint.spec_fingerprint` is the cache stamp of a spec's
+    own content; this one is the walk's inputs, identity dropped. No
+    machine path reaches any of them.
+
+    The shipped precision goes in as the dtype alone, not as the
+    `(dtype, source)` pair: the source says how the dtype was decided
+    ("checkpoint (config states float16, which decides nothing)"), which
+    is provenance and changes no walk. Hashing it would split a group
+    whose members agree on everything a walk reads.
+    """
+    streams = resolved.appended_streams()
+    payload = json.dumps(
+        [arch_fingerprint(resolved.spec),
+         dict(sorted(resolved.dim_values.items())),
+         (resolved.config or {}).get("model_type", ""),
+         resolved.shipped_dtype()[0],
+         {name: [list(s.iterations), list(s.writers)]
+          for name, s in sorted(streams.items())}],
+        sort_keys=True, ensure_ascii=False, default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 #: The library tier of this checkout. A loader built on another tree (a PR
 #: preview, a test fixture) loads its `models/` as that tree's, not the
 #: library's.

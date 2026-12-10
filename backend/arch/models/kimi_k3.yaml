@@ -138,6 +138,7 @@ blocks:
     outputs: [mlp_residual]
 
   block_kda_moe_start:
+    description: "AttnRes block start: the layer's input joins the history and the MLP's prefix sum restarts from the attention output"
     reads: [block_residual]
     graph:
       self_attention_res_norm.weight:   { op: parameter_vector, dim: d_model, weight_axes: [{ replicated: true }] }

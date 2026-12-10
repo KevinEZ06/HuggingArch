@@ -17,11 +17,14 @@ from pathlib import Path
 import pytest
 
 import backend.arch.eval.transforms as transforms
+import backend.code_trace.engine_hash as engine_hash
 import backend.fingerprint as fp
-from backend.fingerprint import engine_version, normalized_py_source
+from backend.code_trace.source import normalized_py_source
+from backend.fingerprint import engine_version
 from backend.arch.loader import SpecLoader
 from backend.inference.framework_bindings import FRAMEWORK_BINDINGS, ServingDeployment
 from backend.inference.fusion_plans import _load_fusion_plans_dir
+from backend.inference.gpu_specs import get_gpu
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
 from tests.snapshots import resolve_snapshot, shared_loader, snapshot_config
@@ -38,19 +41,24 @@ class _Engine:
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch):
         self.root = root
-        for sub in ("arch", "inference"):
-            shutil.copytree(Path(fp._ROOT) / sub, root / sub, ignore=shutil.ignore_patterns(
+        for sub in engine_hash.TREES:
+            shutil.copytree(Path(engine_hash.ROOT) / sub, root / sub, ignore=shutil.ignore_patterns(
                 "__pycache__", "snapshots"))
         self.monkeypatch = monkeypatch
-        monkeypatch.setattr(fp, "_ROOT", root)
+        # The engine trees are named where the hash of them is produced
+        # (`code_trace.engine_hash`), which both `fp` and the trace
+        # provider read: patching anywhere else would leave the versions
+        # reading the checkout while the edits land on the copy.
+        monkeypatch.setattr(engine_hash, "ROOT", root)
         monkeypatch.setattr(fp, "_FRAMEWORK_BINDINGS_DIR",
                             str(root / "inference" / "framework_bindings"))
         self.reload()
 
     def reload(self) -> None:
         """Re-read the copy: the loader, the plans, every memo."""
-        for cached in (fp.engine_code_version, fp.shared_data_version,
-                       fp._code_chunks, fp._binding_entries):
+        for cached in (engine_hash.engine_code_version,
+                       engine_hash.code_chunks, fp.shared_data_version,
+                       fp._binding_entries):
             cached.cache_clear()
         fp._FOOTPRINTS.clear()
         self.loader = SpecLoader(base_dir=str(self.root / "arch"))
@@ -77,8 +85,9 @@ class _Engine:
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     yield _Engine(tmp_path / "backend", monkeypatch)
-    for cached in (fp.engine_code_version, fp.shared_data_version,
-                   fp._code_chunks, fp._binding_entries):
+    for cached in (engine_hash.engine_code_version,
+                   engine_hash.code_chunks, fp.shared_data_version,
+                   fp._binding_entries):
         cached.cache_clear()
     fp._FOOTPRINTS.clear()
 
@@ -160,7 +169,8 @@ def test_every_op_fusion_meets_is_in_the_vocabulary(model_id):
     resolved = resolve_snapshot(model_id, shared_loader())
     vocabulary = fp.ModelFootprint(resolved).ops
     binding = FRAMEWORK_BINDINGS["vllm"].deployed(
-        ServingDeployment.at(gpu_sku="H100-SXM", activation_dtype="BF16"))
+        ServingDeployment.at(activation_dtype="BF16"))
+    gpu = get_gpu("H100-SXM")
     # Two structurally different shadings, each in both phases. TP8 creates
     # collectives and fused launches; DP+EP changes the MoE route's ownership.
     # Plain TP1 and PP2 repeat the vocabulary path without adding an op class.
@@ -169,7 +179,7 @@ def test_every_op_fusion_meets_is_in_the_vocabulary(model_id):
                      {"ep_moe": 8, "dp_attention": 8}):
         for phase in ("prefill", "decode"):
             result = analyze(resolved, parallel=ParallelConfig(**parallel),
-                             framework_binding=binding, batch_size=2,
+                             framework_binding=binding, gpu=gpu, batch_size=2,
                              avg_input_tokens=64, avg_output_tokens=0, phase=phase, breakdown=True)
             seen = {node.op for node in result.pre_program.nodes()
                     if node.op and not node.children}
@@ -191,8 +201,8 @@ def test_every_file_left_to_the_footprint_is_one_it_reads():
     components = (loader.component_names() | frozenset(loader._draft_lib)
                   | {name for spec in loader.all_specs().values()
                      for name in (spec.blocks or {})})
-    for path in fp._engine_files((".yaml", ".yml", ".csv")):
-        rel = path.relative_to(fp._ROOT)
+    for path in engine_hash.engine_files((".yaml", ".yml", ".csv")):
+        rel = path.relative_to(engine_hash.ROOT)
         if rel.parts[1] not in fp.ModelFootprint.DATA_DIRS:
             continue
         where = rel.parts[1:-1]

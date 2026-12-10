@@ -802,39 +802,6 @@ _register_q_kv_rmsnorm_quant("torch", "torch_fused_q_kv_rmsnorm_quant",
                              gains=TORCH_FLOAT)  # the reference widens any gain
 
 
-register(Provider(
-    library="torch", signature="allreduce_fused_rmsnorm",
-    kernel_impl="torch_allreduce_fused_rmsnorm",
-    import_name="torch",
-    serves=KernelSignature(signature="allreduce_fused_rmsnorm",
-                           activation=TORCH_FLOAT),
-    build=_torch_fused_add_rmsnorm_build,
-    # DISABLED, not deleted: its cells stay a visible gap rather than a
-    # measurement nobody can check. On one process the all-reduce is the
-    # identity, so this timed residual+RMSNorm and nothing else — and the
-    # reference omitted the collective too, so the cross-check agreed. The
-    # rows then said a `n_comm_ranks=8` all-reduce costs what a local norm
-    # costs; with the group now in the shape they would still be the fastest
-    # candidate of their own cell.
-    #
-    # Multi-process groups arrived and this stayed disabled, because a process
-    # per rank is only half of what it needs. The other half is a framework
-    # that fuses the two, and vLLM-Ascend does not: `npu_mm_all_reduce`,
-    # `matmul_all_reduce` and `all_reduce_fusion` are absent from the
-    # v0.30.0-a3 plugin, and GLM-5.3-Flash reaches the collective through
-    # plain `tensor_model_parallel_all_gather`
-    # (`vllm_ascend/models/glm5next/model.py:261`). The one kernel that
-    # looks like this — `npu_add_rms_norm_quant` — adds, norms and
-    # quantises without communicating at all.
-    disabled_reason=(
-        "vLLM-Ascend has no fused allreduce+rmsnorm launch (no "
-        "npu_mm_all_reduce / matmul_all_reduce / all_reduce_fusion in "
-        "v0.30.0-a3), so there is nothing on an NPU for this cell to "
-        "measure; on one process the all-reduce is the identity and the "
-        "row would say an 8-rank collective costs what a local norm does"),
-))
-
-
 _register_unary("silu", "torch_silu", lambda torch, F: F.silu)
 _register_unary("gelu", "torch_gelu", lambda torch, F: F.gelu)
 _register_unary("gelu_tanh", "torch_gelu_tanh",
@@ -873,6 +840,7 @@ _register_unary("rmsnorm_unscaled", "torch_rmsnorm_unscaled",
                 lambda torch, F: lambda x: x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)
                                                            + 1e-6))
 _register_unary("sum_reduce", "torch_sum_reduce", lambda torch, F: lambda x: x.sum(-2))
+_register_unary("max_reduce", "torch_max_reduce", lambda torch, F: lambda x: x.amax(-2))
 _register_unary("normalize_sum_one", "torch_normalize_sum_one",
                 lambda torch, F: lambda x: x / (x.sum(-1, keepdim=True) + 1e-6))
 

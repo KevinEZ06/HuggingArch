@@ -2,13 +2,10 @@
 
 By default the decode step is the target's verify forward alone. With
 `speculative_draft` set, the step also runs the draft: the model's MTP stack
-(`aux_kind: mtp`), priced by the same per-op machinery —
-
-  recursive (EAGLE): K draft forwards, 1 token per sequence each;
-  parallel (DFlash): one draft forward over K positions,
-
-where K is the number of draft tokens per step; the target verifies K + 1
-positions (the last accepted token plus the drafts).
+(`aux_kind: mtp`), priced by the same per-op machinery — EAGLE's K draft
+forwards, 1 token per sequence each, where K is the number of draft tokens per
+step; the target verifies K + 1 positions (the last accepted token plus the
+drafts).
 
 The draft is amortised per accepted token exactly as the verify is: the
 accepted tokens per step do not change, the step's time grows by the draft's.
@@ -177,39 +174,6 @@ class TestRecursiveDraft(unittest.TestCase):
         self.assertLess(weight, backbone)
 
 
-class TestParallelDraft(unittest.TestCase):
-
-    def test_one_forward_over_the_draft_positions(self):
-        """A parallel draft is one forward over the K positions it drafts:
-        every dense linear in it does K/2 times the work at K as at 2."""
-        k2 = _estimate(MTP_MODEL, 2, "parallel")
-        k4 = _estimate(MTP_MODEL, 4, "parallel")
-        for res, k in ((k2, 2), (k4, 4)):
-            d = _decode(res)["speculative_draft"]
-            self.assertEqual(d["forwards"], 1)
-            self.assertEqual(d["tokens_per_forward"], k)
-        lin2 = {r["aggregation_id"]: r["flops_per_rank"]
-                for r in k2["per_op_timing_draft"]
-                if r["op"] == "linear" and r["flops_per_rank"]}
-        lin4 = {r["aggregation_id"]: r["flops_per_rank"]
-                for r in k4["per_op_timing_draft"]
-                if r["op"] == "linear" and r["flops_per_rank"]}
-        self.assertTrue(lin2)
-        self.assertEqual(lin2.keys(), lin4.keys())
-        for agg, flops in lin2.items():
-            self.assertEqual(lin4[agg], 2 * flops, agg)
-
-
-    def test_one_draft_token_is_the_recursive_forward(self):
-        """At K = 1 the two styles run the same single 1-token forward."""
-        par = _decode(_estimate(MTP_MODEL, 1, "parallel"))["speculative_draft"]
-        rec = _decode(_estimate(MTP_MODEL, 1, "recursive"))["speculative_draft"]
-        self.assertEqual(par["tokens_per_forward"], 1)
-        self.assertEqual(par["per_forward"]["flops_per_step"],
-                         rec["per_forward"]["flops_per_step"])
-        self.assertEqual(par["t_sol_s"], rec["t_sol_s"])
-
-
 class TestDraftAmortisation(unittest.TestCase):
 
     def test_accepted_tokens_unchanged_and_divided_by_the_whole_step(self):
@@ -229,10 +193,9 @@ class TestDraftAmortisation(unittest.TestCase):
         """The phase total equals its rows, the draft's included."""
         from backend.inference.invariants import (
             _inv_flops_closure, _inv_phase_closure)
-        for style in ("recursive", "parallel"):
-            res = _estimate(MTP_MODEL, 3, style)
-            for r in _inv_phase_closure(res) + _inv_flops_closure(res):
-                self.assertTrue(r.passed, f"{style}: {r.name}: {r.detail}")
+        res = _estimate(MTP_MODEL, 3, "recursive")
+        for r in _inv_phase_closure(res) + _inv_flops_closure(res):
+            self.assertTrue(r.passed, f"{r.name}: {r.detail}")
 
     def test_batch_rescale_keeps_the_draft(self):
         """A rescale re-prices the draft too: at the anchor batch it
@@ -459,26 +422,23 @@ class TestRefusals(unittest.TestCase):
 
     def test_zero_draft_tokens_drafts_nothing(self):
         with self.assertRaises(ValueError):
-            _estimate(MTP_MODEL, 0, "parallel")
+            _estimate(MTP_MODEL, 0, "recursive")
 
     def test_a_wire_draft_of_zero_tokens_is_refused_as_of_refuses_it(self):
         # `of` and `from_wire` build the same value; the declaration that
-        # 0 draft tokens drafts nothing holds for both. A parallel draft of
-        # 0 tokens read back off the wire was a one-token forward
-        # (`s_verify or 1`) priced into decode.
+        # 0 draft tokens drafts nothing holds for both.
         from backend.arch.eval.program import Program
         from backend.inference.speculative_draft import SpeculativeDraft
         program = Program.of(resolve_snapshot(MTP_MODEL))
         reason = SpeculativeDraft.refusal(program, draft_tokens=0)
         self.assertIsNotNone(reason)
-        wire = SpeculativeDraft.of(
-            program, style="parallel", draft_tokens=2).to_wire()
+        wire = SpeculativeDraft.of(program, draft_tokens=2).to_wire()
         self.assertEqual(SpeculativeDraft.from_wire(wire).draft_tokens, 2)
         with self.assertRaises(ValueError) as ctx:
             SpeculativeDraft.from_wire({**wire, "draft_tokens": 0})
         self.assertIn(reason, str(ctx.exception))
         with self.assertRaises(ValueError):
-            SpeculativeDraft.of(program, style="parallel", draft_tokens=0)
+            SpeculativeDraft.of(program, draft_tokens=0)
 
     def test_endpoint_reports_the_estimate_refusal(self):
         snapshot_config(NO_MTP_MODEL)
@@ -524,7 +484,8 @@ class TestRefusals(unittest.TestCase):
                      "/inference/compute-graph"):
             with self.subTest(path=path):
                 resp = client.get(path, params={
-                    "model_id": MTP_MODEL, "speculative_window": 3})
+                    "model_id": MTP_MODEL, "gpu_sku": "H100-SXM",
+                    "speculative_window": 3})
                 self.assertEqual(resp.status_code, 422)
                 self.assertEqual(resp.json()["detail"],
                                  SPECULATIVE_WINDOW_RETIRED)

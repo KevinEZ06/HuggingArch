@@ -438,5 +438,87 @@ class TestABoundComponentKeepsItsRole(unittest.TestCase):
             self.assertGreater(checked, 0, stem)
 
 
+class TestOneDigestIsOneAnswer(unittest.TestCase):
+    """`arch_dims_fingerprint` claims that two checkpoints sharing a digest
+    answer alike wherever the answer reads the model alone. The Gallery
+    acts on that claim — it draws one curve for a digest and leaves the
+    group's other checkpoints unchecked — so the claim is asked here the
+    other way round: fold the corpus by the digest, then WALK both sides of
+    every pair and compare what came out. A fact the digest leaves out
+    (the shipped precision was one) shows up as two walks disagreeing, not
+    as a digest comparing itself with itself."""
+
+    @staticmethod
+    def _folded() -> dict:
+        """digest → the model ids the corpus folds under it, where >1."""
+        from backend.arch.loader import arch_dims_fingerprint
+        from backend.arch.snapshots import iter_snapshot_ids
+        groups: dict = {}
+        for model_id in sorted(iter_snapshot_ids()):
+            stem = model_id.replace("/", "__", 1)
+            config = json.loads((SNAPSHOTS / f"{stem}.json").read_text())["config"]
+            resolved = shared_loader().match(config, model_id=model_id)
+            if resolved is None:
+                continue
+            groups.setdefault(arch_dims_fingerprint(resolved), []).append(model_id)
+        return {d: ids for d, ids in groups.items() if len(ids) > 1}
+
+    def test_the_corpus_folds_the_checkpoints_a_reader_would_name(self):
+        """Not a count: the groups, by name. A spec edit that stops folding
+        DeepSeek-R1 onto V3 is a changed Gallery, and should say so here."""
+        folded = {frozenset(ids) for ids in self._folded().values()}
+        for group in [
+            {"deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-V3.1",
+             "deepseek-ai/DeepSeek-R1"},
+            {"deepseek-ai/DeepSeek-V3.2", "deepseek-ai/DeepSeek-V3.2-Exp"},
+            {"moonshotai/Kimi-K2-Base", "moonshotai/Kimi-K2-Instruct"},
+            {"zai-org/GLM-5", "zai-org/GLM-5.1"},
+        ]:
+            self.assertIn(frozenset(group), folded, sorted(folded))
+        # Not folded, and each for its own reason: another quantisation of
+        # one config, other dims under one structure, one structure at two
+        # sizes.
+        for apart in [
+            ("moonshotai/Kimi-K2-Instruct", "moonshotai/Kimi-K2-Thinking"),
+            ("zai-org/GLM-5", "zai-org/GLM-5.2"),
+            ("meta-llama/Llama-3.2-1B", "meta-llama/Llama-3.2-3B"),
+        ]:
+            for group in folded:
+                self.assertFalse(set(apart) <= group, f"{apart} folded: {group}")
+
+    def test_a_folded_pair_walks_to_the_same_answer(self):
+        """The oracle: the digest says these are one model to a walk, so
+        walk them and compare the answers a reader is shown — the sizes,
+        the shipped precision, the cache at a long context, the weight
+        bytes."""
+        for digest, ids in sorted(self._folded().items()):
+            answers = {}
+            for model_id in ids:
+                resolved = _resolved(model_id.replace("/", "__", 1))
+                analysis = Deployment(Program.of(resolved)).at(
+                    batch=1, input_tokens=1).analyze()
+                main = analysis.main_total()
+                cache = cache_view_from_analysis(analysis)
+                answers[model_id] = {
+                    "params": (int(main.params), int(main.active_params)),
+                    # The cost, not just the sizes: a fact the digest left
+                    # out can move the WALK without moving a parameter
+                    # count or a cache (a stream's `after:` read off the
+                    # config is exactly that shape), and a comparison of
+                    # sizes alone is blind to it.
+                    "flops": int(main.flops),
+                    "ops": [node.op for node in analysis.program.nodes()
+                            if node.op and not node.children],
+                    "cache_identity": cache.storage_identity,
+                    "cache_bytes_1m": cache.request_formula(1 << 20)["result_bytes"],
+                    "weight_bytes": sum(int(row.storage_bytes) * int(row.count)
+                                        for row in analysis.tensors()),
+                }
+            first, *rest = ids
+            for model_id in rest:
+                with self.subTest(digest=digest, a=first, b=model_id):
+                    self.assertEqual(answers[first], answers[model_id])
+
+
 if __name__ == "__main__":
     unittest.main()

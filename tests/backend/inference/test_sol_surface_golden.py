@@ -49,7 +49,8 @@ usable HBM on the card, so the estimate publishes no step at any batch
 either — there is nothing measured at one request for this file to pin, and
 the walk it used to take (which this file pinned on the grounds that every
 other card and batch was re-priced from it) is not taken, because a card
-class is re-priced from its own representative's walk and a class whose
+is re-priced from a walk taken on its environment's roomiest card (or one
+whose recorded decisions it answers alike), and an environment whose
 roomiest card refuses has no card that does not.
 
 So a refused cell pins what the budget answers without a step: the weight

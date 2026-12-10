@@ -1,22 +1,25 @@
 """One GPU, as an object, with its two views.
 
 A card was four field bags and a handful of free functions: the sheet row
-(`gpu_specs.GPUSpec`), its walk class (`framework_bindings.CardClass`), its
-memory and peaks (`capacity._CardStamp`, `capacity._GpuRooflines`), its
-interconnect (`comm_cost.Fabric`), and `card_class` / `_gpu_rooflines` /
-`topology` / `peak_flops_for_dtype` converting between them. Callers passed
-PIECES — a sku here, a `GPUSpec` there, six bandwidth fields and a topology
-splat somewhere else — which is how a card came to travel separately from
-the walk it was pricing, and how one card's rows came to be published as
-another's (`capacity.Card.refuse_unless_one_class`).
+(`gpu_specs.GPUSpec`), its walk facts, its memory and peaks
+(`capacity._CardStamp`, `capacity._GpuRooflines`), its interconnect
+(`comm_cost.Fabric`), and `_gpu_rooflines` / `topology` /
+`peak_flops_for_dtype` converting between them. Callers passed PIECES — a
+sku here, a `GPUSpec` there, six bandwidth fields and a topology splat
+somewhere else — which is how a card came to travel separately from the
+walk it was pricing, and how one card's rows came to be published as
+another's (now refused by the walk's recorded decisions,
+`capacity.walks_on`).
 
 `Card` is the one way to name a card. It owns its two views and they stay
 two distinct TYPES, because the whole point of the split is that one of
 them may enter a key and the other may not:
 
-  * `Card.klass` -> `CardClass` — the STRUCTURAL facts: what a framework's
-    dispatch reads of the card and which peak columns the sheet lists.
-    These change a walk's rows, so they are what a walk is keyed by.
+  * `Card.environment` -> `CardEnvironment` — the STRUCTURAL facts: what a
+    framework's dispatch reads of the card and which peak columns the sheet
+    lists, as the variables a build asks. These change a walk's rows: a
+    walk records the decisions it took of them, and a store of walks is
+    partitioned by them (`CardEnvironment.key`).
   * `Card.price(fraction)` -> `CardPrice` — the HBM a rank budgets, the
     peaks it computes and reads at, and its fabric. These change only
     numbers, so they are substituted into an already-walked row and never
@@ -44,7 +47,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from .comm_cost import Fabric
-from .framework_bindings import CardClass, card_class
+from .framework_bindings import CardEnvironment
 from .gpu_specs import (GPUSpec, get_gpu, gpus_per_node, hbm_bytes,
                         inter_bw_label, intra_bw_label, peak_flops_for_dtype,
                         peak_hbm_bw, peak_inter_bw_bytes_per_sec,
@@ -58,7 +61,7 @@ class CardPrice:
 
     How much memory a rank has and how fast it computes, reads and talks.
     Stated once because it is asked twice: when a walk is prepared on a
-    card and when a prepared walk is moved to another card of its class
+    card and when a prepared walk is moved to another card
     (`capacity._restamp_gpu`). The second statement of this arithmetic is
     how one card comes to be priced two ways.
 
@@ -161,11 +164,12 @@ class Card:
         return self.spec.sku
 
     @property
-    def klass(self) -> CardClass:
-        """This card's WALK class (`framework_bindings.CardClass`): the
-        facts that change a walk's rows, and the only view of a card a walk
-        may be keyed by."""
-        return card_class(self.spec)
+    def environment(self) -> CardEnvironment:
+        """This card as a build asks it (`framework_bindings.
+        CardEnvironment`): every fact a dispatch or a launch's peak choice
+        reads of it, the variables a walk's recorded card decisions are
+        answered in."""
+        return CardEnvironment.of(self.spec)
 
     def price(self, *, gpu_memory_fraction: float) -> CardPrice:
         """This card's PRICE when a rank budgets `gpu_memory_fraction` of
@@ -193,60 +197,3 @@ class Card:
         do not have.
         """
         return Fabric.of(self.spec, step_latency)
-
-    def walks_alike(self, other: "Card") -> bool:
-        """Whether a walk made on this card may be read on `other`: when
-        the two are one walk class (`klass`), and never otherwise.
-
-        `other` is a `Card`, not a SKU: a caller that still has a name
-        asks `Card.of` for the card, so an unknown SKU is refused where
-        the card is named rather than read here as "a different class".
-        """
-        if not isinstance(other, Card):
-            raise TypeError(
-                f"a card's walk class is compared against another Card, not "
-                f"{other!r}; `Card.of(sku)` names one (and refuses a SKU the "
-                f"sheet does not know)")
-        return self.klass == other.klass
-
-    def refuse_unless_one_class(self, asked: "Card") -> None:
-        """Refuse `asked` unless this card's walk may be re-priced on it.
-
-        The one statement of that rule, because a walk reaches another card
-        by more than one road: its PREPARATION moves
-        (`capacity._restamp_gpu`: the card's memory and peaks), its ROWS
-        move (`capacity._point_rows`: every row's law read at the other
-        card's peaks and fabric), and a kept class sweep moves a step's
-        form (`the serving-law pool`). Each asks here; none says it again.
-
-        The graph does not mention the SKU — but it does mention the card's
-        CLASS (`framework_bindings.CardClass`: what a framework's dispatch
-        reads of the card, and the peak columns the sheet lists), because
-        two cards a dispatch answers differently fuse the same graph
-        differently, and the launches a step runs in a quantised format are
-        chosen per card too (`serving.build_serving_layers`). So a walk
-        reads on another card of ITS OWN class and no further: a
-        (layout × GPU) sweep pays the walk once per (ParallelConfig, card
-        class) and re-prices within each class
-        (`parallel_sweep.class_cards` names the cards of one class).
-
-        A card of another class is REFUSED, not re-priced. It is the one
-        way this reuse can be wrong and the number still look reasonable:
-        anchoring a whole series on one card priced Kimi-K3's Hopper and
-        Blackwell decode steps off an RTX-4090 walk — 1092 rows where that
-        card's own walk has 1012, because vLLM gates `fused_kda_decode` at
-        compute capability 9.0 and Ada is 8.9 — and published it as those
-        cards' answer. On the row road the same crossing priced
-        DeepSeek-V4-Flash's B200 prefill off an H100-SXM walk: 270 rows
-        where B200's own walk has 274, with the routed activation at BF16
-        where that card runs it in FP8 (8192 B/row against 4224). Walk the
-        other class instead.
-        """
-        if self.walks_alike(asked):
-            return
-        raise ValueError(
-            f"this walk is {self.sku}'s, whose card class is "
-            f"{self.klass.key()}; {asked.sku} is class {asked.klass.key()}, "
-            "which walks the graph differently (its framework dispatch or "
-            "its peak columns differ). A prepared walk restamps within one "
-            f"class only — walk {asked.sku}'s class to price it")

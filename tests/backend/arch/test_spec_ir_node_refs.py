@@ -208,7 +208,7 @@ class TestSynthesizedNodesCarryProvenance(unittest.TestCase):
                     parallel=ParallelConfig(),
                     framework_binding=get_binding("vllm"),
                     batch_size=1, avg_input_tokens=1, avg_output_tokens=0,
-                    breakdown=False,
+                    breakdown=False, gpu=None,
                 )
                 if not ar.fusion_matches:
                     self.skipTest(f"{model}: no fusion patterns matched")

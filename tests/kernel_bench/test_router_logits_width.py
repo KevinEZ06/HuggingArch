@@ -50,7 +50,7 @@ def _binding(framework: str, *, declared: bool = True):
     from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
     binding = get_binding(framework).deployed(
-        ServingDeployment.at(gpu_sku="B200", activation_dtype="BF16"))
+        ServingDeployment.at(activation_dtype="BF16"))
     # Stripping the declaration is how each assertion below is shown to be
     # about the declaration and not about something else the walk already did.
     return binding if declared else dataclasses.replace(binding,
@@ -124,6 +124,7 @@ def test_the_walk_bills_the_router_edge_at_that_width(framework):
     `act_dtype` had moved would be `traffic.weight_promotion`'s subject, which
     this is not.
     """
+    from backend.inference.gpu_specs import get_gpu
     from backend.inference.parallel_config import ParallelConfig
     from backend.inference.pipeline import analyze
     from tests.snapshots import resolve_snapshot
@@ -131,7 +132,7 @@ def test_the_walk_bills_the_router_edge_at_that_width(framework):
     snapshot = resolve_snapshot("deepseek-ai__DeepSeek-V4-Flash")
     result = analyze(
         snapshot, parallel=ParallelConfig(),
-        framework_binding=_binding(framework),
+        framework_binding=_binding(framework), gpu=get_gpu("B200"),
         batch_size=1, avg_input_tokens=128, avg_output_tokens=1,
         phase="prefill", breakdown=True)
     rows = {}
@@ -190,23 +191,26 @@ def test_a_cardless_walk_takes_the_requirement_and_no_launch():
     resolution followed it through, publishing `missing_deployment_fact:`
     gaps for candidates nothing had been asked to supply.
     """
-    from backend.inference.framework_bindings import (ServingDeployment,
+    from backend.inference.framework_bindings import (CardEnvironment,
+                                                      ServingDeployment,
                                                       get_binding)
     from backend.inference.parallel_config import ParallelConfig
     from backend.inference.pipeline import analyze
     from tests.snapshots import resolve_snapshot
 
     # No card and no platform: the ordering table is absent, so a candidate
-    # that needs one is unavailable rather than selected.
+    # that needs one is unavailable rather than selected. The binding carries
+    # no card; the walk is handed none (`gpu=`).
     binding = get_binding("vllm").deployed(
         ServingDeployment.of(activation_dtype="BF16"))
-    assert binding.deployment.peak_families == (), "a walk with no card"
+    card = None
+    assert not CardEnvironment.of(card).known, "a walk with no card"
     assert binding.unavailable_precision_launches_for(), (
         "the case only bites where a candidate went unavailable"
     )
     result = analyze(
         resolve_snapshot("deepseek-ai__DeepSeek-V4-Flash"),
-        parallel=ParallelConfig(), framework_binding=binding,
+        parallel=ParallelConfig(), framework_binding=binding, gpu=card,
         batch_size=1, avg_input_tokens=128, avg_output_tokens=1,
         phase="prefill", breakdown=True)
     precision = result.analysis.resolved_precision
@@ -216,7 +220,7 @@ def test_a_cardless_walk_takes_the_requirement_and_no_launch():
     # This line is the discriminating one, not the one above: before the fix
     # `with_launches([])` stored `()` too, so `launches` read empty either
     # way, and what gave the defect away was the card it had been handed.
-    assert precision.launch_peak_families is None
+    assert precision.card is None
     invented = [row for row in result.per_op_timing
                 if row.get("launch_gaps")]
     assert not invented, [

@@ -235,9 +235,21 @@ class BlockMeta:
     # declared on that layer and its layers are numbered in it.
     iteration_owner: Tuple[int, ...] = ()
     # The short name this template goes by (`MLA + MoE FFN`,
-    # `derive_block_label`): every page shows a block by it; the template
-    # name stays its identity. Copied at enumerate.
+    # `derive_block_label`): every page that shows the template as a whole
+    # names it by it; the template name stays its identity. When two
+    # templates of a stack would read the same, it says where each runs in
+    # the stack (`· layers 4, 6, …, 60 (every 2)`) — a fact about all its
+    # layers, so a view that draws only some of them uses `bare_name`.
+    # Copied at enumerate.
     short_name: str = ""
+    # `short_name` without where the template runs (`derive_block_label`
+    # alone): what a card drawing some of its layers calls it, the card's
+    # own layers standing beside it.
+    bare_name: str = ""
+    # The template's declared one-line `description:` — what it does that
+    # its name does not say (Kimi-K3's AttnRes block-write layer binds the
+    # same components as the layers around it). Empty when none is declared.
+    description: str = ""
     # The name of the KIND of block the template is: told apart from the
     # other templates of its stack by the wrapper it calls, not by the
     # components bound into its slots (`distinct_block_labels`,
@@ -245,7 +257,7 @@ class BlockMeta:
     # a component they bind (DeepSeek-V4.1's KV-owning and KV-borrowing CSA
     # layers); a wrapper that carries a module of its own (its Engram
     # layers' `dsv41_hc_block_engram`) is another kind. A view that shows
-    # the stack by kind groups on it; `short_name` names each member.
+    # the stack by kind groups on it and names each member by `bare_name`.
     family_name: str = ""
     # What tells this template from the other templates of its kind in its
     # stack: each innermost slot bound differently among them, the

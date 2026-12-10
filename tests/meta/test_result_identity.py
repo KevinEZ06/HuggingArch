@@ -137,7 +137,8 @@ def test_only_of_walk_names_a_walk():
     """A WALK has one name (`scope.of_walk`).
 
     A walk is the expensive half of every published number and it is shared
-    across the cards of one class, so two consumers that compose their own
+    across the cards that answer its recorded decisions alike, so two
+    consumers that compose their own
     key over the same facts cannot share one entry — which is exactly why
     the Gallery's walk and the Scaling sweep's walk used to be two 33 GB
     towers of the same work. The hazard is a `kind` string with "walk" in
@@ -152,24 +153,26 @@ def test_only_of_walk_names_a_walk():
     assert offenders == [], (
         "a walk keyed by something other than scope.of_walk: a walk is "
         "named by the facts its ROWS are a function of (model, layout, card "
-        f"class, precision, bound pp stage, anchor). got {offenders}")
+        f"environment, precision, bound pp stage, anchor). got {offenders}")
 
 
 def test_the_gallery_asks_for_its_walk_by_that_name():
     """The one consumer that already had a keyed, cached, shared walk tier
     reads the shared name, so its entry and a sweep's can be the same
-    entry. Pins the two properties the key must have: cards of one walk
-    class share it, cards of different classes cannot."""
+    entry. Pins the two properties the key must have: cards of one
+    environment (`CardEnvironment.key()`) share it, cards of different
+    environments do not — they share a walk's laws by content where its
+    recorded decisions answer alike, never by this name."""
     from backend.api import gallery_frontier as gf
 
     stored = gf._Stored("meta-llama/Llama-3.2-3B", "rv1")
-    one_class = gf.FrontierView("H100-SXM")
-    # H100-SXM and H200 are one walk class: one walk serves both.
+    one_env = gf.FrontierView("H100-SXM")
+    # H100-SXM and H200 are one environment: one bundle name serves both.
     walkKey = lambda view: stored.walk_identity(view).key
-    assert walkKey(one_class) == walkKey(gf.FrontierView("H200"))
-    # B200 is another (compute capability 10.0): not representable as this
-    # entry, rather than merely refused when read.
-    assert walkKey(one_class) != walkKey(gf.FrontierView("B200"))
+    assert walkKey(one_env) == walkKey(gf.FrontierView("H200"))
+    # B200 is another environment (compute capability 10.0): its bundle is
+    # another entry, not this one.
+    assert walkKey(one_env) != walkKey(gf.FrontierView("B200"))
     # Not the floors, and not the card itself.
-    floors = one_class._replace(comm_latency_us=99.0, launch_floor_us=99.0)
-    assert walkKey(floors) == walkKey(one_class)
+    floors = one_env._replace(comm_latency_us=99.0, launch_floor_us=99.0)
+    assert walkKey(floors) == walkKey(one_env)

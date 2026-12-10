@@ -6,6 +6,9 @@ import type { PrecisionReport } from "../precision";
 import type { MeasuredCoverage } from "../measured";
 import type { CommChoice } from "../comm";
 import type { CitedAnchor } from "../SourceAnchor";
+// Type-only (erased at build): the graph request's vocabulary, so a wire
+// value that names a forward is the same word the query sends.
+import type { GraphForward } from "./ComputeGraph";
 
 /** The four bounds of the row roofline (`row_roofline.BOUNDS`). */
 export type RowBound = "compute" | "memory" | "comm" | "launch";
@@ -216,11 +219,16 @@ export type CommPhase = {
 };
 
 export type SpeculativeDraftTerm = {
-  style: "recursive" | "parallel";
   stacks: string[];
   draft_tokens: number;
   forwards: number;
   tokens_per_forward: number;
+  /** Which forward of the step this term's per-op rows were timed on, as
+   *  the backend names it (`SpeculativeDraft.FORWARD`) — what a graph drawn
+   *  for those rows asks for. Read, never written here, and required: a
+   *  draft table that did not know its own forward would quietly open the
+   *  verify forward's picture, which is the defect this field closes. */
+  forward: GraphForward;
   flops_per_step: number;
   total_bytes: number;
   t_sol_s: number | null;
@@ -265,6 +273,9 @@ export type SourceBadge = {
 export type PerOpRow = {
   spec_id?: string;
   aggregation_id?: string;
+  /** The row's node in the walk it was timed on — the identity it shares
+   *  with that walk's graph node (`findFusedNode`). */
+  uid?: number;
   op?: string;
   name?: string;
   display_path?: string;
@@ -573,10 +584,8 @@ export type Estimate = {
   disagg_handoff?: {
     kv_transfer?: {
       per_request_kv_bytes?: number;
-      // Null where the card states no bandwidth for the link the handoff
-      // crosses (`unavailable_reason` says which): absent, not 0 GB/s.
-      link_bw_gbps?: number | null;
-      handoff_latency_s?: number | null;
+      link_bw_gbps?: number;
+      handoff_latency_s?: number;
     };
     rate_match?: {
       decode_to_prefill_time_ratio?: number;
@@ -585,13 +594,6 @@ export type Estimate = {
     };
   };
 };
-
-/** A link bandwidth in GB/s, or "—" where there is none to show: a link the
- *  card does not state is not a link of 0 GB/s. */
-function fmtLinkBw(gbps: number | null | undefined): string {
-  if (gbps == null || !Number.isFinite(gbps) || gbps <= 0) return "—";
-  return gbps.toFixed(0) + " GB/s";
-}
 
 function fmtLatency(s: number | null | undefined): string {
   if (s == null || !Number.isFinite(s)) return "—";
@@ -649,7 +651,7 @@ export function ResultSummary({ result }: { result: Estimate }) {
             <ul className="list-disc list-inside space-y-0.5">
               <li>
                 KV transfer: <span className="font-mono">{formatGiB(kv.per_request_kv_bytes || 0)}</span> / request
-                {" "}over <span className="font-mono">{fmtLinkBw(kv.link_bw_gbps)}</span> link
+                {" "}over <span className="font-mono">{(kv.link_bw_gbps || 0).toFixed(0)} GB/s</span> link
                 {" "}→ <span className="font-mono">{fmtLatency(kv.handoff_latency_s)}</span> latency
               </li>
               <li>

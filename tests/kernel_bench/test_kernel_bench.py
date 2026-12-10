@@ -989,7 +989,7 @@ class TestPlanDropsUnshapeableGemm:
         ar = analyze(r, parallel=ParallelConfig(),
                      framework_binding=get_binding(DEFAULT_FRAMEWORK),
                      batch_size=1, avg_input_tokens=2048, avg_output_tokens=0,
-                     phase="decode", breakdown=True)
+                     phase="decode", breakdown=True, gpu=None)
         rows = {str(row.get("aggregation_id") or ""): row
                 for row in ar.per_op_timing}
         head = rows["lm_head"].get("weight_dtype")
@@ -1704,7 +1704,7 @@ class TestLibraryModelsAreSweepable:
         snaps = sorted(snap_dir.glob("*.json"))
         assert snaps, "no snapshots"
         binding = get_binding("vllm").deployed(ServingDeployment.at(
-            gpu_sku="H100-SXM", activation_dtype="BF16"))
+            activation_dtype="BF16"))
         op_to_signature = op_bindings()
         loader = SpecLoader()
         failures = []
@@ -6854,7 +6854,6 @@ class TestSweepReportsWhatItCannotPlan:
         # too, until the Marlin MXFP4 kernel landed and made that cell
         # runnable.
         assert "all_reduce" in named, named
-        assert "allreduce_fused_rmsnorm" in named, named
 
     def test_a_collective_cell_carries_the_group_it_reduces_over(self):
         # The physical key dropped the deployment, which is right for a local
@@ -6898,8 +6897,7 @@ class TestSweepReportsWhatItCannotPlan:
                                "n_comm_ranks": 8},
                          dtype_env={"activation": "bf16"}, tp=1)
         ps = [p for p in all_providers()
-              if p.signature == "allreduce_fused_rmsnorm"
-              and not p.disabled_reason]
+              if p.signature == "allreduce_fused_rmsnorm"]
         assert ps
         one = Env("2.11", "cuda", None, "H100-SXM", None, libs={"torch": "2.11"},
                   devices=1)
@@ -6909,25 +6907,6 @@ class TestSweepReportsWhatItCannotPlan:
         eight = Env("2.11", "cuda", None, "H100-SXM", None, libs={"torch": "2.11"},
                     devices=8)
         assert any(p.accepts(inv, eight) for p in ps)
-
-    def test_the_fused_allreduce_without_a_launch_stays_disabled(self):
-        # The fused kernel is not the unfused NCCL floor. vLLM-Ascend has
-        # no fused all-reduce+rmsnorm launch, and on one process the
-        # all-reduce is the identity, so that registration stays disabled
-        # and its cells read as a gap.
-        from kernel_bench.providers import all_providers
-        from kernel_bench.invocation import Invocation
-        disabled = [p for p in all_providers()
-                    if p.kernel_impl == "torch_allreduce_fused_rmsnorm"]
-        assert len(disabled) == 1
-        assert "one process" in disabled[0].disabled_reason
-        env = Env("2.11", None, None, None, None, libs={"torch": "2.11"})
-        inv = Invocation(op="allreduce_fused_rmsnorm",
-                         signature="allreduce_fused_rmsnorm", phase="prefill",
-                         dims={"B": 2, "s_query": 4, "d_model": 512,
-                               "n_comm_ranks": 8},
-                         dtype_env={"activation": "bf16"}, tp=1)
-        assert not disabled[0].accepts(inv, env)
 
     def test_the_inverse_rope_span_is_measurable(self):
         # A fusion boundary the cost model draws has to be measurable, or

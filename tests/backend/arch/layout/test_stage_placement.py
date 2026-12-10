@@ -93,13 +93,13 @@ model:
   - name: mtp
     group: true
     aux_kind: {mtp}
-    inputs: [norm]
+    inputs: [{mtp_in}]
     checkpoint: {{ prefix: mtp.blocks, index: local }}
     layers:
       - name: mtp.blocks
         template: blk
         repeat: "1"
-        inputs: [norm]
+        inputs: [{mtp_in}]
         streams:
           hidden: {{ carries: true }}
       - {{ name: mtp_logits, op: linear, boundary_role: output_head,
@@ -120,9 +120,11 @@ def _load(text, model_type):
             model_id=model_type)
 
 
-def _struct(model_type="sp_struct", vision="vision", mtp="mtp"):
+def _struct(model_type="sp_struct", vision="vision", mtp="mtp",
+            mtp_in="norm"):
     return Program.of(_load(STRUCT.format(model_type=model_type,
-                                          vision=vision, mtp=mtp),
+                                          vision=vision, mtp=mtp,
+                                          mtp_in=mtp_in),
                             model_type))
 
 
@@ -222,6 +224,29 @@ def test_a_head_stack_runs_after_its_latest_input():
     assert ("stack", "mtp") not in placement.pulled
 
 
+def test_an_aux_stack_names_the_one_stage_it_runs_on():
+    """`stack_stage` answers where a whole aux stack runs — for the reader
+    that must build or draw something which runs in that stack alone (a
+    speculative draft forward, `SpeculativeDraft.walk`).
+
+    The answer is the placement's, not the mesh's. A head reading the last
+    norm runs on the last stage, and `pp - 1` would have said so too; a
+    head reading an EARLY layer runs where that layer is, and `pp - 1`
+    would be wrong — which is why the reader asks here. Both are the same
+    answer the per-node accessor gives, and a stack the layout does not
+    place whole is refused rather than answered for.
+    """
+    late = _placed(_struct(), 4)
+    assert late.stack_stage("mtp") == _stage_of(late, "mtp_logits") == 3
+
+    early = _placed(_struct(model_type="sp_early", mtp_in="enc"), 4)
+    assert early.stack_stage("mtp") == _stage_of(early, "mtp_logits")
+    assert early.stack_stage("mtp") < 3, "a head reading enc runs where enc is"
+
+    with pytest.raises(ValueError, match="no aux stack"):
+        late.stack_stage("enc")
+
+
 def test_non_contiguous_layer_indices_are_placed_per_iteration():
     """gpt-oss alternates two templates (even and odd layers). At pp = 2
     each iteration is placed by the partition, and the cut hands on the exit
@@ -317,7 +342,7 @@ def test_renaming_an_aux_kind_cannot_move_placement(pp):
     swapped = _struct("sp_kind_a", vision="audio", mtp="speculative")
     assert _snapshot(_placed(swapped, pp)) == reference
     renamed = _load(STRUCT.format(model_type="sp_kind_a", vision="vision",
-                                  mtp="mtp"), "sp_kind_a")
+                                  mtp="mtp", mtp_in="norm"), "sp_kind_a")
     for layer in renamed.spec.model:
         if layer.group:
             object.__setattr__(layer, "aux_kind", f"renamed_{layer.name}")

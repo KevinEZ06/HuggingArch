@@ -30,7 +30,7 @@ def _serving(resolved, phase="decode"):
     result = analyze(
         resolved, parallel=ParallelConfig.from_dict({}),
         framework_binding=get_binding("vllm"), batch_size=1,
-        avg_input_tokens=4, avg_output_tokens=0, phase=phase, breakdown=False)
+        avg_input_tokens=4, avg_output_tokens=0, phase=phase, breakdown=False, gpu=None)
     graph = serialize_post_tree(
         result.post_tree, resolved, pre_tree=result.comm_tree,
         fusion_matches=result.fusion_matches, program=result.program,

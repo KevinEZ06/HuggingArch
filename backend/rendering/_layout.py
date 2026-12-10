@@ -5,16 +5,23 @@ actual layer-index order: contiguous runs of one block kind collapse into
 single cards, periodic interleavings (hybrid attention) collapse into a
 single "cycle container" with per-position inner cards.
 
-A card is one block KIND (`BlockMeta.family_name`, `CSA + MoE FFN`), not
-one template: the templates of a kind that differ only in a component they
+A card is a run of one block KIND (`BlockMeta.family_name`), not of one
+template: the templates of a kind that differ only in a component they
 bind (DeepSeek-V4.1's KV-owning and KV-borrowing CSA layers) are its
 `variants`, each with its own layers and its own expandable block. Cutting
 a card at every template change would split the stack wherever a layer
 owns some state the next ones reuse.
 
+A card draws some of a template's layers, so its name never says where the
+template runs in the whole stack (`BlockMeta.short_name` does): a card of
+one template reads its `bare_name`, a card of several the kind, each
+variant its `bare_name` and, when the components it binds do not tell it
+from the others, its declared `description`. The card's own layers stand
+beside the name.
+
 Pure layout — the per-index map is the stack's block invocations
-(`BlockMeta.layer_indices`), plus the `block_label_fn` callback the
-architecture view supplies. No spec / engine modification, no rendering /
+(`BlockMeta.layer_indices`), plus the `block_detail_fn` callback the
+architecture view supplies for a block's detail line. No spec / engine modification, no rendering /
 styling.
 """
 from __future__ import annotations
@@ -32,7 +39,7 @@ def _layers_label(indices: Sequence[int]) -> str:
 
 def layout_assignments_in_order(
     metas,
-    block_label_fn: Callable[[str, int, int], tuple],
+    block_detail_fn: Callable[[str, int], tuple],
 ) -> List[dict]:
     """Render an `assignments:` stack as cards in actual layer-index
     order, collapsing periodic interleavings into a single cycle card.
@@ -97,15 +104,23 @@ def layout_assignments_in_order(
         return (shown[0] if len(shown) == 1
                 else f"{shown[0]} … {shown[-1]}")
 
+    def _described(tmpl: str) -> dict:
+        """A variant's declared `description`, when it has one: what tells
+        it from the card's other variants when the components they bind
+        do not (Kimi-K3's AttnRes block start)."""
+        text = meta_of[tmpl].description
+        return {"description": text} if text else {}
+
     def _card(indices: List[int], where: str, count: int) -> dict:
         """One card for the layers `indices`, all of one kind, standing
         for `count` layers: the block itself when one template runs them,
-        else the kind with each template as a variant."""
+        else the kind with each template as a variant (module docstring
+        for how each is named)."""
         by_tmpl: Dict[str, List[int]] = {}
         for idx in indices:
             by_tmpl.setdefault(idx_to_tmpl[idx], []).append(idx)
         first = idx_to_tmpl[indices[0]]
-        label, is_moe, detail = block_label_fn(first, count, 1)
+        is_moe, detail = block_detail_fn(first, count)
         card = {
             "type": "moe_block" if is_moe else "dense_block",
             "detail": f"{where} · {detail}",
@@ -113,7 +128,8 @@ def layout_assignments_in_order(
             "layers": list(indices),
         }
         if len(by_tmpl) == 1:
-            return {"name": label, **card, "template": first}
+            return {"name": meta_of[first].bare_name, **card,
+                    "template": first}
         # The slots bound differently among THIS card's variants.
         bound = [{slot: name for slot, name, _text in meta_of[t].distinct_slots}
                  for t in by_tmpl]
@@ -121,9 +137,10 @@ def layout_assignments_in_order(
                   if len({b.get(slot) for b in bound}) > 1}
         variants = []
         for tmpl, at in by_tmpl.items():
-            v_label, v_moe, _detail = block_label_fn(tmpl, len(at), 1)
+            v_moe, _detail = block_detail_fn(tmpl, len(at))
             variants.append({
-                "name": v_label,
+                "name": meta_of[tmpl].bare_name,
+                **_described(tmpl),
                 "type": "moe_block" if v_moe else "dense_block",
                 "detail": f"{_named(at)} · ×{len(at)}",
                 "expandable": True,
@@ -136,7 +153,7 @@ def layout_assignments_in_order(
                           for slot, name, text in meta_of[tmpl].distinct_slots
                           if slot in differ],
             })
-        return {"name": meta_of[first].family_name or label, **card,
+        return {"name": meta_of[first].family_name, **card,
                 "variants": variants}
 
     def _emit_runs_in_range(lo: int, hi: int) -> None:
@@ -162,21 +179,18 @@ def layout_assignments_in_order(
         cycle — so the frontend can render the actual interleaved
         structure inside a wrapper that says "×N cycles, layers X–Y".
 
-        Inner cards carry the absolute layer index of the FIRST cycle
-        instance (start, start+1, …) plus a `cycle_offset` so the
-        frontend can label them as "+0", "+1", … relative to the
-        cycle's start.
+        Each inner card says which layers it stands for (`layers 4, 8,
+        …, 88 (every 4)`) and how many: a position is a layer of every
+        cycle.
         """
         cycles = (end - start + 1) // period
         is_moe = False
         inner_cards: List[dict] = []
         for offset in range(period):
-            abs_idx = start + offset
-            # One position of one cycle is one layer.
-            inner = _card([abs_idx + k * period for k in range(cycles)],
-                          f"+{offset} (e.g. {_named([abs_idx])})", 1)
+            at = [start + offset + k * period for k in range(cycles)]
+            inner = _card(at, _named(at), cycles)
             is_moe = is_moe or inner["type"] == "moe_block"
-            inner_cards.append({**inner, "cycle_offset": offset})
+            inner_cards.append(inner)
 
         cards.append({
             "name": f"× {cycles} cycles",

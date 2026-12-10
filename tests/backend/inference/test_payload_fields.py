@@ -35,6 +35,14 @@ GOLDEN = Path(__file__).resolve().parents[2] / "golden" / "payload_fields.json"
 
 #: Paths the payload gained on purpose: `{path: why}`.
 ADDED = {
+    "per_op_timing[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "per_op_timing_decode[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "phases.prefill.flops_by_module[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
+    "phases.decode.flops_by_module[*].comm_reducer":
+        "the reduction operator of a reducing collective. `comm_op` says all_reduce; it cannot say whether that is ncclSum or ncclMax, which move the same bytes at the same price and are not the same kernel. Empty for every non-reducing collective",
     "per_op_timing[*].operand_ports":
         "the ports of its plan each operand of a fused launch fills "
         "(`FusedNode.operand_ports`, None for a primitive op or a collective's "
@@ -69,14 +77,6 @@ ADDED = {
         "identity-source edges, so their order is not the inputs'",
     "per_op_timing_decode[*].point_law.in_terms[*].index":
         "as for prefill",
-    "gpu.ranks_per_scaleup_domain":
-        "the GPU sheet states how many ranks a SKU's SCALE-UP domain holds "
-        "when that is wider than one chassis (an Atlas A3 supernode "
-        "reaches 768 dies over Lingqu while `gpus_per_node` stays 16), "
-        "which is what decides whether a collective's traffic leaves the "
-        "fast fabric (`comm_cost.price_collective`, `comm_reach`); the SKU "
-        "block publishes every sheet column, and a reader comparing two "
-        "cards' interconnects needs both sizes to tell them apart",
     "gpu.nvls":
         "the GPU sheet states whether a SKU's NVLink domain reduces in the "
         "switch (NVLink SHARP), which decides whether an NVLS all-reduce "
@@ -252,18 +252,6 @@ for _phase in ("per_op_timing", "per_op_timing_decode"):
         "a sliding band's FLOPs read its pairs (`s_pairs`), not `s_window`")
 for _phase in ("prefill", "decode"):
     REMOVED[f"phases.{_phase}.binding.causal_factor"] = _PAIRS
-
-# The scale-up link is not always NVLink: an Ascend node's is HCCS, a
-# CloudMatrix384 supernode's is UB. The sheet states the bandwidth under a
-# vendor-neutral name and names the link beside it, so a label is read, not
-# assumed from the column's name.
-_SCALEUP = ("the scale-up link's bandwidth, renamed from `nvlink_gbps` "
-            "because NVLink is one vendor's link (Ascend: HCCS)")
-REMOVED["gpu.nvlink_gbps"] = _SCALEUP
-ADDED["gpu.scaleup_gbps"] = _SCALEUP
-ADDED["gpu.scaleup_fabric"] = (
-    "the name of that link (`NVLink`, `HCCS`, `UB`), which the intra-node "
-    "bandwidth label reads (`gpu_specs.intra_bw_label`)")
 
 # The batch's routing skew is a workload input the walk reads as `rho`
 # (`Workload.ep_load_factor`): a point names its value, and a routed row's

@@ -30,6 +30,7 @@ from backend.inference import calibration_overlay
 from backend.arch.eval.analysis import Point
 from backend.inference.batch_sweep import rows_at
 from backend.inference.comm_cost import Fabric
+from backend.inference.framework_bindings import UNKNOWN_CARD
 
 
 def _at(walk, rows, batch):
@@ -57,7 +58,7 @@ def _walk(batch: int):
     resolved = resolve_snapshot(MODEL)
     walk = analyze(resolved, parallel=ParallelConfig(),
                    framework_binding=get_binding("vllm"), batch_size=batch,
-                   avg_input_tokens=512, avg_output_tokens=0, phase="prefill", breakdown=False)
+                   avg_input_tokens=512, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
     return resolved, walk
 
 
@@ -65,7 +66,7 @@ def _points(resolved, walk, rows):
     workload = WorkloadShape.of_walk(walk, seq_len=512)
     deployment = build_deployment_context(
         framework="vllm", framework_binding=None, parallel=ParallelConfig(),
-        gpu_sku="H100-SXM", phase="prefill")
+        gpu_sku="H100-SXM", card=UNKNOWN_CARD, phase="prefill")
     return point_keys(walk, rows, workload, deployment,
                       model_id=MODEL, spec_hash="h")
 
@@ -266,11 +267,11 @@ def _decode_points(model: str, batch: int):
     walk = analyze(resolved, parallel=ParallelConfig(),
                    framework_binding=get_binding("vllm"), batch_size=batch,
                    phase="decode",
-                   avg_input_tokens=2048, avg_output_tokens=0, breakdown=False)
+                   avg_input_tokens=2048, avg_output_tokens=0, breakdown=False, gpu=None)
     workload = WorkloadShape.of_walk(walk, seq_len=1)
     deployment = build_deployment_context(
         framework="vllm", framework_binding=None, parallel=ParallelConfig(),
-        gpu_sku="H100-SXM", phase="decode")
+        gpu_sku="H100-SXM", card=UNKNOWN_CARD, phase="decode")
     points = point_keys(walk, walk.per_op_timing, workload, deployment,
                         model_id=model, spec_hash="h")
     return walk, points

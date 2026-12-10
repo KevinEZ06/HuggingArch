@@ -27,7 +27,7 @@ def _rows(tp: int):
     parallel = ParallelConfig(tp_attention=tp, tp_dense_ffn=tp,
                               tp_moe_expert=tp)
     return analyze(resolved, parallel=parallel, batch_size=4, avg_input_tokens=1, avg_output_tokens=0,
-                   phase="decode", breakdown=False)
+                   phase="decode", breakdown=False, gpu=None)
 
 
 def test_hash_route_reads_the_token_ids_from_a_table_held_whole_at_tp8():
@@ -71,7 +71,7 @@ def test_hash_route_reads_the_rows_its_token_ids_select():
     for batch, seq_len, phase in ((4, 1, "decode"), (4, 4096, "prefill"),
                                   (2, 65536, "prefill")):
         result = analyze(resolved, parallel=parallel, batch_size=batch,
-                         avg_input_tokens=seq_len, avg_output_tokens=0, phase=phase, breakdown=False)
+                         avg_input_tokens=seq_len, avg_output_tokens=0, phase=phase, breakdown=False, gpu=None)
         rows = [r for r in result.per_op_timing if r["op"] == "hash_route"]
         assert sum(r["count_per_step"] for r in rows) == 3
         tokens = batch * seq_len

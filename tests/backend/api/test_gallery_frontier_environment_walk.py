@@ -1,4 +1,6 @@
-"""Canonical serving laws replace Gallery's second ClassSweep walk."""
+"""Canonical serving laws: a Gallery bundle walks each layout once for the
+cards of its environment and prices that walk on each card, with no second
+sweep walk beside it."""
 from __future__ import annotations
 
 import pytest
@@ -9,7 +11,7 @@ from backend.api.gallery_overview import _grid_points
 from backend.api.estimate_env import resolve_estimate_environment
 from backend.arch.eval.precision import AS_SHIPPED, PRESETS
 from backend.inference.parallel_config import ParallelConfig
-from backend.inference.parallel_sweep import (DEFAULT_SWEEP_GPUS, class_cards,
+from backend.inference.parallel_sweep import (DEFAULT_SWEEP_GPUS, environment_cards,
                                              frontier_layouts, sweep_caps)
 from backend.inference.defaults import GPU_MEMORY_FRACTION_DEFAULT
 from backend.inference.sweep_grid import FRONTIER_MAX_GPUS, GALLERY_SEQ_LENS
@@ -43,18 +45,23 @@ def test_each_card_prices_the_layouts_its_own_frontier_enumerates(gpu):
     resolved = resolve_snapshot("Qwen/Qwen3-30B-A3B")
     plan = f._walk_plan(resolved, f.FrontierView(gpu))
     caps = sweep_caps({}, resolved=resolved)
-    # The kept bundle carries every card of the class the Scaling series
-    # (every card of the sheet) prices, not only the Gallery's.
-    assert plan["cards"] == class_cards(gpu, DEFAULT_SWEEP_GPUS) and gpu in plan["cards"]
+    # The kept bundle carries every card of the environment the Scaling
+    # series (every card of the sheet) prices, not only the Gallery's.
+    assert plan["cards"] == environment_cards(gpu, DEFAULT_SWEEP_GPUS) and gpu in plan["cards"]
     for sku in plan["cards"]:
         own = [cfg.to_dict() for cfg in frontier_layouts(caps, sku)]
         assert plan["galleryLayoutsByCard"][sku] == own
         assert plan["layoutsByCard"][sku] == plan["layouts"]
+        assert plan["viewLayoutsByCard"][sku] == plan["drawLayouts"]
         assert all(p in plan["layouts"] for p in own)
     assert all(ParallelConfig.from_dict(cfg).cluster_size <= FRONTIER_MAX_GPUS
                for own in plan["galleryLayoutsByCard"].values()
                for cfg in own)
+    # What a view DRAWS stays inside the frontier's bound; what the bundle
+    # HOLDS reaches the ladder's rungs past it (`_walk_plan`).
     assert all(ParallelConfig.from_dict(cfg).cluster_size <= FRONTIER_MAX_GPUS
+               for cfg in plan["drawLayouts"])
+    assert any(ParallelConfig.from_dict(cfg).cluster_size > FRONTIER_MAX_GPUS
                for cfg in plan["layouts"])
     assert len(plan["layouts"]) == len({str(sorted(p.items()))
                                         for p in plan["layouts"]})
@@ -63,11 +70,11 @@ def test_each_card_prices_the_layouts_its_own_frontier_enumerates(gpu):
 def test_a_view_at_another_hbm_fraction_walks_its_own_card_alone():
     view = f.FrontierView("H100-SXM", 0.8)
     assert not view.keeps_walk() and view.walk_cards() == ["H100-SXM"]
-    assert f.FrontierView("H100-SXM").walk_cards() == class_cards(
+    assert f.FrontierView("H100-SXM").walk_cards() == environment_cards(
         "H100-SXM", DEFAULT_SWEEP_GPUS)
 
 
-def test_a_dtype_the_class_has_no_peak_for_is_refused_in_the_record():
+def test_a_dtype_the_card_has_no_peak_for_is_refused_in_the_record():
     model = "meta-llama/Llama-3.2-1B"
     precision = PRESETS["w_nvfp4_w4a4_kv_fp8"].canonical()
     record = f._layout_law((model, ["H100-SXM"], .9, precision, {}))
@@ -106,8 +113,8 @@ def _row_set(per: dict) -> dict:
 
 @pytest.mark.regression
 @pytest.mark.parametrize("gpu,model,parallel", LAW_CASES)
-def test_the_law_a_card_is_priced_by_is_its_own_classs_walk(gpu, model,
-                                                            parallel):
+def test_the_law_a_card_is_priced_by_runs_its_own_rows(gpu, model,
+                                                       parallel):
     """The oracle for the canonical law road (`_walk_plan` → `_layout_law` →
     `servingLawPoint`): the card the view's law was walked on runs the same
     per-op rows as the card itself — same rows, same order, same dtypes —
@@ -123,9 +130,10 @@ def test_the_law_a_card_is_priced_by_is_its_own_classs_walk(gpu, model,
                             precision, parallel))
     assert "phases" in record, record
     own = _own_walk(model, gpu, parallel, precision)
-    walked = (own if record["walked_on"] == gpu else
-              _own_walk(model, record["walked_on"], parallel, precision))
-    assert _row_set(walked) == _row_set(own), (record["walked_on"], gpu)
+    walkCard = plan["cards"][0]
+    walked = (own if walkCard == gpu else
+              _own_walk(model, walkCard, parallel, precision))
+    assert _row_set(walked) == _row_set(own), (walkCard, gpu)
     served = servingLawPoint(
         record, card=Card.of(gpu), context=SEQ_LENS[0],
         outputTokens=GALLERY_OUTPUT_TOKENS, decodeBatch=1, prefillBatch=1,
@@ -135,13 +143,13 @@ def test_the_law_a_card_is_priced_by_is_its_own_classs_walk(gpu, model,
         assert served["phases"][phase]["t_sol_s"] == pytest.approx(
             own["phases"][phase]["t_sol_s"], rel=1e-9, abs=0), phase
 
-def test_a_class_law_priced_on_each_card_is_that_cards_own_law():
+def test_a_bundle_law_priced_on_each_card_is_that_cards_own_law():
     """The bundle law is one walk, but each card still prices its own entry:
-    projecting the class record on a card equals projecting that card's own
+    projecting the bundle's record on a card equals projecting that card's own
     record — its capacity and its card binding — for the whole point shape."""
     model = "meta-llama/Llama-3.2-1B"
     resolve_snapshot(model)
-    cards = class_cards("B200")
+    cards = environment_cards("B200")
     precision = AS_SHIPPED.canonical()
     walked = f._layout_law((model, cards, GPU_MEMORY_FRACTION_DEFAULT,
                             precision, {}))
