@@ -31,14 +31,6 @@ PAYLOAD_SCHEMAS = {
     ONLINE_ATTENTION: ("running_max", "normalizer", "weighted_value"),
 }
 
-#: The reducers whose payload IS the output buffer, so one reducing
-#: collective over the pending group finalizes them and the geometry of
-#: that collective does not depend on which one it is. Derived from the
-#: schemas rather than listed, so a new single-value reducer reaches
-#: lowering and materialization without an edit in either.
-PLAIN_VALUE_REDUCERS = tuple(
-    kind for kind, schema in PAYLOAD_SCHEMAS.items() if schema == ("value",))
-
 
 @dataclass(frozen=True)
 class Complete:

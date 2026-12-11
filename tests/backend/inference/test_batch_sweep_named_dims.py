@@ -329,7 +329,7 @@ def _walk(resolved, parallel, batch):
         framework_binding=get_binding(DEFAULT_FRAMEWORK),
         batch_size=batch,
         avg_input_tokens=SEQ, avg_output_tokens=0,
-        phase="decode", include_aux_timing=True, breakdown=False, gpu=None)
+        phase="decode", include_aux_timing=True, breakdown=False)
 
 
 def _named(row, field):

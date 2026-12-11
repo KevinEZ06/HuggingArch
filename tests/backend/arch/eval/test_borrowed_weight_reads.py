@@ -36,7 +36,7 @@ from backend.arch.eval import traffic as T
 from backend.arch.eval.program import Program
 from backend.arch.eval.fusion import Framework
 from backend.arch.eval.transforms import Deployment
-from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+from backend.inference.framework_bindings import get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from backend.arch.eval.analysis import pair_stored
 from backend.arch.ops import is_identity_source
@@ -154,7 +154,7 @@ class TestFusionKeepsTheBorrowedWeight(unittest.TestCase):
 
     def test_fusing_does_not_change_the_weight_ledger(self):
         binding = get_binding("vllm")
-        framework = Framework.of(binding, FUSION_SCHEMES, UNKNOWN_CARD)
+        framework = Framework.of(binding, FUSION_SCHEMES)
         loader = shared_loader()
         for name in self.MODELS:
             with self.subTest(model=name):

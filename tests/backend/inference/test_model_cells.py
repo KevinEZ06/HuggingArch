@@ -145,7 +145,7 @@ def test_liveness_and_rows_write_one_book():
     (liveness,) = prefill._liveness.values()
     assert liveness._book is prefill.laws
     assert all(serving.book is prefill.laws
-               for builds in prefill._serving.values() for serving in builds)
+               for serving in prefill._serving.values())
 
 
 def _entries():
@@ -214,17 +214,11 @@ def test_one_predicate_says_whether_a_step_speculates():
                                  model_id=name.replace("__", "/", 1))
     step = evaluate_step(spec, None, phase="decode", batch=1,
                          input_tokens=256, output_tokens=8, s_verify=1)
-    assert step.cell.pins == (("s_verify", 1),)
+    assert step.cell.speculative is False
     wrong = Cell(spec=step.cell.spec, parallel=step.cell.parallel,
-                 phase="decode", pins=())
-    with pytest.raises(ValueError, match="cannot walk the cell"):
+                 phase="decode", speculative=True)
+    with pytest.raises(ValueError, match="verify width 1"):
         wrong.walk(step)
-    # A count a point pins (`Workload.pinned`) keys its own cell.
-    pinned = evaluate_step(spec, None, phase="decode", batch=1,
-                           input_tokens=256, output_tokens=8, s_verify=1,
-                           pinned=frozenset({"batch"}))
-    assert pinned.cell.pins == (("B", 1), ("s_verify", 1))
-    assert pinned.cell is not step.cell
 
 
 def test_a_folded_verify_width_is_not_moved():
@@ -246,7 +240,7 @@ def test_a_folded_verify_width_is_not_moved():
     spec = shared_loader().match(json.loads(snap.read_text())["config"],
                                  model_id=name.replace("__", "/", 1))
     result = analyze(spec, parallel=None, batch_size=2, avg_input_tokens=256,
-                     avg_output_tokens=8, phase="decode", breakdown=False, gpu=None)
+                     avg_output_tokens=8, phase="decode", breakdown=False)
     rows = result.per_op_timing
     fabric = Fabric(None, None, None)
     rows_at(rows, Point({"B": 4}), cell=result, peak_flops=None,
@@ -254,21 +248,3 @@ def test_a_folded_verify_width_is_not_moved():
     with pytest.raises(ValueError, match="another walk"):
         rows_at(rows, Point({"s_verify": 4}), cell=result, peak_flops=None,
                 peak_bw=None, fabric=fabric, breakdown=False)
-
-
-def test_a_refusal_pins_only_the_counts_it_reads():
-    """`Workload.counts_read` names the counts a refusal reads, by field;
-    a refusal over anything else (a card's fact) is refused rather than
-    pinned in part."""
-    import pytest
-    import sympy as sp
-    from backend.arch.eval.domain import Dependency
-    from backend.arch.eval.transforms import Workload
-
-    batch = Workload.symbols()["batch"]
-    width = Workload.symbols()["s_verify"]
-    both = Dependency.of(sp.And(sp.Eq(batch, 1), sp.Eq(width, 1)), False)
-    assert Workload.counts_read([both]) == {"batch", "s_verify"}
-    card = Dependency.of(sp.And(sp.Eq(width, 1), sp.Symbol("cc") >= 9), False)
-    with pytest.raises(ValueError, match=r"\['cc'\]"):
-        Workload.counts_read([card])

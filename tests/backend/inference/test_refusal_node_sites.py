@@ -66,7 +66,7 @@ def test_a_row_keying_refusal_names_the_rows_node():
     walk = analyze(shared_loader().match(payload["config"],
                                          model_id="meta-llama/Llama-3.2-3B"),
                    parallel=TP8, avg_input_tokens=128, avg_output_tokens=0,
-                   phase="prefill", breakdown=False, gpu=None)
+                   phase="prefill", breakdown=False)
     program = walk.program
     node = next(n for n in _leaves(program) if n.aggregation_id)
     first = next(n for n in program.nodes()

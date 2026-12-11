@@ -279,9 +279,6 @@ type ArchLayer = {
   // A variant: the slots bound differently from the card's other variants,
   // each with the component bound there and its declared description.
   slots?: { slot: string; component: string; description: string }[];
-  // The template's own declared `description:` — what it does that its
-  // name does not say.
-  description?: string;
   // The layer indices the card stands for, and the inner streams they
   // write and read, layer by layer.
   layers?: number[];
@@ -2708,9 +2705,7 @@ function ArchLayerBox({
     ? {
         margin: 0,
         maxWidth: "none",
-        // Room on both sides for the expand button, so a long layer line
-        // wraps instead of running under it.
-        padding: "10px 40px",
+        padding: "10px 16px",
         ...(variant !== "extra-cycle" && onStream ? { borderLeft: "2px solid #f59e0b" } : {}),
         ...(variant === "member" ? { padding: "6px 36px 6px 10px", textAlign: "left" } : {}),
       }
@@ -2735,9 +2730,6 @@ function ArchLayerBox({
               ) : null}
               {layer.name}
             </div>
-            {layer.description ? (
-              <div className="text-11 text-gray-500" data-arch-description>{layer.description}</div>
-            ) : null}
             {(layer.slots || []).map((s) => (
               <div key={s.slot} className="text-11 arch-variant-slot" title={s.description || undefined} data-variant-slot={s.slot}>
                 <span className="font-medium text-gray-700 mono">{s.slot} = {s.component}</span>
@@ -2797,30 +2789,21 @@ function ArchLayerBox({
             ? <div className="text-xs text-gray-500">{layer.detail}</div>
             : <div className="text-xs text-gray-500 mt-1">{layer.detail}</div>
         ) : null}
-        {layer.description && variant !== "member" ? (
-          <div className="text-11 text-gray-500" data-arch-description>{layer.description}</div>
-        ) : null}
       </div>
       {layer.stream_map && layer.layers ? (
         <StreamMap layers={layer.layers} rows={layer.stream_map} bands={variantBands(variants)} />
       ) : null}
       {variants.length ? (
-        // Each layer of the card runs exactly one of its variants.
-        <div className="arch-variants" style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 4 }}>
-          <div className="text-10 text-gray-500" style={{ textAlign: "left" }}>each layer is one of:</div>
+        <div className="arch-variants" style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
           {variants.map((v, vi) => (
-            <Fragment key={`${v.template}-${vi}`}>
-              {vi > 0 ? (
-                <div className="text-10 text-gray-400" style={{ textAlign: "center" }} data-variant-or>or</div>
-              ) : null}
-              <ArchLayerBox
-                layer={v}
-                panelId={`${panelId}-v${vi}`}
-                blockGraph={blockGraph}
-                variant="member"
-                swatch={VARIANT_COLORS[vi % VARIANT_COLORS.length]}
-              />
-            </Fragment>
+            <ArchLayerBox
+              key={`${v.template}-${vi}`}
+              layer={v}
+              panelId={`${panelId}-v${vi}`}
+              blockGraph={blockGraph}
+              variant="member"
+              swatch={VARIANT_COLORS[vi % VARIANT_COLORS.length]}
+            />
           ))}
         </div>
       ) : null}

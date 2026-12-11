@@ -1,38 +1,129 @@
-"""The engine's process-local memo mechanisms.
+"""The one memo mechanism of the traced trees.
 
-These are ordinary caches: ``memoize`` is ``functools.lru_cache``,
-``memo_property`` is ``functools.cached_property``, and ``Memo`` is a
-bounded, single-flight keyed table.  Code identity is global, so a memo hit
-needs no second derivation to stay sound.
+A memo hit returns a value without running the code that computed it, so a
+recording (`provider.TracedFunctions`) would not see that code. Each memo
+here keeps, beside its value, the trace recorded when the value was
+computed, and hands it to every active recording on each hit (`merge`).
+Under `GlobalHash` they are exactly `functools.lru_cache` /
+`functools.cached_property` and a plain bounded table: there is nothing to
+record.
+
+  * `memoize`       — `functools.lru_cache`, same arguments;
+  * `memo_property` — `functools.cached_property`;
+  * `Memo`          — a keyed table (`get(key, build)`), bounded,
+                      single-flight per key.
+
+A value filled after it is built (a registry of walks walked lazily) holds a
+`provider.Growing` and `attach`es it on every read instead
+(`backend.inference.walk_registry`).
+
+`tests/meta/test_code_trace_gate.py` keeps `functools` memos out of the
+traced trees, so a memo cannot skip code without saying what it skipped.
 """
 from __future__ import annotations
 
 import functools
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Hashable, Optional
+from typing import Any, Callable, Dict, Hashable, Optional
+
+from .provider import provider
+
+_P = provider()
+TRACED = _P.traced
+
+
+class _Slot:
+    """A memo's value with the trace of its computation, and the epoch of
+    the active recordings it was last merged into (`provider.merged`)."""
+
+    __slots__ = ("epoch", "trace", "value")
+
+    def __init__(self, value: Any, trace: Any) -> None:
+        self.value = value
+        self.trace = trace
+        self.epoch = -1
+
+
+def _traced_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> _Slot:
+    """`fn(*args, **kwargs)` and the trace of what it ran."""
+    rec = _P.begin(nested=True)
+    try:
+        value = fn(*args, **kwargs)
+    finally:
+        trace = _P.end(rec, nested=True)
+    return _Slot(value, trace)
 
 
 def memoize(maxsize: Any = 128, typed: bool = False) -> Any:
-    """``functools.lru_cache``, with the same direct-call form."""
+    """`functools.lru_cache`, whose hits merge the trace of their miss."""
     if callable(maxsize) and not isinstance(maxsize, bool):
-        return functools.lru_cache(128, typed)(maxsize)
-    return functools.lru_cache(maxsize=maxsize, typed=typed)
+        return memoize(128, typed)(maxsize)
+    if not TRACED:
+        return functools.lru_cache(maxsize=maxsize, typed=typed)
+
+    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        cached = functools.lru_cache(maxsize=maxsize, typed=typed)(
+            functools.partial(_traced_call, fn))
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            slot = cached(*args, **kwargs)
+            if slot.epoch != _P.epoch:
+                _P.merged(slot)
+            return slot.value
+
+        wrapper.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+        wrapper.cache_info = cached.cache_info  # type: ignore[attr-defined]
+        return wrapper
+
+    return decorate
 
 
-memo_property = functools.cached_property
+class _TracedProperty(functools.cached_property):
+    """`cached_property` that is a data descriptor, so a hit passes through
+    `__get__` and merges the trace of the miss. The value lives where
+    `cached_property` keeps it (the instance `__dict__`, under the
+    attribute's name); a value put there directly reads back as itself."""
+
+    def __set__(self, instance: Any, value: Any) -> None:
+        instance.__dict__[self.attrname] = value
+
+    def __delete__(self, instance: Any) -> None:
+        instance.__dict__.pop(self.attrname, None)
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        if instance is None:
+            return self
+        slot = instance.__dict__.get(self.attrname, _MISSING)
+        if slot is _MISSING:
+            slot = instance.__dict__[self.attrname] = _traced_call(
+                self.func, instance)
+            return slot.value
+        if type(slot) is _Slot:
+            if slot.epoch != _P.epoch:
+                _P.merged(slot)
+            return slot.value
+        return slot
+
+
+_MISSING = object()
+
+memo_property: Any = _TracedProperty if TRACED else functools.cached_property
 
 
 class Memo:
-    """A keyed memo table: ``get(key, build)`` is built once per key."""
+    """A keyed memo table: `get(key, build)` is the value `build()` made for
+    `key`, built once (single-flight per key) and kept among the `maxsize`
+    most recently read (None: all)."""
 
     def __init__(self, maxsize: Optional[int] = None) -> None:
         self.maxsize = maxsize
-        self._table: "OrderedDict[Hashable, Any]" = OrderedDict()
+        self._table: "OrderedDict[Hashable, _Slot]" = OrderedDict()
         self._lock = threading.Lock()
-        self._building: dict[Hashable, threading.Lock] = {}
+        self._building: Dict[Hashable, threading.Lock] = {}
 
-    def _hit(self, key: Hashable) -> Optional[Any]:
+    def _hit(self, key: Hashable) -> Optional[_Slot]:
         with self._lock:
             entry = self._table.get(key)
             if entry is not None:
@@ -51,15 +142,16 @@ class Memo:
             with self._lock:
                 if self._building.get(key) is gate:
                     del self._building[key]
-        return entry
+        _P.merged(entry)
+        return entry.value
 
-    def _build(self, key: Hashable, build: Callable[[], Any]) -> Any:
-        value = build()
+    def _build(self, key: Hashable, build: Callable[[], Any]) -> _Slot:
+        entry = _traced_call(build) if TRACED else _Slot(build(), None)
         with self._lock:
-            self._table[key] = value
+            self._table[key] = entry
             while self.maxsize is not None and len(self._table) > self.maxsize:
                 self._table.popitem(last=False)
-        return value
+        return entry
 
     def clear(self) -> None:
         with self._lock:

@@ -78,6 +78,7 @@ from fastapi.responses import JSONResponse, Response
 from backend.api._models import InferenceEstimateRequest
 from backend.measure.scope import of_request
 from backend.arch.loader import default_loader_generation, get_default_loader
+from backend.code_trace.provider import seal as code_trace_seal
 from backend.fingerprint import engine_code_version, engine_version, shared_data_version
 from backend.hf import metadata as hf_metadata
 from backend.measure import pool
@@ -90,22 +91,14 @@ def clear_offline_worker_caches() -> None:
     """Drop a warm worker's model-sized derivation registries.
 
     One job has finished; the next job is another model. The shared SOL pool
-    and the answer caches are the durable facts, so a registry of the job's
-    own derivations is not reuse the next job needs — kept, it is the
-    several-GB RSS growth that eventually OOMs a 12-worker warm. The server
-    never installs this hook: its workers keep the memoisation requests
-    reuse, and what they keep is bounded where it is declared (the walk
-    families by bytes, the overlays and the spec ids by count).
-
-    Which registries those are is each registry's own declaration
-    (`measure.cache.per_job`, read here by `clear_per_job`), not a list of
-    names in this hook: the hook named the walk families alone, while the
-    kept overlay walks beside them (1.8GB a worker) went unnamed and
-    uncleared until a 12-worker warm reached 117.8GB of a 120GiB box.
+    and the answer caches are the durable facts, so the in-process walk
+    registry is not reuse the next job needs — kept, it is the several-GB RSS
+    growth that eventually OOMs a 12-worker warm. The server never installs
+    this hook: its workers keep the memoisation requests reuse.
     """
-    from backend.measure.cache import clear_per_job
+    from backend.inference.walk_registry import WALK_CELLS
 
-    clear_per_job()
+    WALK_CELLS.clear()
     gc.collect()
 
 # How long one request waits on its work before it answers "still
@@ -227,7 +220,7 @@ def _go_off_process(deadline_s: Optional[float], *,
     global _off_process, _deadline_s, _answers_requests
     pool.configure_workers(
         imports=("backend.api",),
-        prepare=(get_default_loader, engine_code_version,
+        prepare=(code_trace_seal, get_default_loader, engine_code_version,
                  shared_data_version, engine_version),
         cleanup=cleanup)
     _off_process = True

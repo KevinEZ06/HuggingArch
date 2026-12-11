@@ -13,7 +13,7 @@ from .layout import (
     AxisLayout, Block, Product, Replicated, Segmented, UniformFiberError,
     axis_fully_replicated, physical_local_extent, sharded,
 )
-from .value import ONLINE_ATTENTION, PLAIN_VALUE_REDUCERS
+from .value import ONLINE_ATTENTION, SUM
 
 
 def lower_diff(rule: Any, arrived: EdgeState, required: EdgeState, *,
@@ -69,13 +69,8 @@ def lower_diff(rule: Any, arrived: EdgeState, required: EdgeState, *,
 def reduce_scatter(
         rule: Any, arrived: EdgeState, required: EdgeState
         ) -> Optional[Tuple[Tuple[str, str], ...]]:
-    """A single-value finalize whose one layout change cuts a whole axis
-    exactly the way a reduce_scatter over the reducing group leaves it.
-
-    The geometry is the reducer's business only insofar as the payload is
-    the output buffer: a reduce_scatter(max) leaves the same cut as a
-    reduce_scatter(sum), so every plain-value reducer is recognised here
-    and the operator rides on the record.
+    """A SUM finalize whose one layout change cuts a whole axis exactly the
+    way a reduce_scatter over the reducing group leaves it.
 
     A reduce_scatter over group family G hands member i of every group the
     i-th shard, so the cut it produces is the one whose owner cells are G's
@@ -87,7 +82,7 @@ def reduce_scatter(
     carries — a relabelling of the shards, which moves no bytes."""
     if arrived.value is None or required.value is not None:
         return None
-    if arrived.value.reducer not in PLAIN_VALUE_REDUCERS:
+    if arrived.value.reducer != SUM:
         return None
     changed = [
         (got, need)
@@ -116,11 +111,7 @@ def finalize_value(
     Layout repair, if any, is a second ordered step after this.
     """
     if arrived.value is not None and required.value is None:
-        if arrived.value.reducer in PLAIN_VALUE_REDUCERS:
-            # One reducing collective over the pending group, whichever
-            # single-value reducer it carries: the payload is the output
-            # buffer either way, so sum and max finalize identically and
-            # differ only in the operator the record names.
+        if arrived.value.reducer == SUM:
             return [(arrived.value.group.id, "all_reduce")]
         if arrived.value.reducer == ONLINE_ATTENTION:
             group = arrived.value.group.id

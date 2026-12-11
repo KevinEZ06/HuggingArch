@@ -78,7 +78,7 @@ def _zone_keys(stem: str, batch: int, seq: int, phase: str = "prefill",
                    framework_binding=get_binding("vllm"), batch_size=batch,
                    avg_input_tokens=seq,
                    avg_output_tokens=16 if phase == "decode" else 0,
-                   phase=phase, breakdown=False, gpu=None)
+                   phase=phase, breakdown=False)
     identity = RowIdentity(walk)
     keys = {}
     for row in walk.per_op_timing:
@@ -395,7 +395,7 @@ def test_the_identity_rule_and_an_unsplit_layout_rank_agree():
     walk = analyze(resolve_snapshot("Qwen__Qwen3-30B-A3B"),
                    parallel=ParallelConfig(tp_attention=2, tp_dense_ffn=2),
                    batch_size=8, avg_input_tokens=256, avg_output_tokens=16,
-                   phase="decode", breakdown=False, gpu=None).analysis
+                   phase="decode", breakdown=False).analysis
     assert walk.routed
 
     def numbers(records):

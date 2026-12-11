@@ -30,23 +30,21 @@ from .materialize_comm import (
     RewriteTarget,
     flow_port,
 )
-from .value import ONLINE_ATTENTION, PLAIN_VALUE_REDUCERS
+from .value import ONLINE_ATTENTION, SUM
 
 _LSE_BYTES = 4.0
 
 
 def reduction_row(mat: Any, record: Redistribute, world: str, *,
                   source_event: Optional[str] = None) -> PhysicalCollective:
-    """A finalized single-value Partial (sum or max): all_reduce, anchored
-    at the contraction/join producer declared by propagation, moving the
-    full-shaped partial. Both reducers move the same bytes — the payload
-    schema is the output buffer either way — so the reduction operator
-    rides on the record for the kernel, not for the price."""
+    """A finalized Partial(sum): all_reduce, anchored at the
+    contraction/join producer declared by propagation, moving the
+    full-shaped partial."""
     value = record.arrived.value
-    if value is None or value.reducer not in PLAIN_VALUE_REDUCERS:
+    if value is None or value.reducer != SUM:
         raise ValueError(
             f"{mat._node(record.node).display_path}: all_reduce "
-            f"record without a pending single-value reduction ({value!r})"
+            f"record without a pending sum ({value!r})"
         )
     producer = record.producer if record.producer >= 0 else record.node
     port = flow_port(record.producer_port)
@@ -83,7 +81,6 @@ def reduction_row(mat: Any, record: Redistribute, world: str, *,
         record=record,
         anchor_uid=provenance.producer,
         op="all_reduce",
-        reducer=value.reducer,
         group_size=value.group.group_size,
         count_uid=record.node,
         world=world,
@@ -102,13 +99,12 @@ def reduction_row(mat: Any, record: Redistribute, world: str, *,
 
 def scatter_row(mat: Any, record: Redistribute, world: str, *,
                 source_event: Optional[str] = None) -> PhysicalCollective:
-    """Finalize a single-value reduction while restoring a
-    sequence-parallel row cut."""
+    """Finalize a sum while restoring a sequence-parallel row cut."""
     value = record.arrived.value
-    if value is None or value.reducer not in PLAIN_VALUE_REDUCERS:
+    if value is None or value.reducer != SUM:
         raise ValueError(
             f"{mat._node(record.node).display_path}: reduce_scatter "
-            f"record without a pending single-value reduction ({value!r})"
+            f"record without a pending sum ({value!r})"
         )
     producer = record.producer if record.producer >= 0 else record.node
     port = flow_port(record.producer_port)
@@ -132,7 +128,6 @@ def scatter_row(mat: Any, record: Redistribute, world: str, *,
         record=record,
         anchor_uid=provenance.producer,
         op="reduce_scatter",
-        reducer=value.reducer,
         group_size=value.group.group_size,
         count_uid=record.node,
         world=world,

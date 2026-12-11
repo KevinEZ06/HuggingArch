@@ -1,7 +1,5 @@
 /** Shareable hash for the single-model Inference page. Keys match url-state.js. */
 
-import { EMPTY_PARALLEL, type Parallel } from "./parallel";
-
 export type InferHash = {
   model: string;
   gpu: string;
@@ -81,95 +79,6 @@ export const RETIRED_PRECISION_KEYS: (keyof RetiredInferHash)[] = [
 ];
 
 const RETIRED_KEYS: (keyof RetiredInferHash)[] = ["spec_k", "framework_version", ...RETIRED_PRECISION_KEYS];
-
-/** A deployment one page hands another: the card it was priced on, the
- *  context, the decode batch per GPU and the layout. The Scaling panel
- *  hands this to the Plan in process (its `ScalingApply` is this type);
- *  the Gallery is another page, so it hands it as a link. */
-export type Deployment = {
-  gpu?: string;
-  /** Context, which the Inference page calls its input tokens. */
-  seq?: number;
-  /** The decode step's batch per GPU; absent leaves the card's KV-bound max. */
-  batch?: number;
-  par?: Parallel;
-  /** How context parallelism shards, when `par.cp` is more than one. Not
-   *  an axis of `Parallel`, and not a thing a page may leave to the other
-   *  page's default: the two happen to agree on PCP today. */
-  cpScheme?: string;
-};
-
-/** The axes of a deployment this link can state: `Parallel`'s eight and
- *  the CP scheme. A `ParallelConfig` has more (`dcp`,
- *  `sequence_parallel`, `world_degrees`, and whatever the next one is —
- *  its docstring says new kinds of splitting arrive without new fields),
- *  and a caller holding one of those must not hand it here: the link
- *  would quietly describe a different deployment. `linkableDeployment`
- *  is how a caller asks. */
-const LINKABLE_AXES: readonly string[] = [
-  ...Object.keys(EMPTY_PARALLEL), "cp_scheme",
-];
-
-/** Whether every axis a layout states is one this link can carry. An
- *  axis it cannot carry is fine at its identity — nothing to say — and
- *  a refusal otherwise, because the page that opens would fill it in
- *  with its own default under the clicked point's name. */
-export function linkableDeployment(
-  parallel: Record<string, unknown> | null | undefined,
-): boolean {
-  if (!parallel) return false;
-  return Object.entries(parallel).every(([k, v]) => {
-    if (LINKABLE_AXES.includes(k)) return true;
-    // Nothing to say: an unset degree, an off flag, an empty table.
-    if (v == null || v === 1 || v === 0 || v === false || v === "") return true;
-    return typeof v === "object" && Object.keys(v as object).length === 0;
-  });
-}
-
-/** A link that opens the Inference page on one deployment of one model.
- *
- *  Every axis this link can state is written, including the ones that
- *  are 1: naming any of them is what tells the page the layout came from
- *  the link (`parChosen`), and a link that said nothing about an axis
- *  would let the page seed its own default deployment — a plan for a
- *  deployment other than the point that was clicked, under that point's
- *  name. An axis it cannot state is refused rather than dropped
- *  (`linkableDeployment`). `rest` is for what the sending page priced the point under
- *  besides the deployment (the floors, the output length, the
- *  speculative step), so the plan that opens is the point that was
- *  clicked and not a near neighbour of it. */
-export function inferenceHref(
-  model: string, d: Deployment, rest?: Partial<InferHash>,
-): string {
-  const par = d.par ?? EMPTY_PARALLEL;
-  const hash: Partial<InferHash> = {
-    model,
-    ...(d.gpu ? { gpu: d.gpu } : {}),
-    ...(d.seq ? { in_tok: String(d.seq) } : {}),
-    ...(d.batch ? { dec_batch: String(d.batch) } : {}),
-    ...(d.cpScheme ? { cp_scheme: d.cpScheme } : {}),
-    tp_attn: String(par.tp_attention),
-    tp_ffn: String(par.tp_dense_ffn),
-    tp_moe: String(par.tp_moe_expert),
-    ep: String(par.ep_moe),
-    cp: String(par.cp),
-    pp: String(par.pp),
-    dp_attn: String(par.dp_attention),
-    dp_rep: String(par.dp_replicas),
-    ...rest,
-  };
-  const params = new URLSearchParams();
-  // In the page's own key order, so two links to one deployment read the
-  // same and a reader can compare them by eye. A key is written when it
-  // has a value, which includes "0": a floor of zero is a floor a reader
-  // chose, and dropping it as falsy would hand the page the server's
-  // default instead.
-  for (const k of KEYS) {
-    const v = hash[k];
-    if (v !== undefined && v !== "") params.set(k, v);
-  }
-  return `/inference.html#${params}`;
-}
 
 export function readHash(): Partial<InferHash & RetiredInferHash> {
   const raw = window.location.hash.replace(/^#/, "");

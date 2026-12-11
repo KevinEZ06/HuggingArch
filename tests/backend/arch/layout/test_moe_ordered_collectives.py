@@ -271,7 +271,7 @@ def test_every_routed_launch_runs_its_own_input_on_the_serving_path():
         {"preset": "w_fp8_kv_fp8"}), **parallel)
     layers = serving_layers(step, framework_binding=None, stage=None,
                             timed=step.walk.program.included_stack_names(
-                                include_aux=False), gpu=None)
+                                include_aux=False))
     program = layers.pre_program
     casts = []
     for uid, launch in layers.pre_routed.values.items():

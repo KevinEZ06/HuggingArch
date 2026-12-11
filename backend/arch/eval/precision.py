@@ -9,8 +9,6 @@ walks and leaves the result on `Analysis.precision`; every consumer asks it.
 from __future__ import annotations
 
 import json
-
-import sympy as sp
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
@@ -24,7 +22,6 @@ from backend.arch.precision_profile import (  # noqa: F401  (re-exported)
     AS_SHIPPED, BACKBONE, OUTSIDE_ROLES, PRESETS, PROFILE_SCHEMA_VERSION,
     PrecisionError, PrecisionProfile, Rule, presets, scheme_entry,
     vocabulary)
-from .domain import Answers, CardVocabulary
 from .formats import Formats, TensorFormat, _bits
 from backend.code_trace.memo import memo_property
 
@@ -45,13 +42,9 @@ class ResolvedPrecision:
         #: no described deployment; those walks answer operand *semantics*,
         #: and never infer an instruction family from those semantics.
         self.launches: Sequence[Any] = ()
-        #: The build's recording answerer over the card it runs on
-        #: (`domain.Answers`, `on_card`): every card fact this resolution
-        #: reads — a launch's card keys, an MMA family's peak column — is
-        #: asked through it and recorded in the build's domain. None for a
-        #: resolution no card participates in (a cardless walk, a unit
-        #: fixture): it asks no card and takes no card-gated launch.
-        self.card: Optional[Answers] = None
+        #: The card's MMA peak families, or `None` when no capability table
+        #: participates in this (typically cardless unit-test) resolution.
+        self.launch_peak_families: Optional[Tuple[str, ...]] = None
         #: Same-scheme candidates whose required deployment facts did not
         #: hold. They are selector audit gaps, never fallback launches.
         self.unavailable_launches: Tuple[Any, ...] = ()
@@ -89,33 +82,25 @@ class ResolvedPrecision:
     # one goes the same way, and both methods disappear with the
     # `dataclasses.replace` at `serving.build_serving_layers`.
 
-    def on_card(self, card: Optional[Answers]) -> "ResolvedPrecision":
-        """The same resolution on the card `card` answers for (`domain.
-        Answers`, the build's): the launch taken and the dtype each matmul
-        runs at (`runs_at`) are asked of it."""
-        out = object.__new__(ResolvedPrecision)
-        out.__dict__.update(self.__dict__)
-        out.card = card
-        return out
-
     def with_launches(self, launches: Sequence[Any], *,
+                      peak_families: Optional[Tuple[str, ...]] = None,
                       unavailable_launches: Sequence[Any] = ()
                       ) -> "ResolvedPrecision":
-        """The same resolution under the launches a deployed framework may
-        take, in its order, each with the card keys of the alternatives the
-        deployment satisfied (`launch.card`).
+        """The same resolution under the launches a deployed framework takes.
 
         The caller owns the facts: they come from a framework binding that
         has already been answered for a deployment. A launch may dequantise a
         narrow weight in software (Humming's Hopper WGMMA path) or feed a
         narrower hardware MMA (DeepGEMM's Blackwell FP8×FP4 path); operand
-        widths cannot distinguish the two. On a card (`on_card`), the first
-        ordered candidate whose card keys hold and whose declared families
-        the card lists is the launch taken.
+        widths cannot distinguish the two. `peak_families` is the card's
+        `gpu_specs.peak_families`; when supplied, the first ordered candidate
+        supported under its declared family semantics is the launch taken.
         """
         out = object.__new__(ResolvedPrecision)
         out.__dict__.update(self.__dict__)
         out.launches = tuple(launches)
+        out.launch_peak_families = (None if peak_families is None
+                                    else tuple(peak_families))
         out.unavailable_launches = tuple(unavailable_launches)
         return out
 
@@ -354,26 +339,9 @@ class ResolvedPrecision:
         requested = self._declared_required_format(role, stack_name, formats)
         requested_name = requested.name if requested is not None else None
         for launch in self._matching_launches(schemes, requested_name):
-            if self._card_holds(launch.card) and self._launch_is_supported(
-                    launch):
+            if self._launch_is_supported(launch):
                 return launch
         return None
-
-    def _card_holds(self, predicate: Any) -> bool:
-        """`predicate` over the card's variables, asked through the card's
-        answerer; with no card, only a predicate that asks none holds."""
-        if self.card is None:
-            return predicate is sp.true or predicate is True
-        return self.card.decide(predicate)
-
-    def has_peak(self, dtype: str) -> bool:
-        """Whether the card lists a peak column for the MMA family `dtype`
-        computes on (`peak_<f>`, asked through its answerer); every family,
-        with no card."""
-        if self.card is None:
-            return True
-        return self.card.decide(sp.Eq(CardVocabulary.peak(peak_kind(dtype)),
-                                      1))
 
     def _matching_launches(self, schemes: set,
                            requested_name: Optional[str]) -> Tuple[Any, ...]:
@@ -392,21 +360,26 @@ class ResolvedPrecision:
     def _launch_is_supported(self, launch: Any) -> bool:
         """Whether the card supports the launch's declared MMA semantics.
 
-        A resolution on no card (`card` None, a cardless walk or a unit
-        fixture) asks nothing and takes every family as listed. A described
-        card is asked through its answerer (`has_peak`), never through a
-        compute-capability family guess.
+        A cardless resolution (`peak_families is None`) keeps unit fixtures
+        backward-compatible. A described card is asked only through the
+        capability table, never through a compute-capability family guess.
         A normal launch needs every declared family; a promotion ladder,
         explicitly audited on the launch, needs a non-empty intersection and
         lets pricing name the widest supported rung.
         """
-        available = (self.has_peak(dtype) for dtype in launch.mma_dtypes)
+        if self.launch_peak_families is None:
+            return True
+        families = self.launch_peak_families
+        available = (peak_kind(dtype) in families
+                     for dtype in launch.mma_dtypes)
         return any(available) if launch.promotion_ladder else all(available)
 
     def _launch_missing_mma_dtypes(self, launch: Any) -> Tuple[str, ...]:
         """Declared MMA families without a card column, for a skipped launch."""
+        if self.launch_peak_families is None:
+            return ()
         return tuple(dtype for dtype in launch.mma_dtypes
-                     if not self.has_peak(dtype))
+                     if peak_kind(dtype) not in self.launch_peak_families)
 
     def launch_gaps(self, role: Optional[str], stack_name: str,
                     formats: Sequence[Any]) -> Tuple[str, ...]:
@@ -427,18 +400,14 @@ class ResolvedPrecision:
             if schemes.intersection(launch.schemes)
             and (not launch.requested_activation_formats
                  or requested_name in launch.requested_activation_formats))
-        # A candidate whose card keys this card does not satisfy is a
-        # deployment fact it lacks, as one whose deployment keys failed is.
-        held = [launch for launch in matches if self._card_holds(launch.card)]
         out = list(
             f"missing_card_mma:{launch.name or index}:"
             + "+".join(self._launch_missing_mma_dtypes(launch))
             for index, launch in enumerate(
-                (l for l in held if not self._launch_is_supported(l)), 1))
+                (l for l in matches if not self._launch_is_supported(l)), 1))
         out.extend(
             f"missing_deployment_fact:{launch.name or index}"
-            for index, launch in enumerate(
-                (*(l for l in matches if l not in held), *unavailable), 1))
+            for index, launch in enumerate(unavailable, 1))
         return tuple(out)
 
     def launch_gap(self, role: Optional[str], stack_name: str,
@@ -541,37 +510,6 @@ class ResolvedPrecision:
         kind = "quantise" if edge is None else "requantise"
         return Conversion(kind=kind, target=required,
                           target_dtype=required.dtype)
-
-    def runs_at(self, role: Optional[str], stack_name: str,
-                formats: Sequence[Any], operand: Optional[str] = None
-                ) -> Tuple[str, bool, bool]:
-        """What this leaf's matmul runs at on the card: `(dtype, converts,
-        runnable)`. Every family the taken launch declares
-        (`mma_dtypes`, the compute dtype one of them) is asked of the card
-        (`has_peak`). Where it lists them all, the compute dtype, converting
-        the activation as declared. Where it does not, the framework's own
-        fallback: an explicitly declared promotion ladder promotes within
-        its audited families — the widest the card lists, still converting
-        (Humming's software-dequantised Hopper path) — and otherwise the
-        matmul runs weight-only, at the activation's own edge dtype with no
-        conversion (vLLM's FP8 Marlin path on pre-Hopper). A dtype the
-        deployment CHOSE has no fallback: `runnable` False, refused where it
-        is priced (`NoPeakForDtype`). With no card, as declared."""
-        compute = self.compute_dtype(role, stack_name, formats, operand)
-        if self.card is None:
-            return compute, True, True
-        families = tuple(dict.fromkeys(
-            (compute, *self.mma_dtypes(role, stack_name, formats, operand))))
-        listed = {dtype: self.has_peak(dtype) for dtype in families}
-        if all(listed.values()):
-            return compute, True, True
-        if self.compute_dtype_is_chosen(role, stack_name, formats):
-            return compute, True, False
-        supported = [dtype for dtype, has in listed.items() if has]
-        if supported and self.launch_promotion_ladder(
-                role, stack_name, formats):
-            return max(supported, key=dtype_bytes), True, True
-        return self.edge_dtype(role, stack_name), False, True
 
     def compute_dtype_is_chosen(self, role: Optional[str], stack_name: str,
                                 formats: Sequence[Any]) -> bool:

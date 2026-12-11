@@ -36,7 +36,7 @@ def _walk(model: str):
                    parallel=config_for_degree("tp_tp", 4),
                    framework_binding=get_binding("vllm"), batch_size=1,
                    avg_input_tokens=256, avg_output_tokens=0, phase="prefill",
-                   breakdown=False, gpu=None)
+                   breakdown=False)
 
 
 def _row(walk, aggregation_id: str):

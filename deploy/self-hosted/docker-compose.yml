@@ -8,32 +8,13 @@
 # Steps: README.md.
 name: huggingarch
 
-# The route out (deployer/autodeploy.py, Route, on the VM's network): the
-# build's RUN steps and the app reach the internet through it, never the
-# host's proxy on their own. NO_PROXY (deploy.sh) keeps loopback and
-# the services' own names direct.
-#
-# Address and port both come from the deployer (`route_host`, HA_EGRESS_HOST),
-# which reads them off the host the route listens on. Not a name: the engine
-# resolves `host.docker.internal`, and under a Linux VM on another OS it
-# resolves to the machine outside the VM, where no route runs.
-x-route: &route
-  HTTP_PROXY: http://${HA_EGRESS_HOST:?run through the deployer}:${HA_EGRESS_PORT:?run through the deployer}
-  HTTPS_PROXY: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
-  http_proxy: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
-  https_proxy: http://${HA_EGRESS_HOST}:${HA_EGRESS_PORT}
-  NO_PROXY: ${HA_NO_PROXY:?set by deploy.sh}
-  no_proxy: ${HA_NO_PROXY}
-
 services:
   app:
     build:
       context: ../..
       dockerfile: Dockerfile
       args:
-        <<: *route
         HA_GIT_SHA: ${HA_GIT_SHA:-}
-        HA_GIT_COMMITTED_AT: ${HA_GIT_COMMITTED_AT:-}
         # The runtime pulls the engine's published SOL / gallery / sweep
         # artifacts at start, so the build-time warm is skipped by default.
         HA_SKIP_WARM: ${HA_SKIP_WARM:-1}
@@ -43,7 +24,6 @@ services:
       - runtime.env
       - ${HA_ENV_FILE:?run through deploy.sh, or set HA_ENV_FILE}
     environment:
-      <<: *route
       # The edge: cloudflared overwrites CF-Connecting-IP and
       # X-Forwarded-Proto, and the app is reachable only through it (the
       # port below is loopback-only), so those headers are trusted.
@@ -84,8 +64,6 @@ services:
     image: cloudflare/cloudflared:2026.11.1
     command: tunnel --no-autoupdate run
     restart: unless-stopped
-    # No route variables: cloudflared's connection to the edge (QUIC/HTTP2
-    # on 7844) does not use an HTTP proxy, so it goes direct either way.
     environment:
       # A remotely-managed tunnel; its public hostname routes to http://app:8000.
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in the env file}

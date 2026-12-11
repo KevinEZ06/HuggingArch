@@ -350,7 +350,7 @@ export function EncoderResults({ encode, target }: { encode: EncodeResult; targe
           {/* The encode step as measurable jobs. One export for the step:
            *  the planner plans every encoder the media names, which is what
            *  this card's tabs are showing. */}
-          <BenchJobsExport target={stepTarget} step={{ phase: "encode" }} />
+          <BenchJobsExport target={stepTarget} phase="encode" />
         </div>
         {s.items === 0 ? (
           <p className="text-sm text-gray-500">This request carries no media for {s.stack}; it runs no item.</p>
@@ -376,7 +376,7 @@ export function EncoderResults({ encode, target }: { encode: EncodeResult; targe
             total={s.op_table_total}
             byDeclaration={s.per_op_timing_by_declaration ?? []}
             target={stepTarget}
-            step={{ phase: "encode" }}
+            phase="encode"
             id="infer-encode-breakdown"
             measured={s.t_measured ?? null}
           />

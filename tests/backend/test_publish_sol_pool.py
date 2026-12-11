@@ -1,23 +1,11 @@
 import tarfile
 import json
 
-import pytest
-
 from scripts.publish_sol_pool import build
-from backend.inference.sol_data import ServingLawPool
+from backend.sol_pool_artifact import _expand_traces
 
 
-@pytest.fixture
-def every_bundle_live(monkeypatch):
-    """These tests pin the archive's FORMAT on hand-made bundles; which
-    bundles ship (`ServingLawPool.liveKeys`) is
-    `test_sol_pool_prune.test_publish_ships_only_live_bundles`'s."""
-    monkeypatch.setattr(ServingLawPool, "liveKeys", lambda self: {
-        path.name for path in self.root.glob("*/*")})
-
-
-def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path,
-                                                         every_bundle_live):
+def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path):
     root = tmp_path / "sol"
     bundle = root / "ab" / "bundle"
     bundle.mkdir(parents=True)
@@ -34,29 +22,59 @@ def test_sol_artifact_is_digestable_and_keeps_bundle_files(tmp_path,
         ]
 
 
-def test_global_trace_bodies_ship_as_pool_files(tmp_path, every_bundle_live):
-    """Every record of a global-mode pool names the one engine trace, so a
-    bundle's `traces.json` is a few bytes and ships verbatim. The archive
-    once factored those bodies into a shared table (a functions-mode pool
-    held gigabytes of per-record inventories); with one trace there is
-    nothing to factor."""
+def test_trace_bodies_ship_factored_and_expand_back(tmp_path):
     root = tmp_path / "sol"
     first = root / "ab" / "first"
     second = root / "cd" / "second"
-    for bundle, body in ((first, {"trace1": [["<engine>", "engine-1"]]}),
-                         (second, {"trace2": [["<engine>", "engine-1"]]})):
+    for bundle in (first, second):
         bundle.mkdir(parents=True)
         (bundle / "manifest.json").write_text("{}", encoding="utf-8")
-        (bundle / "traces.json").write_text(json.dumps(body),
-                                            encoding="utf-8")
+    # The same function inventory appears in both bundles' traces: the
+    # archive must carry each pair once and both traces as rows of it.
+    (first / "traces.json").write_text(json.dumps({
+        "trace1": [["a.py::f", "h1"],
+                   ["a.py::<binding>:G", "h2"]]}), encoding="utf-8")
+    (second / "traces.json").write_text(json.dumps({
+        "trace2": [["a.py::<binding>:G", "h2"]]}), encoding="utf-8")
     archive = tmp_path / "pool.tar.gz"
 
     assert build(root, archive) == 2
     with tarfile.open(archive, "r:gz") as tar:
-        names = tar.getnames()
-        body = json.loads(tar.extractfile("sol/ab/first/traces.json").read())
-    assert "sol/cd/second/traces.json" in names
-    assert body == {"trace1": [["<engine>", "engine-1"]]}
-    assert "sol/traces-table.json" not in names
-    assert "sol/trace-blocks.json" not in names
-    assert not [name for name in names if name.endswith("traces.refs.json")]
+        assert tar.getnames() == [
+            "sol", "sol/traces-table.json", "sol/trace-blocks.json",
+            "sol/ab", "sol/ab/first", "sol/ab/first/manifest.json",
+            "sol/ab/first/traces.refs.json",
+            "sol/cd", "sol/cd/second", "sol/cd/second/manifest.json",
+            "sol/cd/second/traces.refs.json",
+        ]
+        table = json.loads(tar.extractfile("sol/traces-table.json").read())
+        blocks = json.loads(tar.extractfile("sol/trace-blocks.json").read())
+        first_refs = json.loads(
+            tar.extractfile("sol/ab/first/traces.refs.json").read())
+        second_refs = json.loads(
+            tar.extractfile("sol/cd/second/traces.refs.json").read())
+    assert table == {"schema": 1, "entries": [
+        ["a.py::<binding>:G", "h2"], ["a.py::f", "h1"]]}
+    # The binding set both traces share ships once, as a block of rows.
+    (block,) = blocks["blocks"].values()
+    assert block == [0]
+    assert first_refs["trace1"]["rows"] == [1]
+    assert second_refs["trace2"]["rows"] == []
+    assert (first_refs["trace1"]["blocks"]
+            == second_refs["trace2"]["blocks"]
+            == list(blocks["blocks"]))
+
+    # Install expands the rows back into each bundle's own format and
+    # leaves the machine-local pool exactly as a warm run would have it.
+    unpacked = tmp_path / "unpacked" / "sol"
+    unpacked.mkdir(parents=True)
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(unpacked.parent, filter="data")
+    _expand_traces(unpacked)
+    assert json.loads((unpacked / "ab/first/traces.json").read_text()) == {
+        "trace1": [["a.py::<binding>:G", "h2"], ["a.py::f", "h1"]]}
+    assert json.loads((unpacked / "cd/second/traces.json").read_text()) == {
+        "trace2": [["a.py::<binding>:G", "h2"]]}
+    assert not (unpacked / "traces-table.json").exists()
+    assert not (unpacked / "trace-blocks.json").exists()
+    assert not list(unpacked.glob("*/*/traces.refs.json"))

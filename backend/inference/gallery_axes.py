@@ -10,15 +10,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List
 
-from backend.arch.snapshots import iter_snapshot_ids
 from backend.inference.sweep_grid import (
     AUDIT_PARALLEL,
-    SPEC_ACCEPTANCE_DEFAULT,
-    SPEC_ACCEPTANCE_RATES,
-    SPEC_DRAFT_TOKENS,
+    FRONTIER_ACCEPTANCE_DEFAULT,
+    FRONTIER_ACCEPTANCE_RATES,
+    FRONTIER_DRAFT_TOKENS,
     GALLERY_GPUS,
     GALLERY_LANDING_GPU,
-    GALLERY_LANDING_VENDORS,
     GALLERY_PARALLEL_PRESETS,
 )
 
@@ -37,23 +35,6 @@ def _preset_label(p: Dict[str, int]) -> str:
     return f"{n}×GPU · TP1/EP{ep}/CP1/DP{dp} (default)"
 
 
-def _landing_vendors() -> List[str]:
-    """The vendors the Gallery opens on, checked against the corpus as the
-    axes are written. A vendor named here and not shipped would reach the
-    page as a filter that holds nothing — and a filter holding nothing is
-    the same state as a reader clearing the filter, so the page would open
-    on every vendor and say nothing about the typo. Rejected here instead,
-    where the declaration is: the page then needs no intersection of its
-    own, and no page-side rule about what an unshipped vendor means."""
-    owners = {model_id.split("/", 1)[0].lower() for model_id in iter_snapshot_ids()}
-    missing = [v for v in GALLERY_LANDING_VENDORS if v not in owners]
-    if missing:
-        raise ValueError(
-            f"GALLERY_LANDING_VENDORS names {missing}, which the corpus does "
-            f"not ship; it must be owner slugs of backend/arch/snapshots")
-    return list(GALLERY_LANDING_VENDORS)
-
-
 def axes_payload() -> Dict[str, Any]:
     presets: List[Dict[str, Any]] = [
         {"label": _preset_label(dict(p)), "value": dict(p)}
@@ -61,11 +42,10 @@ def axes_payload() -> Dict[str, Any]:
     ]
     return {
         "landing_gpu": GALLERY_LANDING_GPU,
-        "landing_vendors": _landing_vendors(),
         "gpus": list(GALLERY_GPUS),
-        "draft_tokens": list(SPEC_DRAFT_TOKENS),
-        "acceptance_rates": list(SPEC_ACCEPTANCE_RATES),
-        "acceptance_default": SPEC_ACCEPTANCE_DEFAULT,
+        "draft_tokens": list(FRONTIER_DRAFT_TOKENS),
+        "acceptance_rates": list(FRONTIER_ACCEPTANCE_RATES),
+        "acceptance_default": FRONTIER_ACCEPTANCE_DEFAULT,
         "parallel_presets": presets,
         "audit_parallel": dict(AUDIT_PARALLEL),
     }

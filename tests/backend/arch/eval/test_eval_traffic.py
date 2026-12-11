@@ -38,7 +38,7 @@ from backend.arch.eval.transforms import (
 )
 from tests.snapshots import (
     STRUCTURAL_SNAPSHOT_IDS, shared_program, shared_walk)
-from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+from backend.inference.framework_bindings import get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from backend.arch.eval.precision import PrecisionProfile
 
@@ -49,7 +49,7 @@ def _framework(name: str) -> Framework:
     binding = get_binding(name)
     if binding is None:
         raise KeyError(f"no framework binding for {name}")
-    return Framework.of(binding, FUSION_SCHEMES, UNKNOWN_CARD)
+    return Framework.of(binding, FUSION_SCHEMES)
 
 
 def _single_rank_rule():
@@ -983,14 +983,11 @@ class TestQuantisedOutputScaleTile(unittest.TestCase):
             {"rows": 128, "groups": 4})
         walk = shared_walk(Deployment(_program(
             "deepseek-ai__DeepSeek-V4.1-Flash")).at(input_tokens=64))
-        from backend.arch.eval.domain import Answers
-        from backend.inference.framework_bindings import (
-            CardEnvironment, ServingDeployment)
-        from backend.inference.gpu_specs import get_gpu
+        from backend.inference.framework_bindings import ServingDeployment
         serving = rewrite_serving_graph(
             walk, framework_binding=get_binding("vllm").deployed(
-                ServingDeployment.at(activation_dtype="BF16")),
-            answers=Answers(CardEnvironment.of(get_gpu("B200"))))
+                ServingDeployment.at(gpu_sku="B200",
+                                     activation_dtype="BF16")))
         nodes = [n for n in serving.program.nodes()
                  if n.op == "fused_q_kv_rmsnorm_quant"]
         self.assertTrue(nodes)
@@ -1006,7 +1003,6 @@ class TestQuantisedOutputScaleTile(unittest.TestCase):
         128 rows x a multiple of 4 groups, beside the kv it writes in its
         own dtype. Counted by hand, not by `_format_width`."""
         from backend.inference.framework_bindings import ServingDeployment
-        from backend.inference.gpu_specs import get_gpu
         from backend.inference.parallel_config import ParallelConfig
         from backend.inference.pipeline import analyze
         from tests.snapshots import resolve_snapshot
@@ -1014,8 +1010,8 @@ class TestQuantisedOutputScaleTile(unittest.TestCase):
             resolve_snapshot("deepseek-ai/DeepSeek-V4.1-Flash"),
             parallel=ParallelConfig(),
             framework_binding=get_binding("vllm").deployed(
-                ServingDeployment.at(activation_dtype="BF16")),
-            gpu=get_gpu("B200"),
+                ServingDeployment.at(gpu_sku="B200",
+                                     activation_dtype="BF16")),
             batch_size=1, avg_input_tokens=64, avg_output_tokens=0,
             breakdown=True)
         rows = [r for r in result.per_op_timing

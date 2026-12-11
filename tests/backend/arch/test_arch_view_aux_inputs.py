@@ -66,12 +66,9 @@ def _view(snap: str, model_type: str, hidden: int, vocab: int, layers: int):
 
 
 def _named_edges(view):
-    """`(from name, to name, kind)` per edge of `view`. A block card is
-    named by its id: two runs of one kind read the same, their layers
-    beside the name tell them apart."""
+    """`(from name, to name, kind)` per edge of `view`."""
     names = {m["id"]: m["name"] for m in view["model_inputs"]}
-    names.update({card["id"]: card["id"] if card.get("template") or card.get("variants")
-                  else card["name"] for card in view["layers"]})
+    names.update({card["id"]: card["name"] for card in view["layers"]})
     names.update({s["id"]: s["name"] for s in view["extra_sections"]})
     return {(names[e["from"]], names[e["to"]], e["kind"]): e
             for e in view["edges"]}
@@ -118,11 +115,9 @@ class TestViewTopology(unittest.TestCase):
         self.assertEqual([[0], [1], list(range(2, 14)), [14], list(range(15, 40))],
                          [c["layers"] for c in blocks])
         swa, swa_engram, csa, csa_engram, csa_tail = blocks
-        # A card of one template reads its name without where it runs;
-        # its layers say where.
-        self.assertEqual("SWA + MoE FFN", swa_engram["name"])
+        self.assertEqual("SWA + MoE FFN · layer 1", swa_engram["name"])
         self.assertIn("dsv41_hc_block_engram", swa_engram["template"])
-        self.assertEqual("CSA + MoE FFN", csa_engram["name"])
+        self.assertEqual("CSA + MoE FFN · layer 14", csa_engram["name"])
         self.assertIn("dsv41_hc_block_engram", csa_engram["template"])
         self.assertNotIn("engram", csa["name"])
         self.assertTrue(all("dsv41_hc_block_engram" not in variant["template"]
@@ -131,21 +126,21 @@ class TestViewTopology(unittest.TestCase):
         self.assertTrue(all(v["template"] for v in csa_tail["variants"]))
         edges = _named_edges(view)
         merge = "embed_merge (scatter_rows_replace)"
-        self.assertIn((merge, swa["id"], "data"), edges)
-        self.assertIn((swa["id"], swa_engram["id"], "data"), edges)
+        self.assertIn((merge, swa["name"], "data"), edges)
+        self.assertIn((swa["name"], swa_engram["name"], "data"), edges)
         readers = {to for (frm, to, _kind) in edges if frm == "input_ids"}
-        self.assertIn(swa_engram["id"], readers)
-        self.assertIn(csa_engram["id"], readers)
-        self.assertNotIn(swa["id"], readers)
-        seed = edges[("hc_seed (one_hot)", swa["id"], "stream")]
+        self.assertIn(swa_engram["name"], readers)
+        self.assertIn(csa_engram["name"], readers)
+        self.assertNotIn(swa["name"], readers)
+        seed = edges[("hc_seed (one_hot)", swa["name"], "stream")]
         self.assertEqual(["hc_pre_mix"], seed["streams"])
         self.assertIn("compress_kv",
-                      edges[(csa_engram["id"], csa_tail["id"], "stream")]["streams"])
+                      edges[(csa_engram["name"], csa_tail["name"], "stream")]["streams"])
         exit_ = "hc_exit (hc_weighted_reduce)"
-        self.assertIn((csa_tail["id"], exit_, "data"), edges)
-        self.assertIn((csa_tail["id"], exit_, "stream"), edges)
+        self.assertIn((csa_tail["name"], exit_, "data"), edges)
+        self.assertIn((csa_tail["name"], exit_, "stream"), edges)
         (mtp,) = [s["name"] for s in view["extra_sections"] if s["name"].startswith("mtp")]
-        taps = edges[(csa_tail["id"], mtp, "stream")]
+        taps = edges[(csa_tail["name"], mtp, "stream")]
         self.assertEqual({"main_hidden_37", "main_hidden_38", "main_hidden_39"},
                          set(taps["streams"]))
         self.assertIn(("embed", mtp, "data"), edges)
@@ -203,8 +198,7 @@ class TestViewTopology(unittest.TestCase):
         readers = {to for (frm, to, _kind) in _named_edges(view) if frm == "input_ids"}
         (mtp,) = [s["name"] for s in view["extra_sections"] if s["name"].startswith("mtp")]
         self.assertNotIn(mtp, readers)
-        (swa,) = [c["id"] for c in view["layers"] if c["name"] == "SWA + MoE FFN"]
-        self.assertEqual({"embed", swa, "× 20 cycles"}, readers)
+        self.assertEqual({"embed", "SWA + MoE FFN", "× 20 cycles"}, readers)
 
     def test_a_stream_no_layer_reads_from_another_draws_no_map(self):
         """GLM-5.1's layers each write `dsa_topk` for themselves and none

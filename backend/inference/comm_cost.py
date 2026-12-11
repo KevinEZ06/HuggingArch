@@ -122,64 +122,9 @@ COMM_REACH_NAMES = {"host": COMM_REACH_HOST,
 COMM_REACH_LABELS = {code: name for name, code in COMM_REACH_NAMES.items()}
 
 
-class ScaleupPlacement:
-    """The placement facts a collective's reach is read off, as one object.
-
-    Minted only by `gpu_specs_placement(gpu)` or `ScaleupPlacement.none()`,
-    so a carrier cannot silently leave the domain field at None — that is
-    how B1 happened: the query side read the chassis width and nothing
-    else, keyed a 32-rank supernode group as scale-out, and the write side
-    stamped scaleup, so the measurement could never be found.
-
-    Two type-level edges keep it a single fact: `comm_reach` takes a
-    placement and no rank counts, and its fields are read-only. A caller
-    that wants "as intra-host" says `none()`; it cannot say `(8, None)` by
-    accident."""
-
-    __slots__ = ("_ranks_per_host", "_ranks_per_scaleup_domain")
-
-    def __init__(self, ranks_per_host: Optional[int],
-                 ranks_per_scaleup_domain: Optional[int]) -> None:
-        self._ranks_per_host = ranks_per_host
-        self._ranks_per_scaleup_domain = ranks_per_scaleup_domain
-
-    @property
-    def ranks_per_host(self) -> Optional[int]:
-        return self._ranks_per_host
-
-    @property
-    def ranks_per_scaleup_domain(self) -> Optional[int]:
-        return self._ranks_per_scaleup_domain
-
-    @classmethod
-    def none(cls) -> "ScaleupPlacement":
-        """Unknown card — a group whose placement nothing describes."""
-        return cls(None, None)
-
-
-def gpu_specs_placement(gpu_sku: Optional[str]) -> ScaleupPlacement:
-    """The ScaleupPlacement for a SKU, the only way to build one from a card.
-
-    Replaces the two-element tuple `_comm_domain_sizes` used to return, so
-    the query side of `RowIdentity` cannot receive only the host width while
-    the domain width stays None.
-    """
-    if not gpu_sku:
-        return ScaleupPlacement.none()
-    from .gpu_specs import get_gpu, gpus_per_node, ranks_per_scaleup_domain
-    gpu = get_gpu(gpu_sku)
-    if gpu is None:
-        return ScaleupPlacement.none()
-    try:
-        host = gpus_per_node(gpu)
-    except ValueError:
-        return ScaleupPlacement.none()
-    domain = ranks_per_scaleup_domain(gpu)
-    return ScaleupPlacement(host, domain if domain != host else None)
-
-
-def comm_reach(world: int, placement: ScaleupPlacement,
-               base_stride: int = 1) -> str:
+def comm_reach(world: int, *, base_stride: int = 1,
+               ranks_per_host: Optional[int],
+               ranks_per_scaleup_domain: Optional[int] = None) -> str:
     """How far a collective group of `world` ranks physically stretches.
 
     `host` when every member sits in one chassis, `scaleup` when it leaves
@@ -188,28 +133,26 @@ def comm_reach(world: int, placement: ScaleupPlacement,
     order of magnitude of bandwidth each, which is why a measurement of one
     must never answer for another.
 
-    The card facts arrive as a `ScaleupPlacement` and not as two rank
-    counts: this is the one place they turn into an answer, and a signature
-    taking `Optional[int]`s is a signature a caller can call with the
-    chassis width and `None` for the domain (B1). `members_per_node` below
-    is the division the pricing side shares, so a lookup and a roofline
-    cannot disagree about where a group sits.
+    `members_per_node` is the division this shares with the pricing
+    side, so a lookup and a roofline cannot disagree about where a
+    group sits.
+
+    `ranks_per_scaleup_domain` absent means the card declares no domain
+    wider than its chassis, and the answer is the two-valued one this
+    module has always given: a group either fits the node or does not.
+    That is every row on the sheet today, so nothing changes until a card
+    states a wider domain.
     """
     n = max(int(world or 1), 1)
     if n <= 1:
         return COMM_REACH_HOST
-    host = max(int(placement.ranks_per_host or 1), 1)
+    host = max(int(ranks_per_host or 1), 1)
     if n <= members_per_node(n, host, base_stride):
         return COMM_REACH_HOST
-    domain = max(int(placement.ranks_per_scaleup_domain or host), host)
+    domain = max(int(ranks_per_scaleup_domain or host), host)
     if domain > host and n <= members_per_node(n, domain, base_stride):
         return COMM_REACH_SCALEUP
     return COMM_REACH_SCALEOUT
-
-
-#: The name the two callers outside this module used before the placement
-#: object existed. Kept as one alias rather than two spellings of the rule.
-comm_reach_for_placement = comm_reach
 
 
 class Fabric(NamedTuple):
@@ -217,11 +160,12 @@ class Fabric(NamedTuple):
     size, each fabric's per-direction bandwidth (bytes/s) and label, one
     link traversal's latency (s, the request's `comm_latency_us`) and what
     a traversal across nodes waits on beyond it (`inter_latency`, the
-    card's `rdma_hop_latency_us`; `hop_latency`), and what its topology
-    admits of the all-reduces that need more than a link
-    (`gpu_specs.has_nvlink_domain`, `has_nvls`). A fabric built from
-    bandwidths alone admits none of them: NCCL's schedule prices every
-    collective, every hop at the one link latency."""
+    card's `rdma_hop_latency_us`; `hop_latency`), how far the scale-up
+    domain reaches when it is wider than the chassis (`scaleup_domain`),
+    and what its topology admits of the all-reduces that need more than
+    a link (`gpu_specs.has_scaleup_domain`, `has_nvls`). A fabric built
+    from bandwidths alone admits none of them: NCCL's schedule prices
+    every collective, every hop at the one link latency."""
     gpus_per_node: Optional[int]
     intra_bw: Optional[float]
     inter_bw: Optional[float]
@@ -233,16 +177,27 @@ class Fabric(NamedTuple):
     inter_latency: float = 0.0
     #: Ranks the SCALE-UP domain holds, when it is wider than the
     #: chassis (`gpu_specs.ranks_per_scaleup_domain`). None reads as the
-    #: chassis, which is every card that declares no supernode.
+    #: chassis, which is every card that declares no supernode. It is
+    #: this, not `gpus_per_node`, that splits a collective into intra
+    #: and inter phases: the question a split asks is whether the
+    #: traffic leaves the FAST FABRIC, and on a supernode 768 dies
+    #: answer that together across machines.
     scaleup_domain: Optional[int] = None
-    #: The card this is the fabric of (`GPUSpec.sku`); empty for a fabric
-    #: built with no card.
+    #: The card this is the fabric of (`GPUSpec.sku`), stated with the rest
+    #: of its topology; empty for a fabric built with no card. It names the
+    #: card a refusal is about (`bandwidth`).
     sku: str = ""
 
     @classmethod
     def of(cls, gpu: "gpu_specs.GPUSpec", step_latency: float = 0.0
            ) -> "Fabric":
-        """A card's fabric off its sheet row, at `step_latency`."""
+        """A card's fabric off its sheet row, at `step_latency`.
+
+        The topology fields are `topology()`'s to state -- including the
+        scale-up width, which this used to read a second time of its own.
+        Two readings of one row agreed only by inspection, and the field
+        was lost on the other construction site precisely because no single
+        place owned it."""
         return cls(gpu_specs.gpus_per_node(gpu),
                    gpu_specs.peak_intra_bw_bytes_per_sec(gpu),
                    gpu_specs.peak_inter_bw_bytes_per_sec(gpu),
@@ -251,11 +206,29 @@ class Fabric(NamedTuple):
 
     def scaleup_ranks(self) -> int:
         """Ranks one scale-up domain holds: the width that splits a
-        collective into intra and inter phases."""
+        collective into intra and inter phases. The question a split asks
+        is whether the group's traffic stays on the fast fabric, and on a
+        supernode 768 dies do that across machines; a card declaring no
+        supernode has this equal to its chassis. A phase's bytes and the
+        hops it waits on are both read off that one split, so the two
+        cannot disagree about which fabric a phase crossed."""
         return int(self.scaleup_domain or self.gpus_per_node or 1)
 
     def bandwidth(self, where: str) -> Optional[float]:
-        """The bandwidth (bytes/s) a phase on fabric `where` moves at."""
+        """The bandwidth (bytes/s) a phase on fabric `where` (`"intra"` /
+        `"inter"`) moves its bytes at, or None where no times were asked
+        for. A CARD that states none for a fabric a phase crosses is
+        refused here (`gpu_specs.NoFabricBandwidth`): this is where every
+        phase's bytes meet a bandwidth, so there is no path on which a
+        blank column divides into zero seconds.
+
+        "No times were asked for" is a fabric handed neither bandwidth: a
+        caller walking a step for its bytes and launches (a kernel plan, a
+        fusion walk, a single module's bench) passes the card for its
+        dispatch and no interconnect at all. That cannot be a card with
+        both cells blank -- every sheet row states the fabric inside its
+        node (`gpu_specs.check_node_fabric`) -- so one bandwidth present
+        and the other absent is the sheet not saying."""
         bw = self.intra_bw if where == "intra" else self.inter_bw
         if bw and bw > 0:
             return bw
@@ -287,16 +260,9 @@ class Fabric(NamedTuple):
         return {"nvlink": self.nvlink, "nvls": self.nvls}
 
     def lacks(self, capability: str) -> str:
-        """What a refusal says of a capability this fabric does not have.
-
-        The label is `self.intra_label`, not a hardcoded "NVLink": on an
-        Ascend card the fast fabric is HCCS, and a refusal that says
-        "card has no NVLink domain (HCCS)" contradicts itself.
-        """
-        return {"nvlink": (f"card has no scale-up fabric with NCCL "
-                           f"capabilities ({self.intra_label})"),
-                "nvls": (f"card has no multicast on its scale-up fabric "
-                         f"({self.intra_label})")}[capability]
+        """What a refusal says of a capability this fabric does not have."""
+        return {"nvlink": f"card has no NVLink domain ({self.intra_label})",
+                "nvls": "card has no NVLink multicast (NVLS)"}[capability]
 
     def refusal(self, algorithm: str, *, op: str, world: int,
                 base_stride: int) -> Optional[str]:
@@ -317,11 +283,11 @@ class Fabric(NamedTuple):
         if not run.needs:
             return None
         n = int(world)
-        inside = members_per_node(n, self.scaleup_ranks(), base_stride)
+        inside = members_per_node(n, self.gpus_per_node, base_stride)
         if inside < n:
-            return (f"the group spans {-(-n // inside)} scale-up domains; "
-                    f"{algorithm.replace('_', '-')} runs inside one "
-                    f"scale-up domain ({self.intra_label})")
+            return (f"the group spans {-(-n // inside)} nodes; "
+                    f"{algorithm.replace('_', '-')} runs inside one NVLink "
+                    "domain")
         offers = self.offers()
         for capability in sorted(run.needs):
             if not offers[capability]:
@@ -336,12 +302,23 @@ if set(Fabric(None, None, None).offers()) != FABRIC_CAPABILITIES:
 
 def topology(gpu: Optional["gpu_specs.GPUSpec"]) -> Dict[str, Any]:
     """What a card's sheet row says of its fabrics beyond their bandwidths,
-    as `Fabric`'s fields: what its NVLink domain admits and what a
-    cross-node hop waits on. None of it without a card."""
+    as `Fabric`'s fields: what its NVLink domain admits, how WIDE that
+    domain is, and what a cross-node hop waits on. None of it without a
+    card.
+
+    The width belongs here rather than at each construction site because
+    there are two of them (`Fabric.of` and `phases`' own), and a field only
+    one of them passes is a field the other silently defaults. That is what
+    happened to `scaleup_domain`: the sheet knew the Ascend supernode holds
+    768 ranks, `Fabric.of` passed it, and the phase walk — the path an
+    estimate actually takes — built its fabric by hand without it. Every
+    group wider than one chassis was then split at `gpus_per_node` and its
+    middle phase priced as RDMA, which is the error the column was added to
+    remove."""
     if gpu is None:
         return {}
     return {"sku": gpu.sku,
-            "nvlink": gpu_specs.has_nvlink_domain(gpu),
+            "nvlink": gpu_specs.has_scaleup_domain(gpu),
             "nvls": gpu_specs.has_nvls(gpu),
             "scaleup_domain": gpu_specs.ranks_per_scaleup_domain(gpu),
             "inter_latency": gpu_specs.inter_hop_latency_s(gpu)}
@@ -566,7 +543,7 @@ class Envelope(NamedTuple):
         sig, fabric = self.sig, self.fabric
         n = int(sig.world)
         stride = max(int(sig.stride or 1), 1)
-        inside = members_per_node(n, fabric.scaleup_ranks(), stride)
+        inside = members_per_node(n, fabric.gpus_per_node, stride)
         spans = -(-n // inside)
         chosen = self.choose(payload)
         return {
@@ -900,6 +877,8 @@ def collective_phases(
     s = max(int(base_stride or 1), 1)
     # Group members that land inside one node, given the inner-inner_group
     # stride. base_stride=1 → min(n, g) (the legacy size-only rule).
+    # The one owner of this division; `comm_reach` reads it too, so
+    # the price and the lookup cannot disagree about where a group sits.
     m = members_per_node(n, g, s)
     T = float(tensor_bytes)
     # `T` token in the formula. When the caller passes the tensor's

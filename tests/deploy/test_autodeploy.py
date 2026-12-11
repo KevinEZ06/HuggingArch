@@ -31,20 +31,20 @@ class World:
         self.iptables: list[list[str]] = []
         self.now, self.api_calls = 0.0, 0
         self.git_env: list[dict] = []
-        self.deploy_env: list[dict] = []
-        self.bridge: str | None = "172.17.0.1"      # the VM's docker0 address
+        self.proxy_down = False
 
     def run(self, cmd, **kw):
         ok = subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[0] == "git" and {"ls-remote", "clone", "fetch"} & set(cmd):
             self.git_env.append(kw.get("env") or {})
+            if self.proxy_down and (kw.get("env") or {}).get("HTTPS_PROXY"):
+                raise subprocess.CalledProcessError(128, cmd, stderr="proxy refused")
         if cmd[:2] == ["git", "ls-remote"]:
             ok.stdout = f"{self.head}\trefs/heads/main\n"
         elif cmd[0] == "git" and "checkout" in cmd:
             self.checked_out = cmd[-1]
         elif cmd[0] == "bash":
             self.deployed.append(self.checked_out)
-            self.deploy_env.append(kw.get("env") or {})
             ok.returncode = 0 if self.deploy_ok else 1
         elif cmd[0] == "iptables":
             return self._iptables(cmd[1:], ok)
@@ -73,6 +73,8 @@ class World:
     def api(self, url, token, proxy=None):
         self.api_calls += 1
         self.api_proxy = proxy
+        if self.proxy_down and proxy:
+            raise autodeploy.urllib.error.URLError("proxy refused")
         sha = url.split("/commits/")[1].split("/")[0]
         gate = self.gates.get(sha)
         if gate is None:
@@ -87,15 +89,12 @@ def world():
 
 
 @pytest.fixture
-def deployer(world, tmp_path, monkeypatch):
+def deployer(world, tmp_path):
     secrets = tmp_path / "prod.env"
     secrets.write_text("HA_PUBLIC_URL='https://example.test'\n")
     (tmp_path / "work").mkdir()
     env = {"HA_REPO_URL": "https://github.com/o/r.git", "HA_GATE_CHECK": "release-gate",
-           "HA_ENV_FILE": str(secrets), "HA_WORK": str(tmp_path / "work"),
-           "HA_EGRESS_PORT": "3128"}
-    monkeypatch.setattr(autodeploy, "interface_ipv4",
-                        lambda name: world.bridge if name == autodeploy.BRIDGE else None)
+           "HA_ENV_FILE": str(secrets), "HA_WORK": str(tmp_path / "work")}
     return autodeploy.Deployer(env, run=world.run, api=world.api, clock=lambda: world.now)
 
 
@@ -189,89 +188,39 @@ def test_a_pending_gate_is_asked_about_at_most_once_per_poll_interval(world, dep
     assert world.api_calls == 2
 
 
-def test_the_hosts_proxy_is_not_a_destination_containers_may_reach(world, deployer, tmp_path):
-    """Containers go out through the route, which runs on the VM's own
-    network; the host's proxy stays behind the private-range drops."""
-    (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\n")
+def test_the_containers_proxy_is_the_one_private_destination_let_through(world, deployer, tmp_path):
+    secrets = tmp_path / "prod.env"
+    secrets.write_text(secrets.read_text() + "HTTP_PROXY=http://192.168.5.2:7897\n"
+                       "HTTPS_PROXY='http://192.168.5.2:7897'\n")
+    deployer.ensure_egress()
+    chain = world.chains["HA-EGRESS"]
+    allow = "-A HA-EGRESS -d 192.168.5.2/32 -p tcp -m tcp --dport 7897 -j RETURN"
+    assert chain.count(allow) == 1                              # one proxy, named twice
+    assert chain.index(allow) < chain.index("-A HA-EGRESS -d 192.168.0.0/16 -j DROP")
+    world.iptables.clear()
+    deployer.ensure_egress()                                    # listed form matches: no rebuild
+    assert not [a for a in world.iptables if a[0] in ("-F", "-N", "-A", "-I")]
+    secrets.write_text("HTTPS_PROXY=http://proxy.lan:7897\n")   # iptables -d would resolve it once
+    with pytest.raises(ValueError, match="ipv4"):
+        deployer.ensure_egress()
+
+
+def test_no_proxy_means_no_allowance(world, deployer):
     deployer.ensure_egress()
     assert not [r for r in world.chains["HA-EGRESS"] if "--dport" in r]
-    assert "-A HA-EGRESS -d 192.168.0.0/16 -j DROP" in world.chains["HA-EGRESS"]
 
 
-def _route_vars(environment: dict) -> dict:
-    return {k: v for k, v in environment.items() if k.lower().endswith("_proxy")}
-
-
-def test_the_build_and_the_app_go_out_through_the_route():
-    """docker-compose.yml points the app's build and the app at the route, at
-    the address AND port the deployer passes in. (The tunnel's edge
-    connection takes no HTTP proxy.)"""
+def test_the_proxy_reaches_the_build_and_every_running_container():
+    """proxy.compose.yml hands the same variables to the app's build and to
+    each service docker-compose.yml runs."""
+    proxy = yaml.safe_load((HOST / "proxy.compose.yml").read_text())
     base = yaml.safe_load((HOST / "docker-compose.yml").read_text())
-    port = yaml.safe_load((HOST / "deployer.compose.yml").read_text())[
-        "x-host"]["HA_EGRESS_PORT"]
-    route = "http://${HA_EGRESS_HOST"
-    users = {"build": base["services"]["app"]["build"], "app": base["services"]["app"]}
-    for name, user in users.items():
-        env = user["args"] if name == "build" else user["environment"]
-        proxies = _route_vars(env)
-        assert set(proxies) == {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-                                "NO_PROXY", "no_proxy"}, name
-        for key, value in proxies.items():
-            assert value.startswith("${HA_NO_PROXY" if "no_" in key.lower() else route), \
-                (name, key, value)
-            assert "${HA_EGRESS_PORT" in value or "no_" in key.lower(), (name, key, value)
-    assert port.isdigit()
-
-
-def test_no_part_of_the_deployment_assumes_what_a_hosts_names_mean():
-    """`host.docker.internal` is the engine's name, not this host's address:
-    on a Linux host the engine points it at the bridge gateway, and under a
-    Linux VM on another OS (colima, Docker Desktop) at the machine outside
-    the VM, where no route runs — the app then has no way out at all, and
-    its build fails fetching dependencies. The deployment names no host:
-    the deployer reads the address and passes it (`route_host`)."""
-    files = [path for path in HOST.rglob("*")
-             if path.is_file() and path.suffix in (".yml", ".yaml", ".sh")]
-    assert [p.name for p in files if p.name == "docker-compose.yml"]    # the scan sees it
-    offenders = {path.name for path in files
-                 for line in path.read_text().splitlines()
-                 if not line.lstrip().startswith("#") and "docker.internal" in line}
-    assert offenders == set(), offenders
-
-
-def test_the_deployer_passes_the_route_address_it_reads_off_the_bridge(world, deployer):
-    """The address and the port travel together, from the one place that
-    knows both: the host the route listens on."""
-    world.gates[A] = ("completed", "success")
-    assert deployer.step() == "deployed"
-    [env] = world.deploy_env
-    assert env["HA_EGRESS_HOST"] == "172.17.0.1"
-    assert env["HA_EGRESS_PORT"] == "3128"
-
-
-def test_without_a_bridge_address_nothing_is_rolled_and_the_commit_is_not_blamed(world,
-                                                                                 deployer):
-    """A build and an app pointed at a route they cannot reach serve nothing,
-    so nothing is rolled — but this host is what is wrong, not the commit: a
-    commit recorded failed is never retried on its own, and a bridge that
-    comes back would leave a good head undeployed until an operator noticed."""
-    world.bridge = None
-    world.gates[A] = ("completed", "success")
-    assert deployer.step() == "no-route"
-    assert world.deployed == []
-    assert deployer.state() == {}                               # not blamed
-    world.bridge = "172.17.0.1"
-    assert deployer.step() == "deployed"
-
-
-def test_the_route_outlives_the_app_stack_and_shares_the_deployers_port():
-    compose = yaml.safe_load((HOST / "deployer.compose.yml").read_text())
-    egress, deployer = compose["services"]["egress"], compose["services"]["deployer"]
-    assert egress["command"] == ["egress"]
-    assert egress["network_mode"] == deployer["network_mode"] == "host"
-    assert egress["environment"]["HA_EGRESS_PORT"] == deployer["environment"]["HA_EGRESS_PORT"]
-    assert egress["restart"] == "unless-stopped"
-    assert "egress" in deployer["depends_on"]
+    names = set(proxy["x-proxy"])
+    assert {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} <= names
+    assert set(proxy["services"]["app"]["build"]["args"]) == names
+    assert set(proxy["services"]) == set(base["services"])
+    for service in proxy["services"].values():
+        assert set(service["environment"]) == names
 
 
 def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp_path):
@@ -281,11 +230,8 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     stub.mkdir()
     (stub / "docker").write_text(
         "#!/bin/sh\n"
-        'case "$*" in\n'
-        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
-        '  *"ps -q app"*) exit 0;;\n'          # nothing running: the first deploy
-        "esac\n"
-        'echo "$HA_NO_PROXY|$*" >> "$RECORD"; exit 1\n')
+        'case "$*" in *"config --services"*) printf "app\\ntunnel\\n"; exit 0;; esac\n'
+        'echo "$NO_PROXY|$HTTPS_PROXY|$*" >> "$RECORD"; exit 1\n')
     (stub / "docker").chmod(0o755)
     secrets = tmp_path / "prod.env"
     secrets.write_text("HTTP_PROXY=http://192.168.5.2:7897\nNO_PROXY=beszel\n")
@@ -293,23 +239,57 @@ def test_deploy_sh_completes_no_proxy_with_loopback_and_the_compose_services(tmp
     subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
         "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
         "RECORD": str(record)}, capture_output=True, check=False)   # the stub fails the build
-    recorded = [line.split("|") for line in record.read_text().splitlines()]
-    no_proxy, _args = recorded[0]
+    no_proxy, https_proxy, args = record.read_text().splitlines()[0].split("|")
     assert no_proxy.split(",") == ["localhost", "127.0.0.1", "::1", "app", "tunnel", "beszel"]
-    assert any("build app" in line for _no_proxy, line in recorded), recorded
+    assert https_proxy == "http://192.168.5.2:7897"
+    assert "proxy.compose.yml" in args
 
 
-def test_the_deployer_reaches_github_through_the_route(world, deployer, tmp_path):
-    """git and the gate query take the route whatever the secrets name: the
-    route, not the deployer, decides between the host's proxy and direct."""
+def test_the_deployer_reaches_github_through_the_hosts_proxy(world, deployer, tmp_path):
+    """Where the host's only reliable route out is its proxy, the deployer's
+    own git and API calls take it too — a direct ls-remote stalled for
+    minutes on the first trial."""
     (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\nNO_PROXY=beszel\n")
     world.gates[A] = ("completed", "success")
     assert deployer.step() == "deployed"
-    assert world.api_proxy == "http://127.0.0.1:3128"
+    assert world.api_proxy == "http://192.168.5.2:7897"
     assert len(world.git_env) == 3                              # ls-remote, clone, fetch
     for env in world.git_env:
-        assert env.get("HTTPS_PROXY") == "http://127.0.0.1:3128"
-        assert env.get("NO_PROXY") == "localhost,127.0.0.1,::1"
+        assert env.get("HTTPS_PROXY") == "http://192.168.5.2:7897"
+        assert env.get("NO_PROXY") == "localhost,127.0.0.1,::1,beszel"
+
+
+def test_without_a_proxy_the_deployer_goes_direct(world, deployer, monkeypatch):
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    world.gates[A] = ("completed", "success")
+    deployer.step()
+    assert world.api_proxy is None
+    assert len(world.git_env) == 3
+    assert not [e for e in world.git_env if "HTTPS_PROXY" in e]
+
+
+def test_a_dead_proxy_falls_back_to_github_direct(world, deployer, tmp_path, monkeypatch,
+                                                  capsys):
+    """With the host's proxy down the deployer still sees main and its gate:
+    each GitHub call is tried through the proxy, then once direct."""
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    (tmp_path / "prod.env").write_text("HTTPS_PROXY=http://192.168.5.2:7897\n")
+    world.proxy_down = True
+    world.gates[A] = ("completed", "success")
+    assert deployer.step() == "deployed"
+    assert world.deployed == [A]
+    assert world.api_proxy is None                              # the gate answered direct
+    proxied = [bool(e.get("HTTPS_PROXY")) for e in world.git_env]
+    assert proxied == [True, False] * 3                         # ls-remote, clone, fetch
+    world.head = B
+    deployer.step()
+    assert capsys.readouterr().out.count("going direct") == 1   # logged once, not per pass
+    world.proxy_down = False
+    world.gates[B] = ("completed", "success")
+    world.now += deployer.gate_poll                             # B's gate was pending
+    assert deployer.step() == "deployed"
+    assert world.api_proxy == "http://192.168.5.2:7897"         # back on the proxy
+    assert "the proxy works again" in capsys.readouterr().out
 
 
 def test_the_deployer_runs_under_an_init_that_reaps_orphans():
@@ -317,184 +297,3 @@ def test_the_deployer_runs_under_an_init_that_reaps_orphans():
     PID 1 never reaps it, so the container needs Docker's init."""
     compose = yaml.safe_load((HOST / "deployer.compose.yml").read_text())
     assert compose["services"]["deployer"].get("init") is True
-
-
-def _deploy_sh_host(tmp_path, *, smoke_fails: bool = False, running: bool = True,
-                    layers: int = 0, engine_fails: bool = False, allow_cold: bool = False,
-                    first_roll_fails: bool = False, prune_fails: bool = False):
-    """deploy.sh end to end against stubs: a docker that answers
-    `config --services`, `ps -q`, `inspect` and the two `compose run` steps
-    (`layers` is what the artifact check exits with, `engine_fails` the
-    engine read, `first_roll_fails` the first `up -d`, `prune_fails` the
-    image prune), and a smoke that
-    passes or fails. Returns the process and the recorded docker command
-    lines."""
-    stub = tmp_path / "bin"
-    stub.mkdir(exist_ok=True)
-    (stub / "docker").write_text(
-        "#!/bin/sh\n"
-        'echo "$*" >> "$RECORD"\n'
-        'case "$*" in\n'
-        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
-        + ('  *"ps -q app"*) printf "old-container"; exit 0;;\n' if running else
-           '  *"ps -q app"*) exit 0;;\n')
-        + '  *"image inspect"*) printf "sha256:newimage"; exit 0;;\n'
-        '  *inspect*) printf "sha256:oldimage"; exit 0;;\n'
-        f'  *release_layers*) exit {layers};;\n'
-        f'  *engine_version*) printf "engine0"; exit {1 if engine_fails else 0};;\n'
-        + ('  *"up -d"*) [ -f "$RECORD.rolled" ] && exit 0; '
-           ': > "$RECORD.rolled"; exit 1;;\n' if first_roll_fails else "")
-        + ('  *"image prune"*) exit 1;;\n' if prune_fails else "")
-        + "esac\n"
-        "exit 0\n")
-    (stub / "docker").chmod(0o755)
-    (stub / "python3").write_text(
-        "#!/bin/sh\n"
-        'case "$*" in *post_deploy_smoke*) echo "smoke $*" >> "$RECORD"; '
-        f'exit {1 if smoke_fails else 0};; esac\n'
-        'exec /usr/bin/python3 "$@"\n')
-    (stub / "python3").chmod(0o755)
-    secrets = tmp_path / "prod.env"
-    secrets.write_text("HA_PUBLIC_URL=https://example.test\n")
-    record = tmp_path / "record"
-    record.write_text("")
-    environment = {
-        "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
-        "HA_EGRESS_HOST": "172.17.0.1", "HA_EGRESS_PORT": "3128",
-        "HA_PUBLIC_URL": "https://example.test", "RECORD": str(record)}
-    if allow_cold:
-        environment["HA_ALLOW_COLD"] = "1"
-    done = subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT,
-                          env=environment, capture_output=True, text=True, check=False)
-    return done, record.read_text().splitlines()
-
-
-def _rolled(lines: list) -> bool:
-    return any(line.endswith("up -d") for line in lines)
-
-
-def test_a_release_whose_artifacts_are_not_published_is_not_rolled(tmp_path):
-    """The gate of the 2b1dbe7f deploy: a release that pulls no artifact
-    boots cold and computes every view on request, so nothing is rolled and
-    what serves keeps serving."""
-    done, lines = _deploy_sh_host(tmp_path, layers=2)
-    assert done.returncode == 1
-    assert not _rolled(lines), lines
-    assert "not rolling" in done.stderr
-    assert "smoke" not in "\n".join(lines)
-
-
-def test_allowing_a_cold_roll_does_not_waive_unreadable_indexes(tmp_path):
-    """2 is "this layer has none", which an operator may waive; 1 is "the
-    indexes could not be read" — no credentials, or no way out of the
-    container through the route — which says nothing about the release."""
-    done, lines = _deploy_sh_host(tmp_path, layers=2, allow_cold=True)
-    assert done.returncode == 0 and _rolled(lines)
-    done, lines = _deploy_sh_host(tmp_path, layers=1, allow_cold=True)
-    assert done.returncode == 1 and not _rolled(lines)
-
-
-def test_a_partial_roll_puts_the_image_back_as_a_failed_smoke_does(tmp_path):
-    """Everything that fails once the stack is rolled puts the previous
-    image back, not only a failed smoke — `up -d` can recreate the app and
-    then fail on another service, which used to exit straight past the
-    roll-back and leave an unsmoked release serving."""
-    done, lines = _deploy_sh_host(tmp_path, first_roll_fails=True)
-    assert done.returncode == 1
-    assert "tag sha256:oldimage huggingarch:local" in lines, lines
-    assert "putting sha256:oldimage back" in done.stderr
-    # The release's own smoke never ran (the roll did not finish); the one
-    # recorded is the roll-back's own check that what serves now answers.
-    assert [line for line in lines if line.startswith("smoke ")] == [
-        "smoke tools/post_deploy_smoke.py http://127.0.0.1:8000 --gallery-wait 120"], lines
-
-
-def test_nothing_unsmoked_is_rolled(tmp_path):
-    """What can fail is asked before the roll, not after: the artifact check
-    and the engine read run against a container of the new image while the
-    previous release still serves."""
-    done, lines = _deploy_sh_host(tmp_path, engine_fails=True)
-    assert done.returncode == 1
-    assert not _rolled(lines), lines                # nothing was rolled at all
-    steps = [i for i, line in enumerate(lines)
-             if "release_layers" in line or "engine_version" in line
-             or line.endswith("up -d")]
-    done, lines = _deploy_sh_host(tmp_path)
-    order = [("layers" if "release_layers" in line else
-              "engine" if "engine_version" in line else "roll")
-             for line in lines
-             if "release_layers" in line or "engine_version" in line
-             or line.endswith("up -d")]
-    assert order == ["layers", "engine", "roll"], (order, steps)
-
-
-def test_housekeeping_after_the_smoke_is_not_a_failed_deploy(tmp_path):
-    """The image prune runs after the release is accepted; a failure there
-    used to be reported as DEPLOY FAILED while the new release served — and
-    must not put a release that passed its smoke back."""
-    done, lines = _deploy_sh_host(tmp_path, prune_fails=True)
-    assert done.returncode == 0
-    assert [line for line in lines if line.startswith("tag ")] == []
-    assert "prune failed" in done.stderr
-
-
-def test_a_host_that_cannot_say_what_serves_does_not_roll(tmp_path):
-    """Reading the serving image is what makes the roll undoable. "Nothing
-    is running" and "cannot tell" must not be the same state, or a failed
-    smoke leaves the failed release serving."""
-    stub = tmp_path / "bin"
-    stub.mkdir()
-    (stub / "docker").write_text(
-        "#!/bin/sh\n"
-        'case "$*" in\n'
-        '  *"config --services"*) printf "app\\ntunnel\\n"; exit 0;;\n'
-        '  *"ps -q app"*) echo "cannot connect to the daemon" >&2; exit 1;;\n'
-        "esac\n"
-        'echo "$*" >> "$RECORD"; exit 0\n')
-    (stub / "docker").chmod(0o755)
-    record = tmp_path / "record"
-    record.write_text("")
-    secrets = tmp_path / "prod.env"
-    secrets.write_text("")
-    done = subprocess.run(["bash", str(HOST / "deploy.sh")], cwd=ROOT, env={
-        "PATH": f"{stub}:/usr/bin:/bin", "HA_ENV_FILE": str(secrets), "NO_PULL": "1",
-        "HA_EGRESS_HOST": "172.17.0.1", "HA_EGRESS_PORT": "3128",
-        "RECORD": str(record)}, capture_output=True, text=True, check=False)
-    assert done.returncode == 1
-    assert "cannot say what serves" in done.stderr
-    assert not _rolled(record.read_text().splitlines())
-
-
-def test_a_release_that_fails_its_smoke_does_not_keep_serving(tmp_path):
-    """deploy.sh rolls first and smokes after, so a failed smoke must put
-    the image that was serving back: three deploys were recorded DEPLOY
-    FAILED while the release that failed its smoke served (2026-12-06)."""
-    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True)
-    assert done.returncode == 1
-    tag = [line for line in lines if line.startswith("tag ")]
-    assert tag == ["tag sha256:oldimage huggingarch:local"], lines
-    # Put back after the smoke it failed, and the stack rolled again onto it.
-    smoked = [i for i, line in enumerate(lines) if line.startswith("smoke ")]
-    tagged = lines.index("tag sha256:oldimage huggingarch:local")
-    assert tagged > min(smoked), lines
-    assert "rolled back to sha256:oldimage" in done.stderr
-    # And the release put back is smoked too: the roll-back restores the
-    # image, not the state the failed release may have written.
-    assert max(smoked) > tagged, lines
-    assert "DOES NOT PASS ITS SMOKE" in done.stderr
-    assert "prune" not in "\n".join(lines)          # the bad image is not what to keep
-
-
-def test_a_passing_smoke_keeps_the_new_release(tmp_path):
-    done, lines = _deploy_sh_host(tmp_path)
-    assert done.returncode == 0
-    assert [line for line in lines if line.startswith("tag ")] == []
-    assert len([line for line in lines if line.startswith("smoke ")]) == 2   # loopback, public
-
-
-def test_a_first_deploy_has_nothing_to_put_back_and_says_so(tmp_path):
-    done, lines = _deploy_sh_host(tmp_path, smoke_fails=True, running=False)
-    assert done.returncode == 1
-    assert [line for line in lines if line.startswith("tag ")] == []
-    assert "no earlier image was running" in done.stderr
-    assert "IS SERVING" in done.stderr

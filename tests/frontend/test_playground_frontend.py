@@ -14,7 +14,6 @@ gap notice per error — computing nothing itself.
 from __future__ import annotations
 
 import json
-import math
 import shutil
 import subprocess
 import threading
@@ -254,21 +253,7 @@ _DECODE = {
     "mla_dsa_attention": (1041293952, 2500000, 300000000, "mla_dsa_attention_absorbed"),
     "gqa_attention": (151681024, 900000, 800000, "gqa_attention"),
 }
-# The lengths the page sweeps KV at: `compare.ts`'s `SWEEP_SEQ_LENS`,
-# which `tests/backend/inference/test_sweep_grid.py` pins to this list.
-# Read, not copied — a hand-typed copy of it is what went stale when the
-# public grid shrank from nine contexts to six.
-from backend.inference.sweep_grid import GALLERY_SEQ_LENS
-
-_SWEEP = list(GALLERY_SEQ_LENS)
-
-
-def fmt_seq(seq: int) -> str:
-    """A length as the page labels it (`web/src/format.ts fmtSeqLabel`)."""
-    if seq >= 1048576:
-        m = seq / 1048576
-        return f"{m:g}M" if m == int(m) else f"{m:.1f}M"
-    return f"{round(seq / 1024)}K" if seq >= 1024 else str(seq)
+_SWEEP = [1024, 2048, 4096, 8192, 16384, 32768, 131072, 262144, 1048576]
 
 
 def _sweep(per_token, state, layers):
@@ -1358,7 +1343,7 @@ def test_playground_kv_sweep_table_covers_every_sweep_length():
             page.wait_for_selector("#pg-kv-sweep table", timeout=15000)
             heads = [h.inner_text() for h in page.query_selector_all("#pg-kv-sweep thead th")]
             assert "per token" in heads and "state" in heads, heads
-            assert heads[-len(_SWEEP):] == [fmt_seq(n) for n in _SWEEP], heads
+            assert heads[-len(_SWEEP):] == ["1K", "2K", "4K", "8K", "16K", "32K", "128K", "256K", "1M"], heads
             assert page.query_selector("#pg-kv-sweep th.pg-kv-at-L") is not None
             assert page.query_selector("#pg-kv-sweep th.pg-kv-at-L").inner_text() == "4K"
             rows = page.query_selector_all("#pg-kv-sweep tbody tr")
@@ -1375,16 +1360,9 @@ def test_playground_kv_sweep_table_covers_every_sweep_length():
             page.wait_for_selector("#pg-kv-sweep >> text=× 36", timeout=5000)
             assert "whole model" in page.inner_text("#pg-kv-sweep")
             assert "37.69 MiB" in rows[0].inner_text()  # 1,097,728 B × 36 layers
-            # cache_len runs on a log2 axis across the sweep, so the middle
-            # of the plot is the GEOMETRIC middle of the lengths, not the
-            # arithmetic one a linear axis would put there. The axis tooltip
-            # names the length it snapped to; both are read off the grid, so
-            # the test still says "log, not linear" if the grid changes.
-            geometric = math.sqrt(_SWEEP[0] * _SWEEP[-1])
-            mid = min(_SWEEP, key=lambda n: abs(math.log(n / geometric)))
-            arithmetic = (_SWEEP[0] + _SWEEP[-1]) / 2
-            linear = min(_SWEEP, key=lambda n: abs(n - arithmetic))
-            assert mid != linear, (mid, linear)
+            # cache_len runs on a log2 axis across the sweep, so the middle of
+            # the plot is 32K (a linear axis would put 256K there). The axis
+            # tooltip names the length it snapped to.
             page.click("#pg-kv-scope-layer")
             chart = page.locator("#pg-kv-sweep canvas").first
             chart.scroll_into_view_if_needed()
@@ -1394,9 +1372,8 @@ def test_playground_kv_sweep_table_covers_every_sweep_length():
             tips = page.evaluate("""() => [...document.querySelectorAll('#pg-kv-sweep div')]
                 .filter(d => (d.getAttribute('style') || '').includes('position: absolute') && d.innerText)
                 .map(d => d.innerText)""")
-            assert tips and tips[-1].startswith(fmt_seq(mid)), tips
-            # 1,152 B/token at the length the axis snapped to.
-            assert f"{1152 * mid / 2 ** 20:.2f} MiB" in tips[-1], tips
+            assert tips and tips[-1].startswith("32K"), tips
+            assert "36.00 MiB" in tips[-1], tips  # 1,152 B/token × 32,768 tokens
             browser.close()
     finally:
         httpd.shutdown()

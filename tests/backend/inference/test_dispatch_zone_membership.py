@@ -73,7 +73,7 @@ def _zone_uids(model: str, num_gpus: int, **pk):
         batch_size=1,
         avg_input_tokens=4096, avg_output_tokens=0,
         parallel=ParallelConfig(**pk),
-        breakdown=False, gpu=None,
+        breakdown=False,
     ).dispatch_zone_uids
 
 

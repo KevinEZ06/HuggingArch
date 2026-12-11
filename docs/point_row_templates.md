@@ -41,7 +41,7 @@ and two independent measurements say the structure does not change.**
 ## 1. What is slow, measured
 
 The warm's dominant loop is `_measurePointTables`
-(`backend/inference/sol_law.py:814`): for one environment's bundle it moves the
+(`backend/inference/sol_law.py:814`): for a walk class it moves the
 walked rows to every public point — context × draft-k × decode batch,
 about 160 points on a model with MTP — and at each point derives every
 row's `PointRow` through `capacity._point_rows` → `batch_sweep.rows_at` →
@@ -381,7 +381,7 @@ engine work.
    row), DeepSeek-V4.1-Flash and V3, Llama-3.2-3B, Qwen3-30B-A3B.
    The looped-stack family is covered by DeepSeek-V4.1-Flash (no GLM
    looped model is checked out); Kimi-K3 (KDA) is capacity-refused on
-   this card environment at every Gallery preset — 1.4 TB of weights — so the
+   this walk class at every Gallery preset — 1.4 TB of weights — so the
    warm never asks its rows and neither does the oracle. Recorded in the
    test, with the refusals. One framework's binding per
    walk, as the Gallery warms — the binding is in the template key, and

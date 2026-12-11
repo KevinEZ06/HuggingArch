@@ -30,6 +30,7 @@ from backend.inference.parallel_sweep import (
     layout_verdict, frontier_layouts, layout_label, config_for_degree,
     cloud_view, SweepCaps,
 )
+import backend.inference.framework_bindings as fb
 from backend.inference.sweep_grid import SWEEP_MAX_GPUS
 from backend.inference.card import Card
 from backend.inference.parallel_config import ParallelConfig
@@ -55,19 +56,10 @@ class TestConfigEnumeration(unittest.TestCase):
                 self.assertEqual(cfg.dp_replicas, 1)
 
     def test_ep_modes_cap_at_num_experts(self):
-        """The expert copies cap the EP ladder, below the enumeration bound.
-
-        Stated on a pool SMALLER than `SWEEP_MAX_GPUS`: with 256 copies and
-        a bound of 128 the bound is what bites first, and the test would
-        pass while reading nothing about experts."""
-        copies = SWEEP_MAX_GPUS // 2
-        caps = SweepCaps(moe_enabled=True, moe_pools=(_Pool(copies),))
-        xs = [x for x, _ in parallel_configs_for_mode("dp_ep", caps)]
-        self.assertEqual(max(xs), copies)
-        self.assertTrue(all(x <= copies for x in xs))
-        # And the sheet's own model stops at the bound, never past it.
-        theirs = [x for x, _ in parallel_configs_for_mode("dp_ep", self.dims)]
-        self.assertEqual(max(theirs), SWEEP_MAX_GPUS)
+        # E=256 → DP-EP X tops out at 256.
+        xs = [x for x, _ in parallel_configs_for_mode("dp_ep", self.dims)]
+        self.assertEqual(max(xs), 256)
+        self.assertTrue(all(x <= 256 for x in xs))
 
     def test_tensor_parallel_degrees_run_to_the_enumeration_bound(self):
         # Heads do not cap the ladder: past them the layout replicates, and
@@ -76,15 +68,12 @@ class TestConfigEnumeration(unittest.TestCase):
         xs = [x for x, _ in parallel_configs_for_mode("tp_tp", self.dims)]
         self.assertEqual(max(xs), SWEEP_MAX_GPUS)
         xs = [x for x, _ in parallel_configs_for_mode("tp_ep", self.dims)]
-        self.assertEqual(max(xs), SWEEP_MAX_GPUS)
+        self.assertEqual(max(xs), 256)
 
     def test_dp_ep_layout(self):
-        """DP-EP puts the whole degree in attention DP and expert EP — at
-        whatever the top rung is (`SWEEP_MAX_GPUS`, a product bound)."""
-        degree, cfg = parallel_configs_for_mode("dp_ep", self.dims)[-1]
+        _, cfg = parallel_configs_for_mode("dp_ep", self.dims)[-1]
         self.assertEqual((cfg.dp_attention, cfg.ep_moe, cfg.tp_attention, cfg.cp),
-                         (degree, degree, 1, 1))
-        self.assertEqual(degree, SWEEP_MAX_GPUS)
+                         (256, 256, 1, 1))
 
 
 class _Pool:
@@ -423,12 +412,10 @@ class TestMultiModeBatch(unittest.TestCase):
                                     gpu_skus=["B300"], base_env=env)
 
     def test_two_gpus_match_per_sku_singles(self):
-        """Walk once per answer to the cards' recorded decisions, restamp
-        peaks on each card that reads it — must equal a dedicated call per
-        SKU. H100-SXM and B300 are different environments (compute
-        capability 9.0 and 10.3), so this is also the check that a card
-        reads the other's walk only where it answers every recorded decision
-        alike, and is then priced as its own walk would price it."""
+        """Walk once per card class, restamp peaks within it — must equal a
+        dedicated call per SKU. H100-SXM and B300 are different classes
+        (compute capability 9.0 and 10.3), so this is also the check that
+        neither card is priced off the other's walk."""
         llama = _cfg("meta-llama__Llama-3.2-1B.json")
         env = _base_env(llama, "meta-llama/Llama-3.2-1B")
         kw = dict(mode="tp_tp", contexts=[1024], base_env=env)
@@ -640,145 +627,96 @@ class TestSweepRobustness(unittest.TestCase):
             self.assertNotIn(64, xs)   # 288 % 64 == 32
             self.assertNotIn(128, xs)
 
-    def test_restamping_a_preparation_moves_its_price_and_its_card(self):
-        """A preparation restamped onto another card carries that card's
-        price and the card itself (its kernels' dispatch is asked there);
-        the framework binding carries no card and moves unchanged. Whether
-        a walk taken elsewhere reads on it is asked where the walk's rows
-        are read (`walks_on`)."""
+    def test_restamping_a_prepared_walk_onto_another_card_class_is_refused(self):
+        """Within a card class a prepared walk restamps; across one it is
+        refused, naming both classes.
+
+        The pair matters in that order: the refusal is the property that was
+        missing, and a silent wrong number is what it cost. H100-SXM and
+        H200 are one class (compute capability 9.0, same peak columns) and
+        B200 is another (10.0, which also lists FP4), so the same
+        preparation answers both halves."""
         from backend.inference import capacity as cap
 
         llama = _cfg("meta-llama__Llama-3.2-1B.json")
         prep = cap._capacity_preparation(
             config=llama, gpu_sku="H100-SXM",
-            knobs=cap.CapacityKnobs(model_id="meta-llama/Llama-3.2-1B",
-                                    framework="vllm"))
-        moved = cap._restamp_gpu(prep, Card.of("B200"))
-        self.assertEqual(moved.gpu_sku, "B200")
-        self.assertEqual(prep.card.environment,
-                         Card.of("H100-SXM").environment)
-        self.assertEqual(moved.card.environment,
-                         Card.of("B200").environment)
-        self.assertEqual(moved.framework_binding, prep.framework_binding)
+            knobs=cap.CapacityKnobs(model_id="meta-llama/Llama-3.2-1B"))
+        with self.assertRaises(ValueError) as refused:
+            cap._restamp_gpu(prep, Card.of("B200"))
+        said = str(refused.exception)
+        for part in ("H100-SXM", "B200", "compute_capability=9.0",
+                     "compute_capability=10.0"):
+            self.assertIn(part, said)
+        # ... and the same walk still reads on its own class's other cards.
+        self.assertEqual(cap._restamp_gpu(prep, Card.of("H200")).gpu_sku, "H200")
 
-    def _fp8_walk(self):
-        """MiniMax-M2.7, an FP8 checkpoint, walked on H100: its matmuls run
-        FP8 there because the card lists the column (`peak_fp8`), a
-        decision Ampere answers otherwise (weight-only, BF16)."""
-        from backend.inference import capacity as cap
+    def test_moving_a_walks_rows_onto_another_card_class_is_refused(self):
+        """The OTHER road a walk takes to a card: its per-op rows, re-read
+        at a point on that card (`capacity._point_rows`).
 
-        config = _cfg("MiniMaxAI__MiniMax-M2.7.json")
-        knobs = cap.CapacityKnobs(
-            model_id="MiniMaxAI/MiniMax-M2.7", framework="vllm",
-            parallel=ParallelConfig(tp_attention=8, tp_dense_ffn=8, ep_moe=8),
-            num_gpus=8)
-        prep = cap._capacity_preparation(
-            config=config, gpu_sku="H100-SXM", knobs=knobs)
-        pending = cap._capacity_pending(
-            prep, avg_input_tokens=256, avg_output_tokens=16,
-            prefill_batch_override=1, decode_batch_override=1, breakdown=False)
-        return prep, pending
-
-    def test_a_walks_rows_read_only_on_a_card_it_is_right_on(self):
-        """The rows road (`capacity._point_rows` → `PendingEstimate.
-        priced_on`) and the stamping road (`_stamp_gpu_on_result`) ask one
-        question: does the card answer every card decision the walk
-        recorded alike? On Ampere, which lists no FP8 column, the H100 walk
-        is refused, naming the decision; on B200, which lists one, its rows
-        are read. Unchecked, a crossing like this priced DeepSeek-V4-Flash's
-        B200 prefill off an H100-SXM walk — 270 rows where B200's own walk
-        has 274, the routed activation at BF16 where that card runs FP8."""
+        `_restamp_gpu` checks the card a PREPARATION moves to; the rows
+        moved here come from a `PendingEstimate`'s walk, which is a
+        different fact, and the pair is what this refuses. Unchecked, it
+        priced DeepSeek-V4-Flash's B200 prefill off an H100-SXM walk — 270
+        rows where B200's own walk has 274, the routed activation at BF16
+        where that card runs it in FP8. Both halves again: the refusal, and
+        the re-pricing within one class that every sweep depends on."""
         from backend.arch.eval.analysis import Point
         from backend.inference import capacity as cap
 
-        prep, pending = self._fp8_walk()
+        llama = _cfg("meta-llama__Llama-3.2-1B.json")
+        knobs = cap.CapacityKnobs(model_id="meta-llama/Llama-3.2-1B")
+        prep = cap._capacity_preparation(config=llama, gpu_sku="H100-SXM",
+                                         knobs=knobs)
+        pending = cap._capacity_pending(
+            prep, avg_input_tokens=256, avg_output_tokens=16,
+            prefill_batch_override=1, decode_batch_override=1, breakdown=False)
         base = pending.finish()
         batches = {"per_op_timing": 1, "per_op_timing_decode": 1,
                    "per_op_timing_draft": 1}
-        a100 = cap._restamp_gpu(prep, Card.of("A100-80G-SXM"))
+        other_class = cap._capacity_preparation(config=llama, gpu_sku="B200",
+                                                knobs=knobs)
         with self.assertRaises(ValueError) as refused:
-            cap._point_rows(base, a100, batches, pending, Point({}),
+            cap._point_rows(base, other_class, batches, pending, Point({}),
                             breakdown=False)
-        self.assertIn("A100-80G-SXM", str(refused.exception))
-        self.assertIn("peak_fp8", str(refused.exception))
-        with self.assertRaises(ValueError):
-            cap._stamp_gpu_on_result(
-                base, a100, pending.ceilings, batches={}, rows={},
-                walks=pending.walk_of_rows, point=Point({}),
-                breakdown=False)
-        moved = cap._point_rows(base, cap._restamp_gpu(prep, Card.of("B200")),
-                                batches, pending, Point({}), breakdown=False)
+        said = str(refused.exception)
+        for part in ("H100-SXM", "B200", "compute_capability=9.0",
+                     "compute_capability=10.0"):
+            self.assertIn(part, said)
+        moved = cap._point_rows(base, cap._restamp_gpu(prep, Card.of("H200")), batches,
+                                pending, Point({}), breakdown=False)
         self.assertEqual(
             [len(moved[k]) for k in batches],
             [len(base.get(k) or []) for k in batches])
 
-    def test_a_walk_read_on_another_card_dispatches_as_that_card(self):
-        """A walk read on a card it is right on keys its rows as that card's
-        own walk does: the provider a framework dispatches a row to is
-        asked of the card the row is priced on (`walks_on` mints the walk
-        read there, `PendingEstimate.keyed_at`). A BF16 Llama walked on
-        B200 is admitted on H100, where vLLM dispatches attention to
-        FlashAttention 3 (compute capability [9.0, 10.0)) and B200 to none:
-        the keys read on H100 are H100's own, not B200's."""
-        from backend.inference import capacity as cap
-
-        llama = _cfg("meta-llama__Llama-3.2-1B.json")
-        knobs = cap.CapacityKnobs(model_id="meta-llama/Llama-3.2-1B",
-                                  framework="vllm", selection_mode="envelope")
-
-        def walked(sku):
-            prep = cap._capacity_preparation(config=llama, gpu_sku=sku,
-                                             knobs=knobs)
-            return prep, cap._capacity_pending(
-                prep, avg_input_tokens=256, avg_output_tokens=16,
-                prefill_batch_override=1, decode_batch_override=1,
-                breakdown=False)
-
-        def keys(pending, sku):
-            rows = {name: pending.finish()[name]
-                    for name in pending.walk_of_rows}
-            _rows, points = pending.keyed_at(rows, gpu_sku=sku)
-            return {name: [pt.key for pt in pts]
-                    for name, pts in points.items()}
-
-        _b200, on_b200 = walked("B200")
-        _h100, on_h100 = walked("H100-SXM")
-        self.assertTrue(on_b200.admits(Card.of("H100-SXM")))
-        read = keys(on_b200, "H100-SXM")
-        self.assertEqual(read, keys(on_h100, "H100-SXM"))
-        self.assertNotEqual(read, keys(on_b200, "B200"))
-
-    def test_a_restamped_preparation_refuses_as_one_built_there(self):
-        """Whether a card can load the weights at all is a fact of the card's
-        price (`_preparation_fields`): a preparation restamped onto a card
-        refuses it exactly as a preparation built there does. Qwen3-8B at
-        15 % of HBM fits an H200 and not an H100, in both directions."""
-        from backend.inference import capacity as cap
-
-        qwen = _cfg("Qwen__Qwen3-8B.json")
-        knobs = cap.CapacityKnobs(model_id="Qwen/Qwen3-8B",
-                                  gpu_memory_fraction=0.15)
-        built = {sku: cap._capacity_preparation(config=qwen, gpu_sku=sku,
-                                                knobs=knobs)
-                 for sku in ("H200", "H100-SXM")}
-        self.assertIsNone(built["H200"].refusal_reason)
-        self.assertIsNotNone(built["H100-SXM"].refusal_reason)
-        for source, sku in (("H200", "H100-SXM"), ("H100-SXM", "H200")):
-            self.assertEqual(
-                cap._restamp_gpu(built[source], Card.of(sku)).refusal_reason,
-                built[sku].refusal_reason, (source, sku))
-
-    def test_one_road_refuses_both_an_off_card_and_an_off_stage_card(self):
+    def test_one_road_refuses_both_an_off_class_and_an_off_stage_card(self):
         """`PendingEstimate.priced_on` is the one road from a walk to a
-        card's numbers, and it asks BOTH facts a walk is a function of: the
-        card decisions it recorded and the pipeline stage its ceilings
-        bound."""
+        card's numbers, and it asks BOTH facts a walk is a function of.
+
+        The class and the bound pipeline stage used to be refused on
+        different roads — the class where the rows moved
+        (`_point_rows`), the stage where the result was stamped
+        (`_stamp_gpu_on_result`) — so a caller that took one road asked
+        only one question. A walk names the card it was taken on
+        (`walked_on`) and the stage its ceilings bound, so one method can
+        ask both."""
         from backend.inference import capacity as cap
         from backend.inference.card import Card
+        from backend.arch.eval.analysis import Point
 
-        prep, pending = self._fp8_walk()
-        admitted = cap._restamp_gpu(prep, Card.of("H200"))
-        pending.priced_on(admitted)
+        llama = _cfg("meta-llama__Llama-3.2-1B.json")
+        knobs = cap.CapacityKnobs(model_id="meta-llama/Llama-3.2-1B")
+        prep = cap._capacity_preparation(config=llama, gpu_sku="H100-SXM",
+                                         knobs=knobs)
+        pending = cap._capacity_pending(
+            prep, avg_input_tokens=256, avg_output_tokens=16,
+            prefill_batch_override=1, decode_batch_override=1, breakdown=False)
+        other_class = cap._capacity_preparation(config=llama, gpu_sku="B200",
+                                                knobs=knobs)
+        # Its own class and its own stage: priced.
+        same_class = cap._restamp_gpu(prep, Card.of("H200"))
+        pending.priced_on(same_class)
 
         class OwnStage:
             pp_stage = pending.ceilings.pp_stage
@@ -786,10 +724,22 @@ class TestSweepRobustness(unittest.TestCase):
             def refuse_unless_one_stage(self, rows_stage, _gpu_sku):
                 return None
 
-        pending.priced_on(admitted, OwnStage())
+        pending.priced_on(same_class, OwnStage())
+        # Another class: refused, naming both classes.
         with self.assertRaises(ValueError) as refused:
-            pending.priced_on(cap._restamp_gpu(prep, Card.of("A100-80G-SXM")))
-        self.assertIn("peak_fp8", str(refused.exception))
+            pending.priced_on(other_class)
+        for part in ("H100-SXM", "B200", "compute_capability=9.0",
+                     "compute_capability=10.0"):
+            self.assertIn(part, str(refused.exception))
+        # The result-stamping road cannot bypass that check by handing in rows
+        # directly: it takes the walk's IDENTITY beside the rows' laws.
+        with self.assertRaises(ValueError) as stamped:
+            cap._stamp_gpu_on_result(
+                pending.finish(), other_class, pending.ceilings,
+                pending.walked_on, batches={}, rows={}, walks={},
+                point=Point({}), breakdown=False)
+        self.assertIn("compute_capability=10.0", str(stamped.exception))
+        # Its own class, another bound stage: refused too, on the same road.
         stage = pending.ceilings.pp_stage
 
         class OtherStage:
@@ -803,7 +753,7 @@ class TestSweepRobustness(unittest.TestCase):
                     f"{self.pp_stage}")
 
         with self.assertRaises(ValueError) as off_stage:
-            pending.priced_on(admitted, OtherStage())
+            pending.priced_on(same_class, OtherStage())
         self.assertIn("pipeline stage", str(off_stage.exception))
 
     def test_a_result_with_no_prefill_rows_is_not_stamped_from_a_prefill_walk(self):
@@ -825,36 +775,80 @@ class TestSweepRobustness(unittest.TestCase):
         walks = {"per_op_timing_decode": pending.walk_of_rows[
             "per_op_timing_decode"]}
         out = cap._stamp_gpu_on_result(
-            base, prep, pending.ceilings,
+            base, prep, pending.ceilings, pending.walked_on,
             batches={"per_op_timing": 1, "per_op_timing_decode": 1,
                      "per_op_timing_draft": 1},
             rows=rows, walks=walks, point=Point({}), breakdown=False)
         self.assertEqual(list(out["phases"]), ["decode"])
         self.assertTrue(out["phases"]["decode"])
 
-    def test_a_layout_walks_once_per_answer_to_its_card_decisions(self):
-        """`_estimate_layout` over the default series prepares once and
-        walks once per answer to the card decisions a walk records: a BF16
-        Llama, whose walk asks every card only for its BF16 column, walks
-        once for the whole series — not once per card, nor per environment.
-
-        Counting the walks is the check that survives numbers that come out
-        alike: a series walked per card again would show up here."""
-        import backend.inference.capacity as cap
+    def test_the_default_series_is_the_framework_s_own_device(self):
+        """The series a sweep defaults to is every card the framework runs
+        on — and only those. The sheet spans two devices; a default that
+        ignored `FrameworkBinding.devices` would walk vLLM onto an Ascend
+        card, which is `FrameworkNotOnDevice`, not a sweep point."""
         import backend.inference.parallel_sweep as ps
+        from backend.inference.gpu_specs import get_gpu
 
-        series = list(ps.DEFAULT_SWEEP_GPUS)
-        prepared, walked = [], []
-        real_prep, real_pending = ps._capacity_preparation, cap._capacity_pending
+        ascend = [s for s in ps.DEFAULT_SWEEP_GPUS
+                  if get_gpu(s).device == "npu"]
+        self.assertTrue(ascend, "the sheet has no npu card to tell apart")
 
-        def spy_prep(*, config, gpu_sku, knobs):
-            prepared.append(gpu_sku)
-            return real_prep(config=config, gpu_sku=gpu_sku, knobs=knobs)
+        # vLLM-Ascend defaults to the npu cards, vLLM to none of them.
+        self.assertEqual(sorted(ps.default_sweep_gpus("vllm_ascend")),
+                         sorted(ascend))
+        self.assertFalse(set(ps.default_sweep_gpus("vllm")) & set(ascend))
+        # An absent framework reads as `DEFAULT_FRAMEWORK`, the same way
+        # the rest of the estimate reads it.
+        self.assertEqual(ps.default_sweep_gpus(),
+                         ps.default_sweep_gpus(fb.DEFAULT_FRAMEWORK))
+        # A framework off no device (`THEORY`) walks the whole sheet.
+        self.assertEqual(sorted(ps.default_sweep_gpus(fb.THEORY)),
+                         sorted(ps.DEFAULT_SWEEP_GPUS))
 
-        def spy_pending(p, **kwargs):
-            if kwargs.get("anchor"):
-                walked.append(p.gpu_sku)
-            return real_pending(p, **kwargs)
+    def test_an_explicit_off_device_card_is_still_refused(self):
+        """Filtering the DEFAULT does not forgive an explicit ask: naming
+        an Ascend card while running vLLM is the error it always was."""
+        import backend.inference.parallel_sweep as ps
+        from backend.inference.gpu_specs import get_gpu
+
+        ascend = next(s for s in ps.DEFAULT_SWEEP_GPUS
+                      if get_gpu(s).device == "npu")
+        llama = _cfg("meta-llama__Llama-3.2-1B.json")
+        payload = {
+            "config": llama, "model_id": "meta-llama/Llama-3.2-1B",
+            "gpu_skus": [ascend], "contexts": [1024],
+            "avg_output_tokens": 128, "parallel": ParallelConfig(),
+            "num_gpus": 1, "selection_mode": "theoretical_only",
+            "framework": "vllm",
+        }
+        with self.assertRaises(fb.FrameworkNotOnDevice):
+            ps._estimate_layout(payload)
+
+    def test_a_layout_walks_once_per_card_class(self):
+        """`_estimate_layout` over the default series walks each card CLASS
+        once — on the class's roomiest card (`class_cards`) — and not once
+        per card, nor once for the series.
+
+        Counting the walks is the check that survives a model whose graph
+        happens not to depend on the capability: anchoring the series on one
+        card again would show up here as a single walk, whatever the numbers
+        come out as."""
+        import backend.inference.parallel_sweep as ps
+        from backend.inference.framework_bindings import card_class
+        from backend.inference.gpu_specs import get_gpu
+
+        # The series a sweep that names no cards walks: the sheet is two
+        # devices now, and the default framework runs on one of them
+        # (`default_sweep_gpus`). Handing it the whole sheet instead would
+        # be an explicit off-device ask, which is `FrameworkNotOnDevice`.
+        series = ps.default_sweep_gpus()
+        walked = []
+        real = ps._capacity_preparation
+
+        def spy(*, config, gpu_sku, knobs):
+            walked.append(gpu_sku)
+            return real(config=config, gpu_sku=gpu_sku, knobs=knobs)
 
         llama = _cfg("meta-llama__Llama-3.2-1B.json")
         payload = {
@@ -863,14 +857,20 @@ class TestSweepRobustness(unittest.TestCase):
             "avg_output_tokens": 128, "parallel": ParallelConfig(),
             "num_gpus": 1, "selection_mode": "theoretical_only",
         }
-        with mock.patch.object(ps, "_capacity_preparation", spy_prep), \
-                mock.patch.object(cap, "_capacity_pending", spy_pending):
+        with mock.patch.object(ps, "_capacity_preparation", spy):
             out = ps._estimate_layout(payload)
         self.assertEqual(sorted(out), sorted(series))
-        self.assertEqual(prepared, [series[0]])
-        self.assertEqual(walked, [series[0]])
+        classes = {card_class(get_gpu(s)) for s in series}
+        # One preparation per class whatever the contexts: the second
+        # context substitutes into the first's walk (`ContextAnchors`).
+        self.assertEqual(len(walked), len(classes))
         self.assertTrue(all([e["context"] for e in out[s]] == [1024, 4096]
                             for s in series))
+        self.assertEqual({card_class(get_gpu(w)) for w in walked}, classes)
+        # Each class walked on the card `class_cards` names, not on
+        # whichever card of it the series happens to list first.
+        self.assertEqual(sorted(walked),
+                         sorted({ps.class_cards(s, series)[0] for s in series}))
 
     def test_estimate_layout_safe_isolates_a_crash(self):
         import backend.inference.parallel_sweep as ps
@@ -961,9 +961,9 @@ class TestOneDecodeCloud(unittest.TestCase):
 #: (model stem, cards the layout is priced on, layout, context, the card
 #: checked). The first case is the one a broken context substitution turns
 #: red cheaply (the default set runs it alone); the others reach the two
-#: other ways a cloud point is moved off its walk: a card restamped onto
-#: another card's walk it answers alike (H100 off H200) at a context the
-#: walk was not taken at, and a card whose HBM binds another pipeline stage than the walk
+#: other ways a cloud point is moved off its walk: a card restamped onto its
+#: class's walk card (H100 off H200) at a context the walk was not taken
+#: at, and a card whose HBM binds another pipeline stage than the walk
 #: card's (MiMo-V2-Flash at pp=4: H200 stage 0, H20 stage 3).
 _ORACLE_CASES = [
     ("meta-llama__Llama-3.2-1B", ("B300",), {"tp_attention": 2, "tp_dense_ffn": 2,
@@ -1041,47 +1041,3 @@ def test_a_context_the_layout_refuses_is_its_own_absence():
     points = {p["context"]: p for p in out["series"][0]["points"]}
     assert points[1024]["feasible"]
     assert "refuses 4096" in points[4096]["error"]
-
-
-@pytest.mark.regression  # a minute: one sweep layout and four direct estimates
-def test_a_point_the_context_walk_does_not_dispatch_as_is_its_own_walk():
-    """Oracle: sglang binds Qwen3.8-Flash-Next's `hc_combine_norm` fusion on
-    B200 only at decode batch 1 of a plain step, which the context's walk
-    (batch a law) records as a decision it took otherwise
-    (`WalkDomain`). The sweep's point and ladder rung there are priced off
-    a walk with the batch pinned (`ContextAnchor.read`), so each is a
-    direct estimate at that batch — the decode row list (op and dtype, in
-    order) and its step time — on both sides of the decision. GB200, asked
-    after B200 in the same process, reads B200's anchor walk off the kept
-    walks (`capacity._kept_overlay`) as the anchor it is (`Point.anchor`)."""
-    from backend.inference import parallel_sweep as ps
-    from backend.inference.capacity import estimate_capacity
-
-    model = "Qwen/Qwen3.8-Flash-Next"
-    env = {k: v for k, v in _base_env(
-        _cfg("Qwen__Qwen3.8-Flash-Next.json"), model).items()
-        if k not in ("gpu_sku", "num_gpus", "parallel")}
-    env["framework"] = "sglang"
-    parallel = ParallelConfig(tp_attention=8, tp_dense_ffn=8, ep_moe=8)
-
-    def decode_rows(result):
-        return [(r.get("op"), r.get("act_dtype"))
-                for r in result["per_op_timing_decode"]]
-
-    for card, contexts in (("B200", [1024, 4096]), ("GB200", [1024])):
-        swept = ps._estimate_layout({
-            **env, "parallel": parallel, "num_gpus": parallel.cluster_size,
-            "gpu_skus": [card], "contexts": contexts,
-            "decode_ladder": [1, 8], "decode_batch_size": 1})
-        for entry in swept[card]:
-            assert "sol" in entry, (card, entry)
-            direct = {b: estimate_capacity(
-                gpu_sku=card, avg_input_tokens=entry["context"],
-                parallel=parallel, decode_batch_size=b, **env) for b in (1, 8)}
-            assert decode_rows(direct[1]) != decode_rows(direct[8])
-            assert decode_rows(entry["sol"]) == decode_rows(direct[1])
-            rungs = {r["batch_key"]: r["phases"]["decode"]["t_sol_s"]
-                     for r in entry["ladder"]}
-            for b in (1, 8):
-                assert rungs[f"b{b}"] == pytest.approx(
-                    direct[b]["phases"]["decode"]["t_sol_s"], rel=1e-9)

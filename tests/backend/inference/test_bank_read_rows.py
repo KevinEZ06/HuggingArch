@@ -39,7 +39,7 @@ def _decode(model: str, batch: int, **parallel):
         resolved, parallel=ParallelConfig.from_dict(parallel) if parallel
         else ParallelConfig(),
         batch_size=batch, phase="decode",
-        avg_input_tokens=2048, avg_output_tokens=0, breakdown=False, gpu=None)
+        avg_input_tokens=2048, avg_output_tokens=0, breakdown=False)
 
 
 def _operand(row):
@@ -164,7 +164,7 @@ class TestRowsComeFromTheDeclaration:
                 resolved, parallel=ParallelConfig(),
                 framework_binding=get_binding("vllm"), batch_size=8,
                 phase="decode",
-                avg_input_tokens=2048, avg_output_tokens=0, breakdown=False, gpu=None)
+                avg_input_tokens=2048, avg_output_tokens=0, breakdown=False)
             for row in result.per_op_timing:
                 ratio = row.get("active_ratio_per_token")
                 if (ratio is None or float(ratio) >= 1.0

@@ -32,12 +32,9 @@ def _ok_rank(cfg, queue):
         "rank": rank,
         "rows": [{
             "kernel_impl": "hccl_all_reduce",
-            "p50_us": "11.0000",
-            "p95_us": "12.0000",
-            "latency_us": "11.0000",
-            "mean_us": "11.0500",
-            "achieved_bw_gbps": "3.07",
-            "achieved_tflops": "0.00",
+            "p50_us": f"{10.0 + rank:.4f}",
+            "p95_us": f"{12.0 + rank:.4f}",
+            "latency_us": f"{10.0 + rank:.4f}",
             "outcome": "measured",
             "launch_signature": "dist.all_reduce()",
         }],
@@ -75,10 +72,9 @@ def _cfg_echo_rank(cfg, queue):
         "rank": rank,
         "rows": [{
             "kernel_impl": "hccl_all_reduce",
-            "p50_us": "11.0000",
-            "p95_us": "12.0000",
-            "latency_us": "11.0000",
-            "mean_us": "11.0500",
+            "p50_us": f"{10.0 + rank:.4f}",
+            "p95_us": f"{12.0 + rank:.4f}",
+            "latency_us": f"{10.0 + rank:.4f}",
             "outcome": "measured",
             "launch_signature": "dist.all_reduce()",
             # Not a real column: the test reads it off the aggregated row to
@@ -105,69 +101,33 @@ class TestDieMappingStaysOutOfIdentity(unittest.TestCase):
         self.assertEqual(dies_for_jobs([local, comm], stride=2), [0, 2])
 
 
-class TestGroupRowIsOneRow(unittest.TestCase):
-    def test_ranks_that_agreed_produce_one_row(self):
-        """B2: every rank timed on the same clock (DistRankGroup.slowest),
-        so their rows are the same row. one_row_of_the_group returns rank 0's
-        and asserts the others agree — it does not reduce anything."""
-        from kernel_bench.group import one_row_of_the_group
-        rows = [
-            {"_rank": 0, "kernel_impl": "hccl_all_reduce", "p50_us": "13.0",
-             "p95_us": "14.0", "latency_us": "13.0", "outcome": "measured",
-             "achieved_bw_gbps": "4.00", "achieved_tflops": "0.00",
-             "mean_us": "13.1", "launch_signature": "dist.all_reduce()"},
-            {"_rank": 1, "kernel_impl": "hccl_all_reduce", "p50_us": "13.0",
-             "p95_us": "14.0", "latency_us": "13.0", "outcome": "measured",
-             "achieved_bw_gbps": "4.00", "achieved_tflops": "0.00",
-             "mean_us": "13.1", "launch_signature": "dist.all_reduce()"},
-        ]
-        out = one_row_of_the_group(rows)
-        self.assertEqual(out["p50_us"], "13.0")
-        self.assertEqual(out["latency_us"], "13.0")
-        self.assertEqual(out["achieved_bw_gbps"], "4.00")
-        self.assertNotIn("_rank", out)
-
-    def test_ranks_that_disagree_raise(self):
-        """B2: disagreement is a broken group, not a number to pick from."""
-        from kernel_bench.group import GroupFailed, one_row_of_the_group
+class TestMaxAcrossRanksIsTheLatency(unittest.TestCase):
+    def test_the_row_is_the_slowest_rank(self):
+        from kernel_bench.group import aggregate_latency, spread_note
         rows = [
             {"_rank": 0, "kernel_impl": "hccl_all_reduce", "p50_us": "10.0",
-             "latency_us": "10.0", "p95_us": "11.0", "mean_us": "10.1",
-             "achieved_bw_gbps": "4.00", "achieved_tflops": "0.00",
-             "outcome": "measured"},
+             "p95_us": "11.0", "latency_us": "10.0", "outcome": "measured",
+             "launch_signature": "dist.all_reduce()"},
             {"_rank": 1, "kernel_impl": "hccl_all_reduce", "p50_us": "13.0",
-             "latency_us": "13.0", "p95_us": "14.0", "mean_us": "13.1",
-             "achieved_bw_gbps": "3.07", "achieved_tflops": "0.00",
-             "outcome": "measured"},
+             "p95_us": "14.0", "latency_us": "13.0", "outcome": "measured",
+             "launch_signature": "dist.all_reduce()"},
         ]
-        with self.assertRaises(GroupFailed) as ctx:
-            one_row_of_the_group(rows)
-        self.assertIn("disagree", str(ctx.exception))
+        out = aggregate_latency(rows)
+        self.assertEqual(out["p50_us"], "13.0000")
+        self.assertEqual(out["latency_us"], "13.0000")
+        self.assertEqual(out["p95_us"], "14.0000")
+        self.assertIn("max/min=", out["_rank_spread"])
+        self.assertIn("rank_spread", out["launch_signature"])
+        self.assertNotIn("_rank", out)
+        self.assertIn("max/min=1.3", spread_note([10.0, 13.0]))
 
     def test_one_parent_row_from_two_children(self):
         from kernel_bench.group import measure_job
         rows = measure_job(_JOB, env=_env(), take_lock=False, timeout_s=15,
                            worker=_ok_rank)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["kernel_impl"], "hccl_all_reduce")
         self.assertEqual(rows[0]["p50_us"], "11.0000")
-
-    def test_non_zero_node_rank_does_not_publish(self):
-        """B3: in a multi-node group every node reaps its children but only
-        node 0 publishes the row; non-zero nodes return an empty list.
-
-        Uses _spawn directly (bypassing the loopback address check in
-        measure_job) because the test has no second machine — the guard we
-        are testing is in _spawn, not in the peer-rendezvous path."""
-        from kernel_bench.group import _spawn
-
-        procs = []
-        rows = _spawn(_JOB, env=_env(), n_ranks=2, dies=[0, 1],
-                      timeout_s=15, worker=_ok_rank,
-                      extra_child_env=None, procs=procs,
-                      local_ranks=2, rank_offset=0,
-                      node_rank=1)
-        self.assertEqual(rows, [])
+        self.assertEqual(rows[0]["kernel_impl"], "hccl_all_reduce")
 
 
 class TestTheGroupDiesTogether(unittest.TestCase):
@@ -263,12 +223,14 @@ class TestHcclIsAGroupKernel(unittest.TestCase):
         self.assertTrue(any(r.startswith("world:") for r in reasons), reasons)
 
 
-class TheClockAgreesInsideItself(unittest.TestCase):
-    """`DistRankGroup` is the one implementation of the meeting points,
-    so the too-slow refusal and the sample counts are one decision, not
-    N (B8: a per-rank threshold raised before the agreement hung the
-    group at a barrier). These exercise it against a fake `torch.distributed`
-    so a plain attribute mistake surfaces here instead of on sixteen dies.
+class TheRankWorkerAgreesOnSampleCounts(unittest.TestCase):
+    """`_agree` broadcasts rank 0's warmup/iters to the group.
+
+    It runs only inside a real process group, which is why the stub
+    children above cannot reach it — and why a plain attribute mistake in
+    it survived 842 passing tests and surfaced as `TypeError: 'str'
+    object is not callable` on sixteen dies at once. These exercise the
+    closure against fakes so the next one surfaces here instead.
     """
 
     class _Dev:
@@ -283,192 +245,40 @@ class TheClockAgreesInsideItself(unittest.TestCase):
             type(self).synced = True
 
     class _Dist:
-        """A `torch.distributed` stand-in: MAX-reduces what it is given."""
-
-        class ReduceOp:
-            MAX = "MAX"
-
-        def __init__(self, slowest=13.0):
-            self.slowest = slowest
+        """A `torch.distributed` stand-in: rank 0's values win."""
+        def __init__(self, decided=(7, 11)):
+            self.decided = decided
             self.seen = []
 
-        def all_reduce(self, tensor, op=None):
-            import torch
-            self.seen.append((tensor.clone(), op))
-            if op == "MAX":
-                with torch.no_grad():
-                    tensor.clamp_(min=self.slowest)
+        def broadcast(self, tensor, src=0):
+            self.seen.append((tuple(int(x) for x in tensor), src))
+            tensor[0], tensor[1] = self.decided
 
-    def test_agree_takes_the_group_maximum_not_mine(self):
-        from kernel_bench.timing import DistRankGroup
-        g = DistRankGroup(self._Dist(slowest=13.0), "cpu")
-        self.assertEqual(g.agree(10.0), 13.0)
-        self.assertEqual(g.agree(15.0), 15.0)
+    def test_it_takes_the_broadcast_counts(self):
+        from kernel_bench.rankworker import _agree
+        dist = self._Dist(decided=(7, 11))
+        dev = self._Dev()
+        agree = _agree(dist, dev)
+        self.assertEqual(agree(2, 60), (7, 11))
+        # What this rank proposed went in, and rank 0 is the source.
+        self.assertEqual(dist.seen, [((2, 60), 0)])
+        self.assertTrue(self._Dev.synced,
+                        "the broadcast must be synchronised before its "
+                        "values are read back off the device")
 
-    def test_slowest_reduces_every_sample(self):
-        from kernel_bench.timing import DistRankGroup
-        g = DistRankGroup(self._Dist(slowest=13.0), "cpu")
-        self.assertEqual(g.slowest([10.0, 12.0, 9.0]), [13.0, 13.0, 13.0])
+    def test_without_a_group_there_is_nothing_to_agree(self):
+        from kernel_bench.rankworker import _agree
+        self.assertIsNone(_agree(None, self._Dev()))
 
-    def test_align_queues_a_meeting_point(self):
-        from kernel_bench.timing import DistRankGroup
-        dist = self._Dist()
-        g = DistRankGroup(dist, "cpu")
-        g.align()
-        self.assertEqual(len(dist.seen), 1)
-        _, op = dist.seen[0]
-        self.assertIsNone(op, "align uses a plain all_reduce (no ReduceOp.MAX)")
-
-    def test_too_slow_refusal_tests_the_agreed_value(self):
-        """B8: the threshold the too-slow refusal tests must be the value
-        the group AGREED, not the rank's own probe. The old order raised
-        before agreeing, so one slow rank refused while the rest waited at
-        the next meeting point and hung.
-
-        Behavioural oracle: a group whose `agree` lifts every rank's
-        `per_call` past the budget makes the refusal fire for a call that
-        is fast on this rank; the same call without a group measures
-        fine. If the refusal ever reads the rank's own probe again, the
-        first half goes green and the defect is back.
-        """
-        from kernel_bench.timing import DistRankGroup, TooSlowToMeasure, \
-            time_callable
-
-        class _Ev:
-            def record(self):
-                pass
-
-            def elapsed_time(self, other):
-                return 1.0  # ms, so a sample is 1 ms of device time
-
-        class _Dev:
-            name = "fakedev"
-
-            def synchronize(self):
-                pass
-
-            def event(self):
-                return _Ev()
-
-            def l2_bytes(self):
-                return 1 << 20
-
-            def spin(self, cycles):
-                pass
-
-        calls = []
-
-        def call():
-            calls.append(1)
-
-        # A call that is fast on this rank: 1 ms. No group: it measures.
-        stats = time_callable(call, warmup=3, iters=5, flush_l2=False,
-                              device=_Dev(), budget_s=10.0)
-        self.assertGreater(stats.p50_us, 0.0)
-
-        # The same fast call, as a rank of a group whose slowest member
-        # takes 5 s a launch: agree lifts per_call to 5 s, the budget
-        # buys 2 samples, and the refusal fires — on this rank too,
-        # because the threshold read the agreed number, not the local
-        # probe (which would have measured 1 ms and proceeded to the
-        # barrier the slow rank never reaches).
-        dist = self._Dist(slowest=5.0)
-
-        class _SlowGroup(DistRankGroup):
-            pass
-
-        g = _SlowGroup(dist, "cpu")
-        with self.assertRaises(TooSlowToMeasure):
-            time_callable(call, warmup=3, iters=5, flush_l2=False,
-                          device=_Dev(), budget_s=10.0, group=g)
-
-    def test_no_rank_leaves_a_peer_at_a_barrier(self):
-        """The invariant B8 is about, at group scale: the ranks either all
-        refuse or all measure. A rank that refused while a peer went on to
-        the next meeting point would hang the group until the reaper kills
-        it — a timeout, not an error, which is the expensive way to learn.
-
-        Two ranks here. Rank 0's own probe is hopeless (5 s a launch), rank
-        1's is fine (1 ms). `agree` returns the group's slowest, so both
-        ranks see 5 s, both cross the same `affordable < 3` test, and both
-        raise. Nothing reaches the sample loop, so neither can be waiting
-        at a barrier when the other has gone.
-        """
-        from kernel_bench.timing import TooSlowToMeasure, time_callable
-
-        class _Ev:
-            def record(self):
-                pass
-
-            def elapsed_time(self, other):
-                return 1.0
-
-        class _Dev:
-            """A device clock that reports `per_call_ms` per launch, so the
-            rank's own probe is a number this test controls — not the
-            host's wall clock, which a pure-python `call` would make ~0."""
-
-            name = "fakedev"
-
-            def __init__(self, per_call_ms: float) -> None:
-                self.per_call_ms = per_call_ms
-
-            def synchronize(self):
-                pass
-
-            def event(self):
-                ev = _Ev()
-                ev.elapsed_time = lambda _o, ms=self.per_call_ms: ms
-                return ev
-
-            def l2_bytes(self):
-                return 1 << 20
-
-            def spin(self, cycles):
-                pass
-
-
-        class _Group:
-            """A group of two ranks: MAX over what each proposes."""
-
-            def __init__(self, mine: float) -> None:
-                self.mine = mine
-                self.agreed: list = []
-
-            def agree(self, value: float) -> float:
-                self.agreed.append(value)
-                return max(value, self.mine)
-
-            def align(self) -> None:
-                raise AssertionError(
-                    "a rank reached a meeting point in the sample loop: "
-                    "the other rank already refused, so this is the hang")
-
-            def slowest(self, samples):
-                return list(samples)
-
-        outcomes = []
-        # Rank 1's own probe is 5 s a launch (its clock says so); rank 0's
-        # is 1 ms. `agree` gives both the group's slowest (5 s), so both
-        # cross the same `affordable < 3` test and both refuse.
-        for per_call_ms, slowest_s in ((1.0, 5.0), (5000.0, 5.0)):
-            group = _Group(mine=slowest_s)
-
-            def call():
-                pass
-
-            try:
-                time_callable(call, warmup=3, iters=5, flush_l2=False,
-                              device=_Dev(per_call_ms), budget_s=10.0,
-                              group=group)
-                outcomes.append("measured")
-            except TooSlowToMeasure:
-                outcomes.append("refused")
-        self.assertEqual(
-            outcomes, ["refused", "refused"],
-            "the two ranks reached different decisions for one group; the "
-            "one that went on is sitting at a barrier the other never "
-            "reached")
+    def test_the_device_is_asked_for_a_string_not_called(self):
+        """The regression itself: `tensor_device` is a property, and
+        calling it raises rather than returning a device."""
+        from kernel_bench.rankworker import _agree
+        agree = _agree(self._Dist(), self._Dev())
+        try:
+            agree(2, 60)
+        except TypeError as exc:                      # pragma: no cover
+            self.fail(f"treated a device attribute as callable: {exc}")
 
 
 if __name__ == "__main__":

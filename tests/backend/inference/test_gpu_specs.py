@@ -155,9 +155,10 @@ class TestGPUSpecsBandwidthLanes(unittest.TestCase):
             sku="x", arch="x", device="cuda", form_factor="x",
             fp32_tflops=None, tf32_tflops=None, bf16_tflops=None,
             fp16_tflops=None, int8_tops=None, fp8_tflops=None,
-            fp4_tflops=None, scaleup_gbps=None, scaleup_fabric="", nvls="no", pcie_gbps=None,
-            rdma_gbps=None, rdma_hop_latency_us=None, mem_gib=None,
-            mem_type="", mem_bw_gbps=None, tdp_w=None, gpus_per_node=None,
+            fp4_tflops=None, scaleup_gbps=None, scaleup_fabric="", nvls="no",
+            pcie_gbps=None, rdma_gbps=None, rdma_hop_latency_us=None,
+            mem_gib=None, mem_type="", mem_bw_gbps=None, tdp_w=None,
+            gpus_per_node=None,
         )
         self.assertEqual(intra_bw_label(empty), "")
         self.assertEqual(inter_bw_label(empty), "")
@@ -179,8 +180,9 @@ class TestPeakFlopsByName(unittest.TestCase):
             fp32_tflops=None, tf32_tflops=None,
             bf16_tflops=None, fp16_tflops=None,
             int8_tops=None, fp8_tflops=None, fp4_tflops=None,
-            scaleup_gbps=None, scaleup_fabric="", nvls="no", pcie_gbps=None, rdma_gbps=None,
-            rdma_hop_latency_us=None, mem_gib=None, mem_type="", mem_bw_gbps=None, tdp_w=None,
+            scaleup_gbps=None, scaleup_fabric="", nvls="no", pcie_gbps=None,
+            rdma_gbps=None, rdma_hop_latency_us=None, mem_gib=None,
+            mem_type="", mem_bw_gbps=None, tdp_w=None,
         )
         kwargs.update(peaks)
         return GPUSpec(**kwargs)
@@ -219,16 +221,87 @@ class TestGPUSpecsLoader(unittest.TestCase):
             # gpus_per_node should resolve to a positive int.
             self.assertGreater(gpus_per_node(g), 0)
 
-    def test_every_sku_declares_an_rdma_link(self):
-        # A cross-node collective or KV handoff is priced against the RDMA
-        # column and nothing else (PCIe is intra-node). Empty is Fail-Closed
-        # (no free RDMA), allowed for a card that states none; a stated
-        # number must be a positive per-direction GB/s.
+    def test_every_row_states_the_fabric_inside_its_node(self):
+        """What lets a fabric handed no bandwidth at all mean "no card's
+        fabric was read" (`comm_cost.Fabric.bandwidth`): no row can be that
+        fabric, because the loader refuses one that states neither a
+        scale-up link nor PCIe."""
+        from dataclasses import replace
+        from backend.inference.gpu_specs import (
+            NoFabricBandwidth, check_node_fabric, peak_intra_bw_bytes_per_sec)
+        for spec in load_gpu_specs():
+            check_node_fabric(spec)
+            self.assertGreater(peak_intra_bw_bytes_per_sec(spec), 0, spec.sku)
+        blank = replace(get_gpu("A100-40G-PCIe"), pcie_gbps=None)
+        with self.assertRaisesRegex(NoFabricBandwidth, "A100-40G-PCIe"):
+            check_node_fabric(blank)
+
+    def test_the_loader_refuses_a_row_that_states_no_fabric_at_all(self):
+        """A row with no bandwidth inside its node and none between nodes
+        is the one fabric `comm_cost.Fabric.bandwidth` reads as "no times
+        were asked for" -- so it must never be a card. Asked of the loader
+        itself, reading a sheet, not of the check alone: a check nobody
+        calls at load would leave the reading open.
+
+        The control rows load from the same file: the sheet as it is, and a
+        row that states its node's fabric and leaves the link between nodes
+        out, which a card may do."""
+        import csv
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from backend.inference import gpu_specs as gs
+
+        with open(gs._CSV_PATH, encoding="utf-8", newline="") as f:
+            header = next(csv.reader(f))
+            rows = list(csv.DictReader(io.StringIO(
+                ",".join(header) + "\n" + f.read())))
+        base = next(r for r in rows if r["sku"] == "A100-40G-PCIe")
+        node_only = {**base, "sku": "Node-Fabric-Only", "rdma_gbps": "",
+                     "rdma_hop_latency_us": ""}
+        no_fabric = {**node_only, "sku": "No-Fabric-At-All",
+                     "scaleup_gbps": "", "scaleup_fabric": "",
+                     "pcie_gbps": ""}
+
+        def load(extra):
+            with tempfile.TemporaryDirectory() as tmp:
+                sheet = Path(tmp) / "gpu_specs.csv"
+                with open(sheet, "w", encoding="utf-8", newline="") as out:
+                    w = csv.DictWriter(out, fieldnames=header)
+                    w.writeheader()
+                    w.writerows([*rows, *extra])
+                with mock.patch.object(gs, "_CSV_PATH", str(sheet)):
+                    return gs.load_gpu_specs.__wrapped__()
+
+        self.assertEqual(len(load([])), len(rows))
+        self.assertIn("Node-Fabric-Only",
+                      [g.sku for g in load([node_only])])
+        with self.assertRaises(gs.NoFabricBandwidth) as refused:
+            load([no_fabric])
+        self.assertIn("No-Fabric-At-All", str(refused.exception))
+        self.assertEqual(refused.exception.field, "scaleup_gbps")
+
+    def test_an_rdma_link_is_stated_whole_or_not_at_all(self):
+        # Traffic that leaves a card's scale-up domain is priced against
+        # the RDMA columns and nothing else (PCIe is intra-node). A row
+        # states a positive per-direction GB/s and the hop that goes with
+        # it, or leaves both empty -- and then whatever would cross that
+        # link is refused by name (`NoFabricBandwidth`), not priced. A rate
+        # without its hop, or a hop left behind by a removed rate, is
+        # neither.
+        unstated = []
         for g in load_gpu_specs():
             with self.subTest(sku=g.sku):
                 if g.rdma_gbps is None:
+                    self.assertIsNone(g.rdma_hop_latency_us)
+                    unstated.append(g.sku)
                     continue
                 self.assertGreater(float(g.rdma_gbps), 0.0)
+                self.assertIsNotNone(g.rdma_hop_latency_us)
+        # The one row whose NIC has never been observed carrying traffic.
+        # A row joining it is a decision, not a blank someone forgot.
+        self.assertEqual(unstated, ["Ascend-910C-A3"])
 
     def test_no_sku_prices_bf16_and_fp16_differently(self):
         """The premise behind serving a float32 checkpoint at ONE dtype.
@@ -267,14 +340,12 @@ class TestEveryColumnIsClassified(unittest.TestCase):
     """Every column of the sheet says what it changes: a WALK, a PRICE, or
     nothing.
 
-    The gate that holds the one-keyed-walk split up. A card enters a walk
-    as its environment (`framework_bindings.CardEnvironment`), and a store
-    of walks is partitioned by its key, so a sheet column a walk reads with
-    nobody having declared it a walk fact leaves that environment too
-    coarse and every reuse across the cards it calls alike publishes one
-    card's rows as another's (the two times that shipped are now refused
-    by a walk's recorded decisions, `capacity.walks_on`). The
-    classification is checked at load by
+    The gate that holds the one-keyed-walk split up. A walk is reused
+    across the cards of one `framework_bindings.CardClass`, so a sheet
+    column a walk reads with nobody having declared it a walk fact leaves
+    that class too coarse and every reuse inside it publishes one card's
+    rows as another's (`capacity._refuse_unless_one_class` names the two
+    times that shipped). The classification is checked at load by
     `framework_bindings._check_card_fact_classification`; this test adds a
     column to `GPUSpec` and shows the check goes red for it.
     """
@@ -338,8 +409,8 @@ class TestEveryColumnIsClassified(unittest.TestCase):
 
     def test_a_dispatch_key_the_sheet_cannot_answer_fails(self):
         """A `when:` key classified as a card fact that reads a
-        `ServingDeployment` field the sheet has no column for: the card's
-        environment would carry a fact no row states."""
+        `ServingDeployment` field the sheet has no column for: the card
+        class would carry a fact no row states."""
         fb, _gs, _walk, _price, _descriptive = self._classification()
         with unittest.mock.patch.object(
                 fb.DispatchCondition, "CARD_KEYS",
@@ -349,59 +420,24 @@ class TestEveryColumnIsClassified(unittest.TestCase):
             fb._card_walk_columns()
         self.assertIn("pcie_generation", str(caught.exception))
 
-    def test_a_cards_environment_is_its_walk_columns_and_nothing_else(self):
-        """The fourth assertion on the split: what a serving build asks of
-        a card is its environment (`CardEnvironment`: capability, device,
-        peak columns), and that environment is read off exactly the walk
-        columns (`_card_walk_columns`: the dispatch's `CARD_KEYS` columns
-        and the peak columns' presence) — two sheet cards share one where
-        they agree on every walk column, and no further; its key
-        (`CardEnvironment.key`, what a store of walks is partitioned by)
-        tells environments apart exactly as they differ. A build reused
-        across one environment is therefore reused across cards that
-        answer every card question alike, and a price column moves no
-        environment.
-
-        The facts the cards are compared on are assembled here from the
-        declarations (`CARD_KEYS`, `peak_families`), not through
-        `CardEnvironment.of`, so the two roads can disagree."""
+    def test_a_serving_card_field_cannot_escape_card_class(self):
+        """The fourth assertion on the split: what a serving launch reads of a
+        card is the dispatch fields plus peak-column existence — no third
+        undeclared route into a walk."""
         from backend.inference import framework_bindings as fb
-        from backend.inference.gpu_specs import load_gpu_specs, peak_families
 
-        dispatch_columns = sorted(set(fb.DispatchCondition.CARD_KEYS.values()))
+        self.assertEqual(fb.ServingDeployment.CARD_FIELDS, {
+            "device", "compute_capability", "peak_families",
+        })
+        with unittest.mock.patch.object(
+                fb.DispatchCondition, "CARD_KEYS",
+                {**fb.DispatchCondition.CARD_KEYS, "nvls": "nvls"}), \
+                self.assertRaises(ValueError) as caught:
+            fb._check_card_fact_classification()
+        message = str(caught.exception)
+        self.assertIn("ServingDeployment.CARD_FIELDS", message)
+        self.assertIn("third card fact outside CardClass", message)
 
-        def walk_facts(gpu):
-            return (tuple((column, (getattr(gpu, column) or "").lower()
-                           or None) for column in dispatch_columns),
-                    peak_families(gpu))
-
-        cards = list(load_gpu_specs())
-        environments = {fb.CardEnvironment.of(gpu) for gpu in cards}
-        self.assertGreater(len(environments), 1)
-        self.assertLess(len(environments), len(cards))
-        for left in cards:
-            for right in cards:
-                same = fb.CardEnvironment.of(left) == fb.CardEnvironment.of(
-                    right)
-                self.assertEqual(walk_facts(left) == walk_facts(right), same,
-                                 (left.sku, right.sku))
-                self.assertEqual(fb.CardEnvironment.of(left).key()
-                                 == fb.CardEnvironment.of(right).key(), same,
-                                 (left.sku, right.sku))
-        # A column outside the walk half moves no environment.
-        walk = fb._card_walk_columns()
-        h100 = next(gpu for gpu in cards if gpu.sku == "H100-SXM")
-        for column in (f.name for f in dataclasses.fields(h100)):
-            if column in walk:
-                continue
-            moved = dataclasses.replace(h100, **{column: None})
-            self.assertEqual(fb.CardEnvironment.of(moved),
-                             fb.CardEnvironment.of(h100), column)
-        # And each dispatch column does move it.
-        for column in dispatch_columns:
-            moved = dataclasses.replace(h100, **{column: None})
-            self.assertNotEqual(fb.CardEnvironment.of(moved),
-                                fb.CardEnvironment.of(h100), column)
 
 if __name__ == "__main__":
     unittest.main()

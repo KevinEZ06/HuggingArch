@@ -54,14 +54,7 @@ def _reopen(root: str, hotRecords: int, hotBytes: int,
 
 
 class SolPool:
-    """A seekable local store of SOL records, append-only per bundle.
-
-    A record, once written, keeps its bytes: a second writer of the same
-    record does not replace it (`write`). A bundle GROWS, though — offered a
-    record it lacks, it is rewritten holding both (`_union`) — which is what
-    lets the warm's second stage add the Scaling ladder's layouts to the
-    bundle its first stage wrote.
-    """
+    """An immutable, seekable local store of SOL records."""
 
     def __init__(self, root: os.PathLike[str] | str, *,
                  hotRecords: int = 256, hotBytes: int = 8 << 20,
@@ -90,31 +83,16 @@ class SolPool:
               traces: Optional[Mapping[str, Trace]] = None) -> bool:
         """Write one bundle, each record with the trace of the code that
         computed it (`traces`, by record id; a record without one takes what
-        the computation open around this call has run so far).
-
-        An existing bundle wins — this writes nothing and succeeds — when it
-        ALREADY HOLDS every record offered and each of them is still valid
-        (`_allValid`, `recordTrace`): a second writer of the same answer
-        does not churn the directory. Offered a record the bundle does not
-        hold, it is rewritten with the union, because the one thing a
-        producer cannot do otherwise is GROW a bundle: the warm's first
-        stage writes an environment's Gallery layouts and its second stage
-        adds the Scaling ladder's. Asking only "is what is here still
-        valid" answered yes to that second stage and threw its 26 new
-        layouts away, reporting success — every warm walked them again and
-        the panel's top rungs were computed per request for want of them
-        (measured 2026-12-05: 43s a cell, two cells a model).
+        the computation open around this call has run so far). An existing
+        bundle whose every record is still valid wins; one with a stale
+        record is replaced — the caller recomputed the stale ones and
+        handed the valid ones back (`recordTrace`).
 
         Records are serialised one at a time. A producer may
         hold its result in memory, but the store never turns it into one large
         JSON document and never asks a reader to parse a neighbouring record
         to reach this one.
         """
-        offered = list(records)
-        ids = [recordId for recordId, _value in offered]
-        if len(set(ids)) != len(ids):
-            duplicate = next(i for i in ids if ids.count(i) > 1)
-            raise ValueError(f"duplicate SOL record id {duplicate!r}")
         directory = self._directory(identity.key)
         fallback: Optional[Trace] = None
         try:
@@ -137,9 +115,8 @@ class SolPool:
             staging = directory.with_name(
                 f"{directory.name}.{os.getpid()}.{threading.get_ident()}.new")
             try:
-                if (self._manifest(identity.key) is not None
-                        and self._holds(identity.key, ids)
-                        and self._allValid(identity.key)):
+                if self._manifest(identity.key) is not None and self._allValid(
+                        identity.key):
                     return True
                 staging.mkdir()
                 slots: dict[str, list[Any]] = {}
@@ -148,15 +125,22 @@ class SolPool:
                 shards: list[pathlib.Path] = []
                 shardNo = -1
                 target = 0
-                union, carried = self._union(identity.key, offered)
-                for recordId, value in union:
-                    # A carried record keeps the trace it was written with;
-                    # only a record this writer brought may fall back to the
-                    # open computation's.
-                    trace = (traces or {}).get(recordId) or carried.get(recordId)
+                seen: set[str] = set()
+                for recordId, value in records:
+                    if recordId in seen:
+                        raise ValueError(f"duplicate SOL record id {recordId!r}")
+                    seen.add(recordId)
+                    trace = (traces or {}).get(recordId)
                     if trace is None:
                         if fallback is None:
-                            fallback = provider().trace()
+                            fallback = provider().snapshot()
+                        if fallback is None:
+                            message = ("an SOL record names no trace and no "
+                                       "computation is open to take one from")
+                            # Strict (tests): loud, past the write's own
+                            # failure-is-a-miss handling below.
+                            raise (RuntimeError if provider().strict
+                                   else ValueError)(message)
                         trace = fallback
                     recordTraces[recordId] = TRACES.put(trace)
                     bodies[trace.id] = trace.to_json()
@@ -255,52 +239,6 @@ class SolPool:
             TRACES.put(trace)
         return trace
 
-    def _holds(self, key: str, ids: Iterable[str]) -> bool:
-        """Whether this bundle already holds every one of `ids`."""
-        index = self._index(key)
-        return index is not None and set(ids) <= set(index["order"])
-
-    def _union(self, key: str, offered: list[tuple[str, Any]]
-               ) -> tuple[list[tuple[str, Any]], dict[str, Trace]]:
-        """What the grown bundle holds: every record it holds now, in the
-        order it holds them, then the offered records it lacks.
-
-        A record it holds and that is still valid keeps its bytes AND its
-        own trace — the existing bundle wins, as it does when nothing new is
-        offered, and a carried record must not be re-stamped with this
-        writer's trace: that trace names every function this write ran, so
-        the neighbour would go stale with any of it. One whose trace went
-        stale is replaced by the offered version if there is one, and
-        otherwise dropped: it is a miss to every reader, and the next
-        producer of that record writes it. A writer that knows nothing of a
-        neighbouring record must not drop it, which is how a narrow writer
-        would shrink a bundle another writer grew.
-
-        Returns the records and, for the carried ones, the trace to keep."""
-        index = self._index(key)
-        if index is None:
-            return offered, {}
-        byId = dict(offered)
-        p = provider()
-        out: list[tuple[str, Any]] = []
-        carried: dict[str, Trace] = {}
-        taken: set[str] = set()
-        for recordId in index["order"]:
-            trace = self.recordTrace(key, recordId)
-            if trace is not None and p.valid(trace):
-                value = self.record(key, recordId)
-                if value is not None:
-                    out.append((recordId, value))
-                    carried[recordId] = trace
-                    taken.add(recordId)
-                    continue
-            if recordId in byId:
-                out.append((recordId, byId[recordId]))
-                taken.add(recordId)
-        out.extend((recordId, value) for recordId, value in offered
-                   if recordId not in taken)
-        return out, carried
-
     def _allValid(self, key: str) -> bool:
         index = self._index(key)
         p = provider()
@@ -319,82 +257,9 @@ class SolPool:
     def manifest(self, key: str) -> Optional[dict[str, Any]]:
         return self._manifest(key)
 
-    def bundleKeys(self) -> tuple[str, ...]:
-        """Every bundle this pool holds. A bundle being swapped in lives
-        beside its key (`_swapIn`: `<key>.<pid>.<thread>.new` / `.old`) and
-        a key itself has no dot, so those are not bundles — the one place
-        that reads the directory's shape, with `delete` and `_directory`. Not `keys`: this is no mapping, and a
-        reader of one record asks `record(key, recordId)`."""
-        return tuple(sorted(
-            path.name for path in self.root.glob("*/*")
-            if path.is_dir() and "." not in path.name
-            and (path / "manifest.json").exists()))
-
-    def delete(self, key: str) -> bool:
-        """Remove one bundle from the directory; whether it was there."""
-        directory = self._directory(key)
-        if not directory.is_dir():
-            return False
-        shutil.rmtree(directory, ignore_errors=True)
-        with self._lock:
-            for cacheKey in [k for k in self._hot if k[0] == key]:
-                del self._hot[cacheKey]
-                del self._hotSizes[cacheKey]
-                del self._hotDigests[cacheKey]
-        return True
-
     def recordIds(self, key: str) -> Optional[tuple[str, ...]]:
         index = self._index(key)
         return None if index is None else tuple(index["order"])
-
-    def recordDigests(self, key: str) -> dict[str, str]:
-        """Each record's stored-byte digest, by record id, without asking
-        the running code to match the trace it was written with.
-
-        A record's bytes are the canonical JSON of its law
-        (`write`: sorted keys, no spaces), so two generations' records are
-        the same law exactly when these agree — which is what an engine
-        change is audited by (`tools/sol_formula_diff.py`). Every other
-        reader wants `record`: a record whose code has moved is a miss to
-        anything that would serve its numbers.
-        """
-        index = self._index(key)
-        if index is None:
-            return {}
-        return {recordId: RecordSlot(*slot).digest
-                for recordId, slot in (index.get("records") or {}).items()
-                if isinstance(slot, list) and len(slot) == 4}
-
-    def storedRecord(self, key: str, recordId: str) -> Any:
-        """One record as it was stored, without asking the running code to
-        match the trace it was written with — and without keeping it in the
-        hot cache, which serves readers that do ask.
-
-        The one road for a producer comparing two engine generations
-        (`tools/sol_formula_diff.py`, through `ServingLawPool.storedLink`):
-        a previous release's records were written by code this process is
-        not, so `record` answers every one of them with a miss, and what the
-        comparison needs is what is on disk. Nothing that serves a number
-        may come this way: a record whose code has moved is a miss BY
-        DESIGN, and `record` is where that is decided.
-        """
-        index = self._index(key)
-        slot = index and index["records"].get(recordId)
-        if slot is None:
-            return None
-        try:
-            recordSlot = RecordSlot(*slot)
-            with (self._directory(key)
-                  / f"records-{recordSlot.shard:05d}.jsonl").open("rb") as shard:
-                shard.seek(recordSlot.offset)
-                encoded = shard.read(recordSlot.length)
-            if hashlib.sha256(encoded).hexdigest() != recordSlot.digest:
-                return None
-            return json.loads(encoded)
-        except (OSError, ValueError, TypeError):
-            logger.debug("SOL pool stored record read failed for %s/%s",
-                         key, recordId, exc_info=True)
-            return None
 
     def records(self, key: str) -> Iterator[tuple[str, Any]]:
         """Every record, one object at a time, in written order."""
@@ -408,7 +273,9 @@ class SolPool:
 
     def record(self, key: str, recordId: str) -> Any:
         """One record, seeking its byte range; missing, corrupt, or computed
-        by code the running code no longer matches (its trace) is a miss."""
+        by code the running code no longer matches (its trace) is a miss. A
+        record read hands its trace to the computations open around the
+        read: what they read depends on the code that computed it."""
         answer = self.record_with_digest(key, recordId)
         return None if answer is None else answer[0]
 
@@ -420,8 +287,10 @@ class SolPool:
         re-deriving the record's content identity at every cache read.
         """
         trace = self.recordTrace(key, recordId)
-        if trace is None or not provider().valid(trace):
+        p = provider()
+        if trace is None or not p.valid(trace):
             return None
+        p.merge(trace)
         cacheKey = (key, recordId)
         with self._lock:
             if cacheKey in self._hot:

@@ -5,15 +5,16 @@ A release is not a sequence of facts remembered by an operator.  It is:
 
 1. warm the local release caches;
 2. publish the three immutable Supabase artifacts;
-3. verify the indexes this deployment will read, then delete the SOL
-   bundles this code does not read (`scripts/prune_sol_pool.py`: the
-   release is already published, this is the box's disk);
+3. verify the indexes this deployment will read;
 4. push ``HEAD`` to ``main`` and wait for the tests -> release gate;
 5. wait for the self-hosted host to deploy it (it pulls main once the gate
    passed) and let the public content smoke fail the release.
 
-Warm, publish and deployment all derive identity from the one global engine
-hash in this checkout.
+The trace provider is the error that motivated this entry point: warm, publish
+and deployment must all name the same one.  The production host's runtime
+configuration (``deploy/self-hosted/runtime.env``, read through
+``tools.deploy_env``) is that single source; this script sets ``HA_CODE_TRACE`` from it before any backend module
+is imported in this process or in a child.
 
 Run it from the release checkout:
 
@@ -34,7 +35,6 @@ import pathlib
 import re
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -45,53 +45,37 @@ from dotenv import load_dotenv
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tools.deploy_env import host_env
+TRACE_MODES = {"global", "functions"}
 
 
-#: Proxy variables a release drops, so the artifact store is reached
-#: directly. The box's proxy is for the general internet and uploads
-#: through it at ~17 KB/s against ~1-4.5 MB/s direct (measured 2026-12-06:
-#: the 126 MB SOL artifact took 53 minutes to get half way through the
-#: proxy and 2 minutes without it). A release that genuinely needs one sets
-#: HA_RELEASE_PROXY=keep; without that, a store the box can only reach
-#: through a proxy fails the publish loudly rather than crawling.
-_PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
-               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+def _trace_mode(root: pathlib.Path = ROOT) -> str:
+    """The deployment's trace provider, the one fact every producer shares:
+    the production host's environment."""
+    mode = host_env(root).get("HA_CODE_TRACE")
+    if mode not in TRACE_MODES:
+        raise ValueError(
+            f"the production host's HA_CODE_TRACE must be one of "
+            f"{sorted(TRACE_MODES)}, got {mode!r}")
+    return str(mode)
 
 
-def _load_credentials() -> None:
-    """Load the local release credentials and the release's network policy.
-
-    Both are facts the release path would otherwise take from whatever
-    shell started it."""
+def _load_release_env() -> str:
+    """Load credentials, then return the deployment's trace provider."""
     load_dotenv(ROOT / ".env", override=False)
-    if os.environ.get("HA_RELEASE_PROXY") != "keep":
-        dropped = [name for name in _PROXY_VARS if os.environ.pop(name, None)]
-        if dropped:
-            print(f"publishing direct, not through {', '.join(dropped)} "
-                  "(HA_RELEASE_PROXY=keep to use it)", flush=True)
+    return _trace_mode()
 
 
-def _child_env() -> dict[str, str]:
-    """The environment a producer runs in.
-
-    Which checkout a release publishes from is this script's own location,
-    not whichever one the shared venv's editable install points at. A child
-    started as `python scripts/<name>.py` puts the SCRIPT's directory on
-    sys.path, so without this it imported `backend` from the install —
-    another worktree, on another branch (2026-12-06: that worktree's
-    sol_data had no ServingLawPool and the publish died on import; had it
-    merely differed, the release would have published numbers computed by
-    code nobody was releasing)."""
+def _child_env(mode: str) -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(ROOT)]
-        + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
+    env["HA_CODE_TRACE"] = mode
     return env
 
 
-def _run(command: list[str], env: dict[str, str] | None = None) -> None:
+def _run(command: list[str], *, mode: str,
+         env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(command), flush=True)
-    child = _child_env()
+    child = _child_env(mode)
     if env is not None:
         child.update(env)
     subprocess.run(command, cwd=ROOT, env=child, check=True)
@@ -101,43 +85,9 @@ def _cache_dir(env_name: str, default: str) -> pathlib.Path:
     return pathlib.Path(os.environ.get(env_name, default)).expanduser()
 
 
-def _gallery_entries_can_ship(gallery: pathlib.Path) -> None:
-    """Build the Gallery archive now and throw it away, so a directory this
-    release cannot publish says so before the warm instead of after it.
-
-    A Gallery entry names the code trace it was computed under, and the
-    archive carries each named trace so a pulling machine can serve the
-    entries; an entry whose trace this machine no longer keeps is refused —
-    by the whole directory, since one archive is one build. The cache keeps
-    every generation's entries, so the refusal is about entries a release
-    did not write and would not have noticed: on 2026-12-06, 441 of them
-    (seven generations) stopped the publish after a 6h45m warm had already
-    run.
-
-    It is the publisher's own `build` (`GALLERY_CACHE.build`, what
-    `publish_gallery_cache.py` calls), not a second reading of the same
-    question — a check with its own idea of what ships would drift from
-    what does. An empty or absent cache is nothing to prove and not this
-    step's business: the warm writes the entries, and a publish of none
-    fails on its own terms.
-    """
-    from backend.gallery_cache_artifact import GALLERY_CACHE
-
-    if not gallery.is_dir() or not GALLERY_CACHE.files(gallery):
-        return
-    with tempfile.TemporaryDirectory(prefix="gallery-probe.") as temporary:
-        count = GALLERY_CACHE.build(
-            gallery, pathlib.Path(temporary) / "probe.tar.gz")
-    print(f"gallery cache {gallery}: {count} entries can ship", flush=True)
-
-
 def prepare(workers: int) -> None:
-    """Warm and publish SOL, Gallery and Scaling from this exact checkout.
-
-    The Gallery cache is probed first (`_gallery_entries_can_ship`): what a
-    release can publish of it is knowable in minutes, and the warm takes
-    hours."""
-    _load_credentials()
+    """Warm and publish SOL, Gallery and Scaling from this exact checkout."""
+    mode = _load_release_env()
     home = pathlib.Path.home() / ".cache" / "huggingarch"
     # The workstation's home cache is NFS; a full Scaling warm writes one
     # model-level answer per model plus its local projections, and that I/O
@@ -149,45 +99,53 @@ def prepare(workers: int) -> None:
     gallery = _cache_dir("HA_GALLERY_CACHE_DIR", str(home / "gallery"))
     sweep = local_sweep
 
-    # Before the warm, because this is the one failure a release can know
-    # about in minutes rather than hours (`_gallery_entries_can_ship`).
-    _gallery_entries_can_ship(gallery)
+    # Partial pre-scaling bundles are immutable; grow them before the warm
+    # asks for the layouts it projects from.
+    _run([sys.executable, "tools/migrate_scaling_walks.py",
+          "--workers", str(workers)], mode=mode)
     _run([sys.executable, "-m", "backend.warm_caches",
-          "--workers", str(workers), "--nice", "0"],
+          "--workers", str(workers), "--nice", "0"], mode=mode,
          env={"HA_SWEEP_CACHE_DIR": str(local_sweep)})
     _run([sys.executable, "scripts/publish_sol_pool.py",
-          "--pool-dir", str(sol)])
+          "--pool-dir", str(sol)], mode=mode)
     _run([sys.executable, "scripts/publish_gallery_cache.py",
-          "--cache-dir", str(gallery)])
+          "--cache-dir", str(gallery)], mode=mode)
     _run([sys.executable, "scripts/publish_sweep_cache.py",
-          "--cache-dir", str(sweep)])
+          "--cache-dir", str(sweep)], mode=mode)
     verify()
-    # Last, and only for this box's disk: `publish` already ships the live
-    # bundles alone (`ServingLawPool.liveKeys`), so pruning is no part of
-    # making a release — it is what the release box keeps afterwards. Before
-    # the publish it would have deleted the previous generation's bundles on
-    # the way to publishing a pool this warm had not finished (`warm_caches`
-    # exits 0 when any model succeeded), with nothing between.
-    _run([sys.executable, "scripts/prune_sol_pool.py",
-          "--pool-dir", str(sol)])
 
 
 def verify() -> None:
     """Every layer this deployment pulls has an index for its cache version."""
-    _load_credentials()
+    mode = _load_release_env()
+    # Imports below install the provider at import time; the environment is
+    # already set, so they and the children above compute the same version.
     from backend.fingerprint import cache_engine_version
-    # The layers a deployment pulls are declared in one place
-    # (`backend.release_layers`): the container's entrypoint pulls them, and
-    # the self-hosted deploy refuses to roll a release without them.
-    from backend.release_layers import published
+    from backend.gallery_cache_artifact import GALLERY_CACHE
+    from backend.inference.sol_data import walkRecordSchema
+    from backend.release_artifacts import (
+        artifact_to_pull, bucket, request)
+    from backend.supabase_env import configured, service_role
+    from backend.sweep_cache_artifact import SWEEP_CACHE
 
+    if not configured():
+        raise RuntimeError("Supabase is not configured; cannot publish")
     engine = cache_engine_version()
-    for layer, selected in published():
+    base, key = service_role()
+    layers = (
+        ("SOL", walkRecordSchema),
+        ("Gallery", GALLERY_CACHE.prefix),
+        ("Scaling", SWEEP_CACHE.prefix),
+    )
+    for label, prefix in layers:
+        selected = artifact_to_pull(
+            "", f"{prefix}/{engine}/index.json", engine, base, key, bucket(),
+            30.0, request)
         if selected is None:
             raise RuntimeError(
-                f"{layer.label} has no artifact index for {layer.prefix}/{engine}")
+                f"{label} has no {mode} artifact index for {prefix}/{engine}")
         parts = "" if not selected.parts else f" ({len(selected.parts)} parts)"
-        print(f"RELEASE INDEX {layer.label}: {selected.path}{parts}", flush=True)
+        print(f"RELEASE INDEX {label}: {selected.path}{parts}", flush=True)
 
 
 def _git(*arguments: str) -> str:
@@ -260,7 +218,6 @@ def _wait_for_release_workflow(
 def promote(timeout_minutes: int) -> None:
     """Publish ``HEAD`` through the repository's tests -> release gate, then
     wait for the host to serve it."""
-    _load_credentials()
     verify()
     subprocess.run(["git", "fetch", "origin"], cwd=ROOT, check=True)
     if _git("status", "--porcelain"):
@@ -271,7 +228,8 @@ def promote(timeout_minutes: int) -> None:
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", remote, head],
             cwd=ROOT, check=True)
-        _run(["git", "push", "origin", "HEAD:main"])
+        _run(["git", "push", "origin", "HEAD:main"],
+             mode=_trace_mode())
     _wait_for_release_workflow(head, timeout_minutes=timeout_minutes)
     # The host pulls main after the gate; the smoke waits for it to serve
     # this commit's engine.
@@ -280,13 +238,13 @@ def promote(timeout_minutes: int) -> None:
 
 def smoke(base_url: str) -> None:
     """The content smoke the host's deployer runs, against ``base_url``."""
-    _load_credentials()
+    mode = _load_release_env()
     from backend.fingerprint import engine_version
     _run([
         sys.executable, "tools/post_deploy_smoke.py", base_url,
         "--expect-version", engine_version(),
         "--version-wait", "900", "--gallery-wait", "600",
-    ])
+    ], mode=mode)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -70,7 +70,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from dataclasses import dataclass, field, fields, replace
-from typing import (Any, ClassVar, Dict, FrozenSet, Iterable, List,
+from typing import (Any, ClassVar, Dict, FrozenSet, List,
                     Mapping, Optional, Protocol, Sequence, Tuple)
 
 import sympy as sp
@@ -180,12 +180,6 @@ class Workload:
     #: the encode phase reads it: an encoder runs over its inputs here, and
     #: the language model's step is `input_tokens` whatever the media.
     media: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
-    #: The counts (by field name) this walk takes as their numbers rather
-    #: than symbols, beyond a verify width of 1 (`walked_as_number`): a
-    #: point a walk's dispatch depends on (`domain.WalkDomain`) — the batch
-    #: of a kernel a framework runs on one token — is walked with the
-    #: decision's counts pinned (`takes_as_number`).
-    pinned: FrozenSet[str] = frozenset()
 
     def __post_init__(self) -> None:
         """Every input a sweep varies, held to its own declaration — at
@@ -219,9 +213,6 @@ class Workload:
                             ("ep_load_factor", self.ep_load_factor),
                             ("logit_positions", self.logit_positions)):
             declared_workload(value, f"workload {what}", symbols.get(what))
-        unknown = sorted(set(self.pinned) - set(symbols))
-        if unknown:
-            raise ValueError(f"pinned counts {unknown} are no workload count")
 
     @classmethod
     def symbols(cls) -> Dict[str, sp.Symbol]:
@@ -236,60 +227,24 @@ class Workload:
         """Whether count `what` at `value` is walked as that number rather
         than a symbol: only a verify width of exactly the number 1, the step
         that does not speculate (`symbolic`). The one statement of "does this
-        step speculate"; with the counts a walk pins (`pinned`) it makes
-        `pins`, which keys a cell (`step_eval.StepCells`) and states where
-        the walk is right (`domain.pinned_domain`). A SymPy number or a bool
-        is not that number (`symbolic` refuses a SymPy number for a whole
-        count)."""
+        step speculate": a cell keys on its negation (`step_eval.StepCells`)
+        and a reader refuses to move a count it answers true for
+        (`batch_sweep.rows_at`). A SymPy number or a bool is not that number
+        (`symbolic` refuses a SymPy number for a whole count)."""
         return (what == "s_verify"
                 and not isinstance(value, (bool, sp.Basic))
                 and value == 1)
 
-    @classmethod
-    def counts_read(cls, dependencies: Iterable[Any]) -> FrozenSet[str]:
-        """The counts (by field) a walk's dependencies read
-        (`domain.Dependency.variables`): what a point they refuse is walked
-        with pinned (`pinned`). A dependency on anything else — a card's
-        fact — is no count a walk can pin: it is refused here, so the
-        router that meets one splits the refusal rather than pinning half
-        of it."""
-        by_name = {symbol.name: what for what, symbol in cls.symbols().items()}
-        names = {name for dependency in dependencies
-                 for name in dependency.variables()}
-        others = sorted(names - set(by_name))
-        if others:
-            raise ValueError(
-                f"a refusal reads {others}, which are not the workload's "
-                f"counts: pinning counts does not walk it")
-        return frozenset(by_name[name] for name in names)
-
-    def counts(self) -> Dict[str, Any]:
-        """The counts a sweep varies, by field (`symbols`, their one
-        declaration), at this workload's values."""
-        values = vars(self)
-        return {what: values[what] for what in self.symbols()}
-
-    def takes_as_number(self, what: str) -> bool:
-        """Whether this walk takes count `what` as its number: a verify
-        width of 1 (`walked_as_number`), or a count it pins (`pinned`)."""
-        return what in self.pinned or self.walked_as_number(
-            what, self.counts()[what])
-
-    def pins(self) -> Dict[str, Any]:
-        """The counts this walk takes as numbers, by their symbols' names,
-        at their numbers."""
-        symbols = self.symbols()
-        return {symbols[what].name: value
-                for what, value in self.counts().items()
-                if self.takes_as_number(what)}
-
     def stated_point(self) -> Dict[str, Any]:
         """Every count of this workload by its symbol's name: the point
         `symbolic` reads its walk at, plus the counts the walk takes as
-        numbers (`takes_as_number`). A reader that evaluates a law at the
+        numbers (`walked_as_number`). A reader that evaluates a law at the
         step's numbers by name (a per-op row's roofline) reads this."""
         _workload, point = self.symbolic()
-        return {**point, **self.pins()}
+        symbols = self.symbols()
+        return {**point, **{symbols[what].name: value
+                            for what, value in (("s_verify", self.s_verify),)
+                            if self.walked_as_number(what, value)}}
 
     def symbolic(self) -> Tuple["Workload", Dict[str, int]]:
         """This workload as one walk answers it at every point, and the
@@ -308,13 +263,11 @@ class Workload:
 
         A verify width of exactly 1 — a step that does not speculate — is
         kept the number 1 too, not the symbol: whether a step speculates is
-        a fact a framework's dispatch can read (vLLM runs Kimi-K3's
+        a fact of the walk a framework's dispatch reads (vLLM runs Kimi-K3's
         whole-mixer decode kernel only without speculation), so a
-        non-speculative step is walked as one (`step_eval.StepCells` keys
-        its cells on it). A walk at a speculative width answers width 1 too
-        wherever its domain admits width 1 (`domain.WalkDomain`). Every
-        other count, and a verify width
-        above 1, is a symbol."""
+        non-speculative step and a speculative one are two walks
+        (`step_eval.StepCells` keys its cells on it). Every other count, and
+        a verify width above 1, is a symbol."""
         symbols = self.symbols()
         domain = Domain(symbols.values())
         counts = tuple((what, value, symbols[what]) for what, value in (
@@ -326,9 +279,8 @@ class Workload:
         point = {}
         stated = {}
         for what, value, symbol in counts:
-            if self.takes_as_number(what):
-                # No speculation, or a count the walk's dispatch depends on
-                # (`pinned`): a fact of the walk, which it walks as the
+            if self.walked_as_number(what, value):
+                # No speculation: a fact of the walk, which it walks as the
                 # number; no point binds it (`stated_point` still names it).
                 stated[what] = value
                 continue
@@ -1328,9 +1280,15 @@ class Deployment:
         # a number is read at its point after the walk (`analyze`), never
         # walked as one.
         numbers = sorted(
-            what for what, count in self.workload.counts().items()
+            what for what, count in (
+                ("batch", self.workload.batch),
+                ("input_tokens", self.workload.input_tokens),
+                ("output_tokens", self.workload.output_tokens),
+                ("s_prefix_cached", self.workload.s_prefix_cached),
+                ("s_verify", self.workload.s_verify),
+                ("ep_load_factor", self.workload.ep_load_factor))
             if not (isinstance(count, sp.Basic) and count.free_symbols)
-            and not self.workload.takes_as_number(what))
+            and not Workload.walked_as_number(what, count))
         if numbers:
             raise TypeError(
                 f"a walk of the workload's counts {numbers} as numbers: "

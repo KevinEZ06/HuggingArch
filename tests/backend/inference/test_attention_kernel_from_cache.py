@@ -36,7 +36,7 @@ def test_attention_rows_key_to_the_kernel_reading_their_cache(
     result = analyze(resolve_snapshot(model_id, shared_loader()),
                      parallel=ParallelConfig(), avg_input_tokens=64,
                      avg_output_tokens=0, phase=phase,
-                     framework_binding=get_binding(DEFAULT_FRAMEWORK), breakdown=True, gpu=None)
+                     framework_binding=get_binding(DEFAULT_FRAMEWORK), breakdown=True)
     identity = RowIdentity(result)
     ops = {identity.of(row)[0] for row in result.per_op_timing}
     attention = {"gqa_attention", "mla_attention", "mla_sparse_attention"}

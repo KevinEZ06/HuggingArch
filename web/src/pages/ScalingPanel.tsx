@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState,
-  type ReactNode } from "react";
+  type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import type { EChartsOption, EChartsType } from "echarts";
 import { AXIS, HaChart, interactiveBits } from "../charts/HaChart";
 import { ApiError, fetchJson, isAbort, stillComputingNote } from "../api";
@@ -7,8 +7,7 @@ import { ComputeProgress } from "../ProgressBar";
 import { fetchSweepCached, isTheory, readSweepCache, solOnly } from "../sweepCache";
 import { binaryUnit, fmtCompact, fmtSeqLabel, formatGiB } from "../format";
 import { legendRows, useWidth } from "../charts/useWidth";
-import { DEFAULT_PREFILL_CHUNK_SIZE, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
-import { SPEC_ACCEPTANCE_DEFAULT, SPEC_ACCEPTANCE_RATES, SPEC_COUNT_LABELS, SPEC_DRAFT_TOKENS, specRequestFields } from "../speculative";
+import { DEFAULT_PREFILL_CHUNK_SIZE, SPEC_PRESETS, SWEEP_COLORS, SWEEP_OUTPUT_TOKENS, SWEEP_SEQ_LENS } from "../compare";
 import { precisionBody } from "../precision";
 import {
   PAR_SWEEP_MODES,
@@ -17,12 +16,8 @@ import {
   type ParSweepMode,
 } from "../parallel";
 import { gpuOptionLabel, skuOf } from "../gpu";
-import type { Deployment } from "../url";
-import { MultiPick, OnePick, PICK_ROW, SEGMENT, SEGMENTED } from "../Picks";
 import type { Calibration, GpuItem } from "./PlanCard";
-import {
-  FrontierChart, LINE_TYPES, SYMBOLS, type FrontierPt, type FrontierSeries,
-} from "./GalleryCharts";
+import { FrontierChart, type FrontierPt, type FrontierSeries } from "./GalleryCharts";
 import { coverageText, isComplete, stateCounts, type MeasuredCoverage, type MeasuredPhase } from "../measured";
 
 /** Viridis re-sampled at 9 stops for the sweep's 9 contexts; paired with a
@@ -33,6 +28,8 @@ const VIRIDIS = [
 ];
 /** One colour per GPU count of a power-of-two ladder (1 … 512): Tableau 10. */
 const COUNT_COLORS = [...SWEEP_COLORS, "#9c755f", "#bab0ab"];
+const SYMBOLS = ["circle", "rect", "triangle", "diamond", "roundRect", "pin", "arrow"];
+
 const MODE_LABEL: Record<ParSweepMode, string> = {
   dp_ep: "DP-EP",
   cp_ep: "CP-EP",
@@ -45,7 +42,6 @@ const MODE_LABEL: Record<ParSweepMode, string> = {
  *  degree, so a change only changes the local slice. */
 const BATCH_PAR_DEGREE = 8;
 
-const DEFAULT_SWEEP_GPU = "B200";
 
 /** The GPU-count ladder KV storage may be read at, as the backend declares
  *  it (`sweep_grid.SCALING_DEGREES` via `/inference/defaults`) — the same
@@ -166,10 +162,7 @@ type ParResp = {
 
 type LegendSelected = Record<string, boolean>;
 
-/** What a clicked point applies to the Plan. The same thing the Gallery
- *  puts in a link (`url.Deployment`) — one page hands it in process, the
- *  other across a page load, and neither states it twice. */
-export type ScalingApply = Deployment;
+export type ScalingApply = { gpu?: string; seq?: number; batch?: number; par?: Parallel };
 
 /** One note of a ladder as the layout said it: which mode it is about and
  *  the degrees of that mode it holds for. */
@@ -827,6 +820,8 @@ const MODE_LINE: Record<ParSweepMode, { lineType: "solid" | "dashed" | "dotted";
   tp_tp: { lineType: "solid", symbol: "diamond" },
 };
 
+const LINE_TYPES = ["solid", "dashed", "dotted"] as const;
+
 /** One cloud dimension's value, as a label. */
 function cloudLabel(d: CloudDim, v: CloudValue): string {
   if (d === "mode") return v === "tp1" ? "1 GPU" : MODE_LABEL[v as ParSweepMode] ?? String(v);
@@ -834,6 +829,361 @@ function cloudLabel(d: CloudDim, v: CloudValue): string {
   if (d === "batch_key") return v === "max" ? "max batch" : `batch ${String(v).replace(/^b/, "")}`;
   if (d === "context") return `ctx ${fmtSeqLabel(Number(v))}`;
   return String(v);
+}
+
+/** The one shell every control of these sections wears: a LINE OF TEXT —
+ *  the control's name in grey, its value in near-black, one caret — with
+ *  no box of its own, whether the control holds several values
+ *  (`MultiPick`) or exactly one (`OnePick`). Five boxed controls read as a
+ *  form to fill in; the same five as text read as a toolbar, and what a
+ *  reader looks for (the values) is what carries the ink. The row's hairline
+ *  dividers do the separating a border used to. */
+const PICK_SHELL = "group inline-flex items-center gap-1 h-7 min-w-0 rounded"
+  + " transition-colors";
+const PICK_QUIET = "";
+/** The trigger of a control that holds something: its value in amber, the
+ *  only tint in the row, so what is held is what stands out. */
+const PICK_HELD = "";
+/** Open: a wash of grey behind the words (the ring is the padding a
+ *  borderless control has none of), and the caret turned over. */
+const PICK_OPEN = "bg-gray-50 ring-4 ring-gray-50";
+const PICK_CAPTION = "text-xs text-gray-400 leading-none whitespace-nowrap";
+const PICK_VALUE = "flex items-center gap-1 min-w-0 text-xs leading-tight font-medium"
+  + " text-gray-900 group-hover:underline underline-offset-4 decoration-gray-300";
+/** A row of these controls: they wrap, a hairline stands between two of
+ *  them, and a popover hangs below one. */
+const PICK_ROW = "flex items-center gap-x-3 gap-y-1 flex-wrap"
+  + " [&>*+*]:border-l [&>*+*]:border-gray-200 [&>*+*]:pl-3";
+/** The row's segmented switch (one of a few forms / modes), at the pickers'
+ *  height: one choice at a time, so it is buttons and not a dropdown. */
+const SEGMENTED = "inline-flex items-center h-7 rounded-lg border border-gray-200 bg-gray-50 p-0.5 text-xs";
+const SEGMENT = "px-2.5 py-1 rounded-md transition-colors ";
+
+/** The caret every control of the row shows (the native select's own is
+ *  turned off, so one shape points one way). */
+function Caret({ up = false }: { up?: boolean }) {
+  return (
+    <svg className={`w-3 h-3 shrink-0 text-gray-300 group-hover:text-gray-500 transition-transform ${up ? "rotate-180" : ""}`}
+      viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.5"
+        strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** A single-valued dropdown in the multi-selects' shell: still a native
+ *  <select> — these parameterise one estimate sweep, so one value is the
+ *  whole answer — wearing the trigger the holds beside it wear. */
+function OnePick({
+  id, label, value, title, disabled, onChange, className = "", children,
+}: {
+  id: string;
+  label: string;
+  value: string | number;
+  title?: string;
+  disabled?: boolean;
+  onChange: (e: ChangeEvent<HTMLSelectElement>) => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label
+      title={title}
+      className={`${PICK_SHELL} ${PICK_QUIET} cursor-pointer max-w-full`
+        + " focus-within:ring-2 focus-within:ring-amber-400/30 " + className}
+    >
+      <span className={PICK_CAPTION}>{label}:</span>
+      <select
+        id={id}
+        // `field-sizing-content`: a native select is as wide as its widest
+        // option, which in a text toolbar leaves the caret stranded a word
+        // away from the value. Where the browser does not have it (Safari)
+        // the control is merely wider, never broken.
+        className="appearance-none field-sizing-content bg-transparent border-0 p-0 min-w-0
+          max-w-full truncate text-xs leading-tight font-medium text-gray-900 cursor-pointer
+          focus:outline-none group-hover:underline underline-offset-4 decoration-gray-300
+          disabled:cursor-default disabled:no-underline disabled:text-gray-400"
+        disabled={disabled}
+        value={value}
+        onChange={onChange}
+      >
+        {children}
+      </select>
+      <Caret />
+    </label>
+  );
+}
+
+/** The popover every multi-valued control of these sections hangs below
+ *  its trigger: a `<details>` whose summary IS the trigger, closing on
+ *  Escape or a click outside, and hanging from the trigger's right edge
+ *  when it would otherwise run past the viewport (a phone, or the row's
+ *  last control). */
+function PickPopover({
+  id, label, held, title, trigger, open, onOpen, onOpened, onKeyDown,
+  panelClass = "", children,
+}: {
+  id: string;
+  label: string;
+  /** The trigger wears the held colour (amber) when it holds something. */
+  held: boolean;
+  title?: string;
+  /** What the trigger reads, inside the shell. */
+  trigger: ReactNode;
+  open: boolean;
+  onOpen: (v: boolean) => void;
+  /** The panel, once it is on screen and measured: focus, scroll. */
+  onOpened?: (panel: HTMLElement) => void;
+  onKeyDown?: (e: ReactKeyboardEvent<HTMLElement>) => void;
+  panelClass?: string;
+  children: ReactNode;
+}) {
+  const [flip, setFlip] = useState(false);
+  const root = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!open) {
+      setFlip(false);
+      return;
+    }
+    // Dismissed on the CLICK outside, not its mousedown: closing this
+    // popover can move the row under the pointer (the trigger's width
+    // follows what it holds, so the controls after it shift), and a
+    // control that moves between a press and its release never receives
+    // the click at all — the first click outside would be spent on the
+    // dismissal.
+    const onOutside = (e: MouseEvent) => {
+      if (root.current && !root.current.contains(e.target as Node)) onOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      onOpen(false);
+      root.current?.querySelector<HTMLElement>("summary")?.focus();
+    };
+    document.addEventListener("click", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onOpen]);
+  // Measured on the way open: the panel's own width against the viewport.
+  useEffect(() => {
+    if (!open) return;
+    const el = root.current;
+    const panel = el?.querySelector<HTMLElement>("[data-pick-panel]");
+    if (!el || !panel) return;
+    setFlip(el.getBoundingClientRect().left + panel.offsetWidth > window.innerWidth - 8);
+    onOpened?.(panel);
+    // Once per opening: it focuses and scrolls, which a re-render must
+    // not repeat under the reader's hands.
+  }, [open]);
+  return (
+    <details
+      id={id}
+      ref={root}
+      className="relative max-w-full"
+      open={open}
+      onKeyDown={onKeyDown}
+    >
+      <summary
+        // Opened by this handler, not by the browser's own toggling: a
+        // re-render between the native toggle and its (async) `toggle`
+        // event — another popover closing on the same click, a view
+        // landing — put the element's `open` back and swallowed the
+        // click. One owner of the state, so that cannot happen.
+        onClick={(e) => {
+          e.preventDefault();
+          onOpen(!open);
+        }}
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        title={title}
+        className={`${PICK_SHELL} list-none select-none cursor-pointer max-w-[15rem]`
+          + " [&::-webkit-details-marker]:hidden"
+          + " focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/50 "
+          + (open ? PICK_OPEN : held ? PICK_HELD : PICK_QUIET)}
+      >
+        {trigger}
+        <Caret up={open} />
+      </summary>
+      {open ? (
+        <div
+          data-pick-panel
+          role="group"
+          aria-label={label}
+          className={"absolute z-30 mt-1 w-max min-w-[11rem] max-w-[min(18rem,calc(100vw-2rem))]"
+            + " rounded-xl border border-gray-200 bg-white shadow-lg "
+            + (flip ? "right-0 " : "left-0 ") + (panelClass || "overflow-hidden")}
+        >
+          {children}
+        </div>
+      ) : null}
+    </details>
+  );
+}
+
+/** A dimension's multi-select: a popover of its values, each a checkbox;
+ *  none ticked admits every value (no hold). The trigger says how many
+ *  values are held — as chips with a × apiece — so several of them are
+ *  plain without opening it; the popover filters when the dimension has
+ *  many values (every GPU), and closes on Escape or a click outside. */
+function MultiPick({
+  id, label, options, picked, text, onChange, emptyText = "any",
+}: {
+  id: string;
+  label: string;
+  options: CloudValue[];
+  picked: CloudValue[];
+  text: (v: CloudValue) => string;
+  onChange: (next: CloudValue[]) => void;
+  /** What the trigger reads with nothing ticked; "any" (no hold) by default. */
+  emptyText?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (!open) setQuery(""); }, [open]);
+  const held = picked.length ? picked.map(text).join(", ") : emptyText;
+  const q = query.trim().toLowerCase();
+  const shown = q ? options.filter((v) => text(v).toLowerCase().includes(q)) : options;
+  const chips = picked.slice(0, 2);
+  const more = picked.length - chips.length;
+  const toggle = (v: CloudValue, on: boolean) =>
+    onChange(on ? picked.filter((x) => x !== v) : [...picked, v]);
+  // Held values are the control's text, each with a faint × that drops it
+  // — no chip, no box inside a box: the value IS the control's value, and
+  // the amber says this one is held.
+  const trigger = (
+    <>
+      <span className={PICK_CAPTION}>{label}:</span>
+      <span className={PICK_VALUE}>
+        {picked.length ? (
+          <>
+            {chips.map((v, i) => (
+              <span key={String(v)} className="inline-flex items-center max-w-[8rem] text-amber-800">
+                <span className="truncate">{text(v)}</span>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={`Remove ${text(v)}`}
+                  className="px-0.5 leading-none text-amber-300 hover:text-amber-700"
+                  onClick={(e) => {
+                    // A click inside a <summary> would toggle the popover.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onChange(picked.filter((x) => x !== v));
+                  }}
+                >
+                  ×
+                </button>
+                {i < chips.length - 1 || more > 0 ? "," : ""}
+              </span>
+            ))}
+            {more > 0 ? <span className="text-amber-800">+{more}</span> : null}
+          </>
+        ) : <span className="font-normal text-gray-400 truncate">{emptyText}</span>}
+      </span>
+    </>
+  );
+  return (
+    <PickPopover
+      id={id}
+      label={label}
+      held={!!picked.length}
+      title={`${label}: ${held}`}
+      trigger={trigger}
+      open={open}
+      onOpen={setOpen}
+      onOpened={(panel) => {
+        if (options.length > 8) search.current?.focus();
+        // A long list opens on what it holds, not on its first row.
+        panel.querySelector<HTMLElement>("input:checked")
+          ?.closest("label")?.scrollIntoView({ block: "nearest" });
+      }}
+      onKeyDown={(e) => {
+        // The arrows walk the rows from wherever the focus is — the
+        // trigger (which they open), the filter box, or another row.
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+        e.preventDefault();
+        if (!open) {
+          setOpen(true);
+          return;
+        }
+        const boxes = [...(e.currentTarget.querySelectorAll<HTMLInputElement>(
+          "[data-pick-panel] input[type=checkbox]") || [])];
+        if (!boxes.length) return;
+        const at = boxes.indexOf(document.activeElement as HTMLInputElement);
+        const next = e.key === "ArrowDown"
+          ? (at + 1) % boxes.length
+          : (at <= 0 ? boxes.length - 1 : at - 1);
+        boxes[next].focus();
+      }}
+    >
+      {options.length > 8 ? (
+        <div className="p-1.5 border-b border-gray-100">
+          <input
+            ref={search}
+            type="text"
+            aria-label={`Filter ${label}`}
+            placeholder="Filter…"
+            className="w-full px-2 py-1 text-11 border border-gray-200 rounded-md
+              focus:outline-none focus:border-amber-400"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      ) : null}
+      {options.length > 3 ? (
+        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5
+          border-b border-gray-100 text-10 text-gray-500">
+          <span>{picked.length ? `${picked.length} of ${options.length} held` : emptyText}</span>
+          <span className="flex items-center gap-1.5">
+            <button type="button" data-pick-all className="hover:text-amber-700"
+              onClick={() => onChange([...options])}>
+              Select all
+            </button>
+            <span className="text-gray-200">|</span>
+            <button type="button" data-pick-clear className="hover:text-amber-700"
+              onClick={() => onChange([])}>
+              Clear
+            </button>
+          </span>
+        </div>
+      ) : null}
+      <div className="max-h-56 overflow-y-auto py-1">
+        {shown.map((v) => {
+          const on = picked.some((x) => x === v);
+          return (
+            <label
+              key={String(v)}
+              className={"flex items-center gap-2 px-2.5 py-1.5 text-11 cursor-pointer "
+                + (on ? "bg-amber-50/70 text-amber-900" : "text-gray-700 hover:bg-gray-50")}
+            >
+              <input
+                type="checkbox"
+                className="w-3.5 h-3.5 shrink-0 accent-amber-500"
+                value={String(v)}
+                checked={on}
+                onChange={() => toggle(v, on)}
+              />
+              <span className="truncate">{text(v)}</span>
+            </label>
+          );
+        })}
+        {!shown.length ? (
+          <div className="px-2.5 py-2 text-11 text-gray-400">no match</div>
+        ) : null}
+      </div>
+      {options.length <= 3 && picked.length ? (
+        <button type="button" data-pick-clear
+          className="block w-full border-t border-gray-100 px-2.5 py-1.5 text-left
+            text-10 text-gray-500 hover:text-amber-700"
+          onClick={() => onChange([])}>
+          Clear (any)
+        </button>
+      ) : null}
+    </PickPopover>
+  );
 }
 
 /** Each hold control's label; the controls are the dimensions the view
@@ -924,19 +1274,7 @@ type CloudView = {
   /** What each dimension's value fixes (`frontier.POINT_FIXES`): a
    *  deployment its mode and GPU count. A group by one states them. */
   fixes?: Partial<Record<CloudDim, CloudDim[]>>;
-  /** A line view only: the dimensions whose points met at one X and all
-   *  but the best were dropped (`frontier.line_view`). Whether two points
-   *  meet is a fact about the cloud, so the view says it and the chart
-   *  reads it — no page works it out from its own request. */
-  merged?: CloudDim[];
 };
-
-/** How many lines a reader can still tell apart: the palette's own length,
- *  past which two lines wear one colour. The default splits the chart by
- *  the dimensions a reader holds several values of (`heldAsLines`) while
- *  the lines they make still fit; past that the view reports them as
- *  `merged` instead, which the subtitle says out loud. */
-const LINES_A_CHART_TELLS_APART = SWEEP_COLORS.length;
 
 /** The GPU count the vs-batch and vs-context forms hold first: the KV
  *  storage default where it serves. */
@@ -1053,11 +1391,11 @@ async function postView(body: unknown, signal: AbortSignal): Promise<CloudView> 
 const SUBTITLE: Record<CloudPhase, Record<"frontier" | "line", string>> = {
   decode: {
     frontier: "Every layout of the parallel sweep at every per-GPU decode batch, kept to the held values; by default each line is one deployment through the batches it serves (on one card: its colour the GPU count, its marker the mode), and keeps the points no other point of it beats on both axes. Up and to the right is better — faster for one request AND more tokens per GPU.",
-    line: "Decode tokens/s per GPU, every layout of the parallel sweep kept to the held values. One GPU is the first point of every mode's line.",
+    line: "Decode tokens/s per GPU, every layout of the parallel sweep kept to the held values; where several points of a line share an X, the line keeps the best (the hover names it). One GPU is the first point of every mode's line.",
   },
   prefill: {
     frontier: "Every layout of the parallel sweep, kept to the held values, at one request: how fast that request's prompt is read (its tokens over its time to first token) against what each GPU contributes. The knob along a line is the deployment — more GPUs cut the time to first token and cost per-GPU efficiency — so up and to the right is better, as decode's is.",
-    line: "Prefill tokens/s per GPU at one request, every layout of the parallel sweep kept to the held values. One GPU is the first point of every mode's line.",
+    line: "Prefill tokens/s per GPU at one request, every layout of the parallel sweep kept to the held values; where several points of a line share an X, the line keeps the best (the hover names it). One GPU is the first point of every mode's line.",
   },
 };
 
@@ -1203,52 +1541,19 @@ function ThroughputSection({
   // Where the phase does not move with the batch (the cloud's own answer)
   // a deployment is one point, and the lines are the modes' instead.
   // A line along an X is not one value of a dimension that fixes the X (a
-  // deployment along its GPU count is one point), nor of the X itself:
-  // such a pick is dropped on that form, and comes back on the others.
+  // deployment along its GPU count is one point): such a pick is dropped
+  // on that form, and comes back on the others.
   const xCoord: CloudDim | null = drawnForm === "frontier" ? null
     : drawnForm === "batch" ? "batch_key" : drawnForm;
   const fixes = base?.view.fixes ?? {};
+  const lineDims: CloudDim[] = (pickedLines ?? (drawnForm === "batch"
+    ? ["context"] : drawnForm !== "frontier" ? []
+      : !refusedFor("batch") ? ["layout"] : cardsHeld === 1 ? ["mode"] : []))
+    .filter((d) => !xCoord || !(fixes[d] ?? []).includes(xCoord));
+  // What a line may be one value of: the cloud's own dimensions beside the
+  // card (a line never mixes cards), each with more than one value here.
   const cloudDims = base?.view.dims || [];
-  // What a line may be one value of, stated once and read by both the
-  // default and the control: the cloud's own dimensions beside the card (a
-  // line never mixes cards), and on a line form neither the X itself nor a
-  // dimension that fixes it — a deployment along its GPU count is one
-  // point. A dimension this form cannot draw is not offered, and a pick of
-  // it made on another form is kept (`setPickedLines` below) and comes
-  // back there.
-  const canBeLine = (d: CloudDim) => d !== "gpu_sku"
-    && (!xCoord || (d !== xCoord && !(fixes[d] ?? []).includes(xCoord)));
-  // Holding SEVERAL values of a dimension is asking to see several: on a
-  // line form they all land on the same X, where keeping the best would
-  // drop all but one of them without saying so. So each held value is its
-  // own line by default — the same rule for every dimension, batch among
-  // them. On ONE card, as the front's own lines default: with the cards
-  // already splitting the chart, a second dimension multiplies the lines
-  // by them. Not on the front, where the batch is the knob ALONG a line
-  // and splitting by it would leave single points. Setting Lines overrides.
-  // Read in the cloud's own order (as the hold controls are), so the lines
-  // a chart is split into do not depend on which hold the reader set
-  // first, and only while those lines stay apart on the palette: two
-  // dimensions multiply. What is left merged the view itself reports.
-  const heldAsLines: CloudDim[] = [];
-  if (drawnForm !== "frontier" && cardsHeld === 1) {
-    let lines = 1;
-    for (const d of cloudDims) {
-      const held = picked[d]?.length ?? 0;
-      if (held < 2 || !canBeLine(d)
-        || lines * held > LINES_A_CHART_TELLS_APART) continue;
-      lines *= held;
-      heldAsLines.push(d);
-    }
-  }
-  const lineDims: CloudDim[] = (pickedLines ?? [...new Set([
-    ...(drawnForm === "batch" ? ["context" as CloudDim]
-      : drawnForm !== "frontier" ? []
-        : !refusedFor("batch") ? ["layout" as CloudDim]
-          : cardsHeld === 1 ? ["mode" as CloudDim] : []),
-    ...heldAsLines,
-  ])]).filter(canBeLine);
-  const lineOptions = cloudDims.filter((d) => canBeLine(d)
+  const lineOptions = cloudDims.filter((d) => d !== "gpu_sku"
     && ((lastValues?.[d]?.length ?? 0) > 1 || lineDims.includes(d)));
   const by: CloudDim[] = ["gpu_sku", ...lineDims.filter((d) => d !== "gpu_sku")];
   // Each card's envelope over its lines rides the front's answer whenever
@@ -1293,13 +1598,7 @@ function ThroughputSection({
   // (mode, GPU count) pair reads apart. Across cards the card keeps the
   // colour and the deployments of a mode share its entry.
   const cards = new Set(groups.map((s) => s.group.gpu_sku));
-  // Lines by deployment colour by GPU count and mark by mode — facts a
-  // group carries only where the view states them beside its coordinates
-  // (`view.fixes`, the front's groups). A line view groups by what it was
-  // asked for and nothing else, so there a layout line is read like any
-  // other: the card's colour, and its coordinates for a label.
-  const byLayout = by.includes("layout") && !!groups.length
-    && groups.every((s) => s.group.mode != null && s.group.num_gpus != null);
+  const byLayout = by.includes("layout");
   const ownColours = byLayout && cards.size === 1;
   // A group by deployment states its mode and GPU count (`view.fixes`).
   const counts = [...new Set(groups.map((s) => Number(s.group.num_gpus)))]
@@ -1441,13 +1740,7 @@ function ThroughputSection({
               options={lineOptions}
               picked={lineDims}
               text={(d) => HOLD_LABEL[d as CloudDim] ?? String(d)}
-              // The control speaks for the dimensions this form can draw;
-              // a pick made on another form is not what this one shows, so
-              // setting Lines here keeps it rather than dropping it.
-              onChange={(ds) => setPickedLines((prev) => [
-                ...(prev ?? []).filter((d) => !canBeLine(d)),
-                ...(ds as CloudDim[]),
-              ])}
+              onChange={(ds) => setPickedLines(ds as CloudDim[])}
             />
           ) : null}
           {envelopeBy ? (
@@ -1469,17 +1762,7 @@ function ThroughputSection({
       {applied ? <span className="text-11 text-green-600">{applied}</span> : null}
     </div>
   );
-  // What the chart cost to be a line: the dimensions whose points met at
-  // one X, said in the reader's words (the hold controls' labels) and
-  // only while any are left — a chart split by all of them says nothing.
-  // The view answers this; the page does not work it out from its request.
-  const mergedOver = (view?.merged || []).map((d) => HOLD_LABEL[d] ?? String(d));
   const subtitle = SUBTITLE[phase][drawnForm === "frontier" ? "frontier" : "line"]
-    + (mergedOver.length
-      ? ` Several points meet at one X here: each drawn is the best of the ${
-        mergedOver.join(" / ")} it stands for, and the hover names which.`
-        + " Hold fewer, or take one into Lines, to see them apart."
-      : "")
     + (envelopeOn ? " The broad band is each card's envelope: the front over every line drawn." : "")
     + (phase === "prefill" ? PREFILL_SCHEDULE_NOTE : "") + specNote + ` SOL${measuredOn ? ", measured beside it where every op of the step is measured" : " only"}.`
     + (drawnForm === "frontier" ? " Click a line to highlight it (again, or Esc, to clear)." : "")
@@ -1500,7 +1783,7 @@ function ThroughputSection({
         <div className="text-sm font-medium text-gray-800 min-w-0 truncate">{title}</div>
         {switches}
       </div>
-      <p data-subtitle className="text-10 leading-snug text-gray-400 mb-2 max-w-[90ch]">{subtitle}</p>
+      <p className="text-10 leading-snug text-gray-400 mb-2 max-w-[90ch]">{subtitle}</p>
       <div className="mb-2">
         {controls}
         {pending ? null : <FixedNote dims={fixedDims} values={lastValues} />}
@@ -1907,7 +2190,12 @@ export function ScalingPanel(props: {
   onSessionLapsed?: () => void;
   onApply?: (p: ScalingApply) => void;
 }) {
-  const [ovGpu, setOvGpu] = useState(DEFAULT_SWEEP_GPU);
+  // The card this panel sweeps is the page's card, inherited for the same
+  // reason `kvBlock` is: a second control can only make the two disagree,
+  // and the number on screen would then price a card the deployment above
+  // it is not on. It was a module constant ("B200") until 2026-11-16, so a
+  // page on any other card — every non-CUDA one — silently swept B200.
+  const [ovGpu, setOvGpu] = useState(props.gpuSku);
   const [ovPar, setOvPar] = useState<ParSweepMode>("dp_ep");
   const [ovDegree, setOvDegree] = useState(BATCH_PAR_DEGREE);
   // The contexts on screen, as the one control for them says: the Throughput
@@ -1922,16 +2210,15 @@ export function ScalingPanel(props: {
   // Measurements are keyed to the context they ran at, so the measured answer
   // is asked for ONE context: the held one, where exactly one is held.
   const measuredCtx = heldCtxs?.length === 1 ? heldCtxs[0] : null;
-  // Speculative decoding for the panel's one model-level sweep, the Gallery's
-  // one form and axes: the target verifies K drafts over K + 1 positions and
-  // a step keeps 1 + α·K tokens, counted as the verify alone (every model)
-  // or with the draft's K one-token forwards through the model's MTP stack
-  // (`specCountDraft`; a model with none says why). Off sends no field, so
-  // the default bodies (and their warm cache keys) are plain decode.
-  const [specOn, setSpecOn] = useState(false);
-  const [specCountDraft, setSpecCountDraft] = useState(false);
-  const [specK, setSpecK] = useState(SPEC_DRAFT_TOKENS[0]);
-  const [specAlpha, setSpecAlpha] = useState(SPEC_ACCEPTANCE_DEFAULT);
+  // Speculative decoding for the panel's one model-level sweep: a preset's K
+  // drafts verified per step
+  // at acceptance α. "none" sends neither field, so the default bodies (and
+  // their warm cache keys) are plain decode. `countDraft` adds the draft's
+  // own forwards, priced off the model's MTP stack (`speculative_draft`);
+  // off, the step is the verify alone — a drafter that runs no forward on the
+  // GPU (n-gram / prompt lookup), the one form a model with no MTP stack has.
+  const [specMode, setSpecMode] = useState("none");
+  const [countDraft, setCountDraft] = useState(false);
   const [draftAvail, setDraftAvail] = useState<{ key: string; available: boolean; reason: string | null } | null>(null);
   const [showParMeas, setShowParMeas] = useState(false);
   const [parStatus, setParStatus] = useState<SweepStatus | null>(computingStatus(CLOUD_WORK));
@@ -1963,17 +2250,17 @@ export function ScalingPanel(props: {
   // holds theory sweeps only (`sweepCache`): a measured sweep is always asked
   // of the server, so an upload elsewhere is never served from old curves.
   const calibrateMine = props.calibration?.state === "on";
-  // Whether this model has a draft to count at K: the refusal the estimate
-  // would raise (`/inference/speculative-draft`), asked per model and K once
-  // speculation is on.
+  const spec = SPEC_PRESETS[specMode] ?? SPEC_PRESETS.none;
+  // Whether this model can count a draft at the preset's K: the refusal the
+  // estimate would raise (`/inference/speculative-draft`), asked per model and K.
   useEffect(() => {
     const id = props.modelId.trim();
-    if (!id || !specOn) return;
+    if (!id || spec.K <= 0) return;
     const ctrl = new AbortController();
-    const key = `${id}|${specK}`;
+    const key = `${id}|${spec.K}`;
     fetchJson<{ available?: boolean; unavailable_reason?: string | null }>(
       `/inference/speculative-draft?model_id=${encodeURIComponent(id)}`
-        + `&speculative_draft_tokens=${encodeURIComponent(String(specK))}`,
+        + `&speculative_draft_tokens=${encodeURIComponent(String(spec.K))}`,
       { signal: ctrl.signal },
     )
       .then((j) => setDraftAvail({ key, available: !!j.available, reason: j.unavailable_reason || null }))
@@ -1982,20 +2269,19 @@ export function ScalingPanel(props: {
         setDraftAvail({ key, available: false, reason: e instanceof Error ? e.message : String(e) });
       });
     return () => ctrl.abort();
-  }, [props.modelId, specK, specOn]);
+  }, [props.modelId, spec.K]);
   // The answer for this model and K; null while it is asked (an answer for
   // another model or K is no answer here).
-  const draft = draftAvail?.key === `${props.modelId.trim()}|${specK}` ? draftAvail : null;
+  const draft = draftAvail?.key === `${props.modelId.trim()}|${spec.K}` ? draftAvail : null;
   // The speculative fields every sweep body carries; none under plain decode.
-  // Keyed on what is counted, not on the answer object: the answer lands
-  // after the toggle, and a body must not change identity (and re-post the
-  // sweep) when it does.
-  const countsDraft = specCountDraft && !!draft?.available;
-  const specBody = useMemo(() => (specOn ? specRequestFields(specK, specAlpha, countsDraft) : {}),
-    [specOn, specK, specAlpha, countsDraft]);
-  // The draft asked for before this model's answer is known: the sweeps
-  // wait, rather than post the verify alone first and the drafted one after.
-  const draftHold = specOn && specCountDraft && !draft ? "Checking whether this model has a draft graph…" : "";
+  const specBody = useMemo(() => (spec.K > 0 ? {
+    speculative_draft_tokens: spec.K,
+    acceptance_rate: spec.alpha,
+    ...(countDraft && draft?.available ? { speculative_draft: "recursive" } : {}),
+  } : {}), [spec.K, spec.alpha, countDraft, draft]);
+  // Asked to count the draft before this model's answer is known: the sweeps
+  // wait, rather than post a verify-only sweep first and the drafted one after.
+  const draftHold = spec.K > 0 && countDraft && !draft ? "Checking whether this model has a draft graph…" : "";
   // What holds the panel's one sweep, and which kind of hold it is: an invalid
   // ρ needs the reader (a verdict), a lookup is on its way (a wait). Said
   // once, on the panel's one status line.
@@ -2052,12 +2338,16 @@ export function ScalingPanel(props: {
     if (hideEp && ovPar !== "tp_tp") setOvPar("tp_tp");
   }, [hideEp, ovPar]);
 
+  // Follow the page's card. The fallback is only for a card this panel's
+  // own dropdown does not offer; it is not a default to sit on.
   useEffect(() => {
     if (!skuOpts.length) return;
-    if (!skuOpts.includes(ovGpu)) {
-      setOvGpu(skuOpts.includes(DEFAULT_SWEEP_GPU) ? DEFAULT_SWEEP_GPU : skuOpts[0]);
+    if (skuOpts.includes(props.gpuSku)) {
+      setOvGpu(props.gpuSku);
+    } else if (!skuOpts.includes(ovGpu)) {
+      setOvGpu(skuOpts[0]);
     }
-  }, [skuOpts, ovGpu]);
+  }, [skuOpts, ovGpu, props.gpuSku]);
 
   useEffect(() => {
     setParMeasNote(null);
@@ -2192,57 +2482,34 @@ export function ScalingPanel(props: {
       <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
         <h2 className="text-lg font-semibold text-gray-900">Scaling</h2>
         <div className="flex items-center gap-3 flex-wrap">
-          <label
-            className="inline-flex items-center gap-1.5 text-xs text-gray-600"
-            title="Decode, every sweep below: the target verifies K draft tokens in one forward over K + 1 positions, and each step keeps 1 + α·K tokens per request."
+          <OnePick
+            id="infer-scaling-spec"
+            label="Spec decode"
+            title="Decode, every sweep below: the target verifies K draft tokens in one forward over K + 1 positions and keeps 1 + α·K tokens per step."
+            value={specMode}
+            onChange={(e) => setSpecMode(e.target.value)}
           >
-            <input
-              id="infer-scaling-spec-on"
-              type="checkbox"
-              className="accent-amber-500"
-              checked={specOn}
-              onChange={(e) => setSpecOn(e.target.checked)}
-            />
-            Spec decode (EAGLE)
-          </label>
-          {specOn ? (
-            <>
-              <OnePick
-                id="infer-scaling-spec-k"
-                label="Draft tokens K"
-                title="Draft tokens per step (K): the verify's width K + 1, and the draft's forwards."
-                value={specK}
-                onChange={(e) => setSpecK(Number(e.target.value))}
-              >
-                {SPEC_DRAFT_TOKENS.map((k) => <option key={k} value={k}>{k}</option>)}
-              </OnePick>
-              <OnePick
-                id="infer-scaling-spec-alpha"
-                label="Acceptance α"
-                title="The mean fraction of the K drafts the verify keeps. It moves only the tokens a step keeps (1 + α·K), not the step's time."
-                value={specAlpha}
-                onChange={(e) => setSpecAlpha(Number(e.target.value))}
-              >
-                {SPEC_ACCEPTANCE_RATES.map((a) => <option key={a} value={a}>{a}</option>)}
-              </OnePick>
-              <OnePick
-                id="infer-scaling-spec-count"
-                label="Counts"
-                title={draft?.available
-                  ? "Target only: the verify forward alone. Draft + target: also the draft's K one-token forwards through this model's MTP stack."
-                  : `Target only: the verify forward alone. ${SPEC_COUNT_LABELS.draft} unavailable: ${draft?.reason ?? "checking whether this model has a draft graph…"}`}
-                value={countsDraft ? "draft" : "target"}
-                onChange={(e) => setSpecCountDraft(e.target.value === "draft")}
-              >
-                <option value="target">{SPEC_COUNT_LABELS.target}</option>
-                <option value="draft" disabled={!draft?.available}>{SPEC_COUNT_LABELS.draft}</option>
-              </OnePick>
-              {draft && !draft.available ? (
-                <span id="infer-scaling-spec-reason" className="text-xs text-gray-400">
-                  {SPEC_COUNT_LABELS.draft} unavailable: {draft.reason}
-                </span>
-              ) : null}
-            </>
+            {Object.entries(SPEC_PRESETS).filter(([v]) => v !== "custom").map(([v, p]) => (
+              <option key={v} value={v}>{p.label}</option>
+            ))}
+          </OnePick>
+          {spec.K > 0 ? (
+            <label
+              className={`inline-flex items-center gap-1.5 text-xs ${draft?.available ? "text-gray-500" : "text-gray-400"}`}
+              title={draft?.available
+                ? "On: each step also runs the K draft forwards of the model's MTP stack (one token each). Off: the verify alone — a drafter that runs no forward on the GPU (n-gram / prompt lookup)."
+                : `Only the verify is counted: ${draft?.reason ?? "checking whether this model has a draft graph…"}`}
+            >
+              <input
+                id="infer-scaling-spec-draft"
+                type="checkbox"
+                className="accent-amber-500"
+                disabled={!draft?.available}
+                checked={!!draft?.available && countDraft}
+                onChange={(e) => setCountDraft(e.target.checked)}
+              />
+              Count draft cost (MTP stack)
+            </label>
           ) : null}
         </div>
       </div>

@@ -235,10 +235,13 @@ def replay_one(config: dict, resolved: Any,
 _JOB: Optional[Tuple[dict, Any, Tuple[ReplayDeployment, ...]]] = None
 
 
-def _worker(index: int) -> Optional[Refusal]:
-    """One deployment in a pool worker."""
+def _worker(index: int) -> Tuple[Optional[Refusal], Trace]:
+    """One deployment in a pool worker, and the trace of what it ran there:
+    the worker's recording is not the parent's, so it ships back."""
     config, resolved, deployments = _JOB
-    return replay_one(config, resolved, deployments[index])
+    with recording() as rec:
+        outcome = replay_one(config, resolved, deployments[index])
+    return outcome, rec["trace"]
 
 
 # -- host-wide worker grant -------------------------------------------------
@@ -320,7 +323,10 @@ def replay(config: dict, resolved: Any,
             context = multiprocessing.get_context("fork")
             with ProcessPoolExecutor(max_workers=workers,
                                      mp_context=context) as pool:
-                outcomes = pool.map(_worker, range(len(deployments)))
+                outcomes = []
+                for outcome, trace in pool.map(_worker, range(len(deployments))):
+                    provider().merge(trace)
+                    outcomes.append(outcome)
                 return [r for r in outcomes if r is not None]
         except BrokenProcessPool as exc:
             raise OSError(f"validate replay pool broke: {exc}") from exc
@@ -348,7 +354,8 @@ def memo_key(config: dict, resolved: Any) -> str:
     spec and the engine data it reads (model yaml and drafts as resolved,
     `data_version`), the config, a pending op proposal, and the replay's own
     constants. The code is the entry's trace (`replay_result`)."""
-    version = data_version(resolved)
+    with provider().untraced():
+        version = data_version(resolved)
     parts = [
         version,
         json.dumps(config, sort_keys=True, default=str),
@@ -380,8 +387,10 @@ def _memo_read(key: str) -> Optional["ReplayResult"]:
         logger.warning("validate replay memo %s unreadable (%s); replaying",
                        path.name, exc)
         return None
-    if not provider().valid(trace):
+    p = provider()
+    if not p.valid(trace):
         return None
+    p.merge(trace)
     return result
 
 

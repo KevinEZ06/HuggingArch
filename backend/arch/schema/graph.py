@@ -699,11 +699,7 @@ class BlockGraph(BaseModel):
     # see name+role+description for every component without loading the
     # full graph YAML, then Read the file when they need details. Should
     # capture the distinguishing feature (variant attention scheme,
-    # tensor-naming quirk, which models use it) in ~150 chars. On a model's
-    # own block template it is also the line the architecture view shows
-    # under a variant whose bound components do not tell it from the
-    # others (Kimi-K3's AttnRes block start); where it runs is not a
-    # description, its layers say that.
+    # tensor-naming quirk, which models use it) in ~150 chars.
     description: Optional[str] = None
 
     # Inter-layer STREAMS attached at inner nodes — values that flow forward

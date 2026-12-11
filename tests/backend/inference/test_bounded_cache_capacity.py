@@ -108,11 +108,10 @@ class TestAllWindowModelEstimates(unittest.TestCase):
         self.assertEqual(r["phases"]["prefill"]["batch"], max_batch_rung(cap))
         self.assertEqual(r["max_prefill_batch_per_gpu"], cap)
 
-    def test_same_environment_skus_share_one_overlay_walk(self):
-        """The kept overlays walk once for the cards that answer the walk's
-        recorded decisions alike; the sibling's SKU, point and module layers
-        are substituted, not re-walked."""
-        _capacity._KEPT_OVERLAYS.clear()
+    def test_same_class_skus_share_one_overlay_walk(self):
+        """The class cache walks the class once; the sibling's SKU, point and
+        module layers are substituted, not re-walked."""
+        _capacity._CLASS_OVERLAYS.clear()
         original = _capacity.overlay_walk
         calls = []
 
@@ -141,16 +140,16 @@ class TestAllWindowModelEstimates(unittest.TestCase):
              estimates[0]["phases"]["decode"]["batch"])])
         self.assertTrue(estimates)
 
-    def test_the_kept_overlay_registry_is_bounded(self):
+    def test_the_class_overlay_registry_is_bounded(self):
         """A warm touches every model; finished models' overlays are garbage."""
-        _capacity._KEPT_OVERLAYS.clear()
-        for index in range(_capacity._KEPT_OVERLAYS_MAX + 10):
-            _capacity._remember_kept_overlay((index,), index)
-        self.assertEqual(len(_capacity._KEPT_OVERLAYS),
-                         _capacity._KEPT_OVERLAYS_MAX)
-        self.assertEqual(list(_capacity._KEPT_OVERLAYS),
+        _capacity._CLASS_OVERLAYS.clear()
+        for index in range(_capacity._CLASS_OVERLAYS_MAX + 10):
+            _capacity._remember_class_overlay((index,), index)
+        self.assertEqual(len(_capacity._CLASS_OVERLAYS),
+                         _capacity._CLASS_OVERLAYS_MAX)
+        self.assertEqual(list(_capacity._CLASS_OVERLAYS),
                          [(index,) for index in range(
-                             10, _capacity._KEPT_OVERLAYS_MAX + 10)])
+                             10, _capacity._CLASS_OVERLAYS_MAX + 10)])
 
     def test_past_the_window_a_request_costs_the_window_and_no_more(self):
         long = _estimate(1, 64 * 1024)

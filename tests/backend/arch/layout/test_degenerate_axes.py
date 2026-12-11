@@ -162,7 +162,7 @@ class TestEncoderDegenerateExtents:
         from backend.inference.pipeline import analyze
         return analyze(resolve_snapshot(HUNYUAN, shared_loader()),
                        parallel=ParallelConfig(**parallel), batch_size=1,
-                       avg_input_tokens=128, avg_output_tokens=0, phase=phase, breakdown=False, gpu=None)
+                       avg_input_tokens=128, avg_output_tokens=0, phase=phase, breakdown=False)
 
     def test_a_decode_step_under_tp_has_empty_merger_rows(self):
         from backend.inference.parallel_config import ParallelConfig

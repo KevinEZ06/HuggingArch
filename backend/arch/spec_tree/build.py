@@ -15,8 +15,7 @@ from backend.arch.ops import COMBINE_OP, DISPATCH_OP, is_identity_source
 from backend.arch.schema import (CheckpointAddress, HISTORY_AXIS, OWN_NAME,
                                  resolve_config_bool)
 from backend.arch import dims as dims_registry
-from backend.arch.block_label import (derive_block_label, differing_slots,
-                                      distinct_block_labels)
+from backend.arch.block_label import differing_slots, distinct_block_labels
 from backend.arch.ops import OP_REGISTRY
 from backend.arch.eval.dim import eval_dim_expr, names_of, value_of
 from backend.arch.eval.binding import rederived_values
@@ -249,15 +248,6 @@ def with_root(address, root: str):
     if address is None:
         return CheckpointAddress(root=root)
     return address.model_copy(update={"root": root})
-
-
-def own_description(block: Optional[Any]) -> str:
-    """The `description:` a block template declares itself. A template the
-    loader synthesized from inline shorthand carries its wrapper's, which
-    says what every block built on that wrapper is, not this one."""
-    if block is None or block.synth_template is not None:
-        return ""
-    return block.description or ""
 
 
 class _BlockEnumerator:
@@ -650,8 +640,6 @@ class _BlockEnumerator:
                                       layers=[layers[s] for s in stacks])
         families = distinct_block_labels(stacks.values(), self.resolve,
                                          wrappers_only=True)
-        bare = {t: derive_block_label(t, self.resolve(t), self.resolve)
-                for names_ in stacks.values() for t in names_}
         kinds: Dict[Tuple[Optional[str], str], List[str]] = {}
         for meta in self.out:
             kinds.setdefault((meta.stack_name, families[meta.template_name]),
@@ -667,9 +655,6 @@ class _BlockEnumerator:
                     for slot, name in found)
         return self.name_loop_owners(self.distinguish_by_dims([
             replace(group, short_name=names[group.template_name],
-                    bare_name=bare[group.template_name],
-                    description=own_description(
-                        self.resolve(group.template_name)),
                     family_name=families[group.template_name],
                     distinct_slots=slots.get(
                         (group.stack_name, group.template_name), ()),

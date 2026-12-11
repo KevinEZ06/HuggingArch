@@ -16,7 +16,7 @@ send a GPU series: the server's curated series is part of the answer. The warm
 sends the same body (`backend.api.warm.default_scaling_sweep_request`), so one
 model is one answer job. For the 63-model corpus that is 63 answer jobs, not
 34,020 `model × GPU × mode × degree` POSTs. Canonical walk production is
-separate: the same warm ensures the environment bundles those answers project from.
+separate: the same warm ensures the classes those answers project from.
 Plan's GPU choice is not a request axis either: the answer already prices every
 card, so changing it slices locally rather than re-POSTing the SOL body.
 The tab's SOL cache key drops the same measurement-only fields the server's

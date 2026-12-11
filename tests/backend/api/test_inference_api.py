@@ -85,6 +85,7 @@ class TestDefaultsEndpoint:
             AUDIT_PARALLEL,
             SCALING_CONTEXTS,
             SCALING_DEGREES,
+            SPEC_PRESETS,
         )
 
         body = TestClient(app).get("/inference/defaults").json()
@@ -92,6 +93,9 @@ class TestDefaultsEndpoint:
         assert body["scaling_contexts"] == SCALING_CONTEXTS
         assert body["scaling_degrees"] == SCALING_DEGREES
         assert body["gpu_memory_fraction"] == d.GPU_MEMORY_FRACTION_DEFAULT
+        # One speculative-preset table: the endpoint serves the presets the
+        # Scaling tracks plan and web/src/compare.ts mirrors.
+        assert body["spec_decode_presets"] == SPEC_PRESETS
         # The opening deployment is the backend's answer per model and card
         # (`/inference/default-deployment`), not a table the page applies.
         assert "moe_dp_ep_degree" not in body
@@ -376,6 +380,72 @@ class TestModelIdValidation:
             assert 400 <= resp.status_code < 500, (resp.status_code, resp.text)
             assert resp.headers["content-type"].startswith("application/json")
             assert "not a valid Hugging Face repo id" in resp.json()["detail"]
+
+
+class TestAscendSupernodeEdge:
+    """The Ascend 910C sheet row states the fabric inside its 768-die
+    supernode and leaves the NIC that leaves it empty -- that link has
+    never been observed. Driven through the route, not a hand-built
+    fabric: what has to hold is what an estimate answers."""
+
+    _MODEL = "zai-org/GLM-5.3-Flash"
+    _TP16: ClassVar[dict] = {
+        "tp_attention": 16, "tp_dense_ffn": 16, "tp_moe_expert": 16}
+
+    def _req(self, **kw):
+        snapshot_config(self._MODEL)  # missing snapshot -> skip
+        return InferenceEstimateRequest(
+            model_id=self._MODEL, gpu_sku="Ascend-910C-A3",
+            framework="vllm_ascend", avg_input_tokens=2048,
+            avg_output_tokens=128, selection_mode="theoretical_only", **kw)
+
+    def test_a_group_wider_than_the_supernode_is_refused_by_name(self):
+        """1024 ranks leave the 768-die domain over a link the row does not
+        describe. The answer is a refusal naming the column -- not a step
+        whose cross-domain bytes moved in zero seconds."""
+        from fastapi import HTTPException
+        wide = {name: 1024 for name in self._TP16}
+        with pytest.raises(HTTPException) as refused:
+            _run_route(self._req(parallel=wide))
+        assert refused.value.status_code == 400
+        assert "rdma_gbps" in refused.value.detail
+        assert "Ascend-910C-A3" in refused.value.detail
+
+    @pytest.mark.parametrize("world", [32, 8, 16, 64])
+    def test_a_group_inside_the_supernode_is_priced(self, world):
+        r = _run_route(self._req(parallel={n: world for n in self._TP16}))
+        for phase in ("prefill", "decode"):
+            assert r["phases"][phase]["t_comm_s"] > 0
+            assert not r["phases"][phase]["time_unpublished_reason"]
+        links = {row["comm_bw_label"]
+                 for row in r["per_op_timing_decode"] if row["comm_world"]}
+        assert links == {"HCCS"}
+
+    # Each case: prefill mesh, the request's stated link, and what the
+    # handoff must report (link, GB/s). The decode cluster is one chassis.
+    # First: the handoff that leaves the supernode with nothing stated --
+    # the one that would divide by an absent bandwidth.
+    @pytest.mark.parametrize("prefill_extra, stated, link, gbps", [
+        ({"dp_replicas": 48}, None, "RDMA", None),
+        ({}, None, "HCCS", 196.0),
+        ({}, 81.8, "stated", 81.8),
+        ({"dp_replicas": 48}, 25.0, "stated", 25.0),
+    ])
+    def test_the_kv_handoff_crosses_the_link_the_placement_gives(
+            self, prefill_extra, stated, link, gbps):
+        r = _run_route(self._req(
+            parallel={**self._TP16, **prefill_extra},
+            decode={"parallel": self._TP16}, kv_transfer_bw_gbps=stated))
+        kv = r["disagg_handoff"]["kv_transfer"]
+        assert (kv["link"], kv["link_bw_gbps"]) == (link, gbps)
+        if gbps is None:
+            assert r["prefill_deployment"]["cluster_size"] == 768
+            assert kv["handoff_latency_s"] is None
+            assert "rdma_gbps" in kv["unavailable_reason"]
+        else:
+            assert kv["handoff_latency_s"] == pytest.approx(
+                kv["per_request_kv_bytes"] / (gbps * 1e9))
+            assert kv["unavailable_reason"] == ""
 
 
 class TestDisaggregation:
@@ -742,8 +812,7 @@ class TestRankSlicing:
         from fastapi.testclient import TestClient
         from backend.api import app
         resp = TestClient(app).get("/inference/compute-graph", params={
-            "model_id": model, "gpu_sku": "H100-SXM",
-            "pp": pp, "pp_rank": rank})
+            "model_id": model, "pp": pp, "pp_rank": rank})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         return {**body["graph"], "stage": body["stage"]}
@@ -812,7 +881,7 @@ class TestPerOpRowsByDeclaration:
         from tests.backend.arch.test_prefix_streams import _resolved
         return analyze(_resolved("decl_route_toy"),
                        parallel=ParallelConfig.from_dict({}),
-                       batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=True, gpu=None).per_op_timing
+                       batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=True).per_op_timing
 
     def _estimate(self, prefill, decode):
         from backend.api.routes import inference as route

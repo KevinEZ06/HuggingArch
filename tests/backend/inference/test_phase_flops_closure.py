@@ -87,7 +87,7 @@ def test_served_flops_are_the_models_plus_the_casts(phase):
     step = _step(phase)
     served = analyze(step.spec, parallel=ParallelConfig(), step_eval=step,
                      framework_binding=get_binding("vllm"),
-                     breakdown=False, gpu=None).per_op_timing
+                     breakdown=False).per_op_timing
     # Both kinds of cast are present, so both the standalone and the
     # absorbed term are exercised: the down projection's is absorbed.
     standalone = [r for r in served if r.get("op") == CAST_OP]

@@ -1,11 +1,5 @@
 # The sweep's cells go through the card class
 
-> **Note (2026-12):** card classes have since been retired in favour of a
-> card's environment (`CardEnvironment`, the bundle key) and the decisions a
-> walk recorded (`WalkDomain`, gate `capacity.walks_on`); see
-> [`dispatch_dependencies.md`](dispatch_dependencies.md) "Cleanup (batch B)".
-> The text below is the design as it was built.
-
 **Status: implemented; the panel request is now model-level.** The code and
 its oracle are the design below, with the final request shape stated by
 [`scaling_model_level.md`](scaling_model_level.md): one parallel POST per

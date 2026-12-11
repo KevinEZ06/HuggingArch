@@ -21,20 +21,13 @@ export type GraphResp = {
   graph?: { nodes?: BlockNode[]; edges?: BlockEdge[] };
 };
 
-/** The fused compound a per-op row priced — its children are the pre-fusion
- *  subgraph it replaced.
- *
- *  Found by the row's `uid`, which is the launch's identity on both sides
- *  (the row and the node are the same node of the same walk), NOT by the
- *  fused op's name: one step runs a fused op many times, and the first one
- *  drawn is somebody else's. DeepSeek-V3's decode draws
- *  `allreduce_fused_rmsnorm` four times (3 dense layers, 58 MoE layers, the
- *  MTP block), and `uid` is what tells the row's from the other three. */
-export function findFusedNode(nodes: BlockNode[], uid: number): BlockNode | null {
+/** The fused compound standing for `fusedOp` — its children are the
+ *  pre-fusion subgraph it replaced. */
+export function findFusedCompound(nodes: BlockNode[], fusedOp: string): BlockNode | null {
   for (const n of nodes) {
-    if (n.style === "fused" && n.uid === uid) return n;
+    if (n.style === "fused" && (n.op === fusedOp || n.fused === fusedOp)) return n;
     if (n.children) {
-      const hit = findFusedNode(n.children, uid);
+      const hit = findFusedCompound(n.children, fusedOp);
       if (hit) return hit;
     }
   }
@@ -131,44 +124,11 @@ export type EncodeStep = {
 /** The phase a graph is drawn for: a language-model step, or an encoder's. */
 export type GraphPhase = "prefill" | "decode" | "encode";
 
-/** Which forward of the step: its own, or the speculative draft's. A
- *  speculative decode step runs two forwards, and they are different graphs
- *  at different widths — the verify forward over K + 1 positions, the draft
- *  forward over one per sequence through the MTP stack. */
-export type GraphForward = "step" | "draft";
-
-/** The step a graph is drawn for, as the per-op table beside it was timed:
- *  which phase, and which of that phase's forwards. A table that does not
- *  name a forward is the phase's own. */
-export type GraphStep = { phase: GraphPhase; forward?: GraphForward };
-
-/** The deployment a compute graph is drawn for: the model, the card, the mesh,
+/** The deployment a compute graph is drawn for: the model, its parallelism,
  *  the framework/version picked for calibration (empty = the server's default
- *  binding) and the precision preset the estimate ran under.
- *
- *  This type is the inventory, and it is DECLARED here rather than picked out
- *  of `GraphTarget` below: a deployment fact has to be added to this type to
- *  reach a target at all, and adding it here fails to typecheck until every
- *  route that asks the backend about this step carries it (each writes the
- *  inventory through a `DeploymentSink`, a mapped type over `keyof`). Picking
- *  the list out of a flat target would have left the list itself hand-written
- *  — the original defect one level up, where the bench export sent the card
- *  and ρ and the compute-graph query sent neither, and the graph on screen was
- *  drawn for a deployment nobody described (which drops every device-gated
- *  fusion: a Kimi-K3 decode drew conv1d + recurrent KDA + gated norm where the
- *  card runs one `fused_kda_decode`).
- *
- *  The server options a binding's `when:` can read are not here, because no
- *  page edits one: nothing would write the field. The endpoints can now carry
- *  them — both GETs take the estimate's own `framework_options` (JSON, so an
- *  option keeps its value: vLLM's `moe_backend` names a kernel, it is not a
- *  switch) where they used to take a comma-separated `framework_flags` that
- *  could only say True — so the day a control appears, this inventory and the
- *  two sinks are the whole change. `/inference/bench/plan-jobs` is NOT ready
- *  for it: its request has no `framework_options`, and the kernel identity a
- *  job is keyed at depends on those options (`kernel_dispatches`' server
- *  flags), so the planner has to carry them before the sink can write them. */
-export type GraphDeployment = {
+ *  binding), the precision preset the estimate ran under and the estimate's
+ *  step — an encoder's, when `encode` names one. */
+export type GraphTarget = {
   modelId: string;
   gpuSku: string;
   par: Parallel;
@@ -179,34 +139,9 @@ export type GraphDeployment = {
    *  (`Workload.ep_load_factor`). Part of the step, not of the mesh: it
    *  decides how many rows the busiest rank's expert cell runs. */
   epLoadFactor?: number;
-};
-
-/** What a graph is drawn for: the deployment, plus the estimate's own step —
- *  an encoder's, when `encode` names one. */
-export type GraphTarget = GraphDeployment & {
   workload: GraphWorkload;
   encode?: EncodeStep;
 };
-
-/** How one route writes each deployment fact into its request `T` (a query
- *  string, a JSON body). Every key of `GraphDeployment` is required here. */
-export type DeploymentSink<T> = {
-  [K in keyof Required<GraphDeployment>]:
-    (value: Required<GraphDeployment>[K], into: T) => void;
-};
-
-/** `into`, with every stated deployment fact written through `sink`. A fact
- *  the target leaves undefined (ρ, which only an MoE estimate reports) is
- *  left to the endpoint's default. */
-export function writeDeployment<T>(d: GraphDeployment, into: T,
-                                   sink: DeploymentSink<T>): T {
-  for (const key of Object.keys(sink) as Array<keyof GraphDeployment>) {
-    const value = d[key];
-    if (value === undefined) continue;
-    (sink[key] as (v: unknown, into: T) => void)(value, into);
-  }
-  return into;
-}
 
 /** The workload of the estimate `data`, read off its response. */
 export function graphWorkload(data: Estimate): GraphWorkload {
@@ -221,33 +156,26 @@ export function graphWorkload(data: Estimate): GraphWorkload {
   };
 }
 
-/** The deployment as `/inference/compute-graph` query parameters. */
-const GRAPH_QUERY: DeploymentSink<URLSearchParams> = {
-  modelId: (v, qs) => qs.set("model_id", v.trim()),
-  // Required by the endpoint: a device-gated kernel is not claimed for a card
-  // nobody named.
-  gpuSku: (v, qs) => qs.set("gpu_sku", v),
-  framework: (v, qs) => { if (v) qs.set("framework", v); },
-  precision: (v, qs) => setPrecisionQuery(qs, v),
-  cpScheme: (v, qs) => { if (v) qs.set("cp_scheme", v); },
-  par: (v, qs) => {
-    for (const [axis, degree] of Object.entries(v)) qs.set(axis, String(degree));
-  },
-  epLoadFactor: (v, qs) => {
-    if (Number.isFinite(v)) qs.set("ep_load_factor", String(v));
-  },
-};
-
 /** Query for `/inference/compute-graph` — shared by the full graph and the
  *  fused-op subgraph so both render the same deployment and step. A workload
  *  field the estimate did not report is left to the endpoint's default. */
-export function computeGraphQuery(t: GraphTarget, step: GraphStep): URLSearchParams {
-  const { workload: w } = t;
-  const { phase } = step;
-  const qs = writeDeployment(t, new URLSearchParams(), GRAPH_QUERY);
+export function computeGraphQuery(t: GraphTarget, phase: GraphPhase): URLSearchParams {
+  const { par, workload: w } = t;
+  const qs = new URLSearchParams({ model_id: t.modelId.trim() });
+  if (t.framework) qs.set("framework", t.framework);
+  if (t.cpScheme) qs.set("cp_scheme", t.cpScheme);
+  setPrecisionQuery(qs, t.precision);
+  for (const [k, v] of Object.entries({
+    pp: par.pp,
+    tp_attention: par.tp_attention,
+    tp_dense_ffn: par.tp_dense_ffn,
+    tp_moe_expert: par.tp_moe_expert,
+    ep_moe: par.ep_moe,
+    cp: par.cp,
+    dp_attention: par.dp_attention,
+    dp_replicas: par.dp_replicas,
+  })) qs.set(k, String(v));
   qs.set("phase", phase);
-  // Which forward of the step; the endpoint's default is the step's own.
-  if (step.forward && step.forward !== "step") qs.set("forward", step.forward);
   if (phase === "encode") {
     // The encoder's own step: its media and batch, none of the text workload.
     if (!t.encode) throw new Error("an encode graph needs the encoder's step");
@@ -304,7 +232,7 @@ export function ComputeGraph({ target }: { target: GraphTarget }) {
   useEffect(() => { setStage(0); }, [stages]);
 
   const query = () => {
-    const qs = computeGraphQuery(target, { phase });
+    const qs = computeGraphQuery(target, phase);
     if (stages > 1) qs.set("pp_rank", String(stage));
     return qs;
   };

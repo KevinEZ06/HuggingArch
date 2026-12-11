@@ -357,11 +357,7 @@ def _dm_slice(node, r_in0, rout) -> List[DimSource]:
         for j in range(rout)]
 
 
-def _dm_axis_drop(node, r_in0, rout) -> List[DimSource]:
-    """Every surviving axis comes from the input; `node.axis` is dropped.
-
-    The statistic is irrelevant to the shape story — sum and max drop the
-    axis the same way — so both reductions share this map."""
+def _dm_sum_reduce(node, r_in0, rout) -> List[DimSource]:
     ax = node.axis
     ax = r_in0 - 1 if ax is None else _norm(ax, r_in0)
     return [DimSource("from", ((0, j),)) for j in range(r_in0) if j != ax]
@@ -730,8 +726,7 @@ _EXPLICIT_DM = op_keyed({
     # op's. The two hand-written maps that used to sit here were where their
     # shapes actually came from, and they said `M` (one expert's slice) while
     # the ops move the whole buffer.
-    "sum_reduce": _dm_axis_drop,
-    "max_reduce": _dm_axis_drop,
+    "sum_reduce": _dm_sum_reduce,
     "hc_split_sinkhorn": _dm_hc_split,
     "hc_mix": _dm_hc_mix,
     "indexer_logits": _dm_indexer_logits,
@@ -799,7 +794,6 @@ _EXPLICIT_RANK = op_keyed({
     "permute": lambda ir, node: ir[0] if ir else None,
     "combine": lambda ir, node: ir[0] if ir else None,
     "sum_reduce": lambda ir, node: ir[0] - 1 if ir and ir[0] else None,
-    "max_reduce": lambda ir, node: ir[0] - 1 if ir and ir[0] else None,
     "hc_split_sinkhorn": lambda ir, node: ir[0] if ir else None,
     "hc_mix": lambda ir, node: 4 if ir else None,
     "indexer_logits": lambda ir, node: 3 if ir else None,

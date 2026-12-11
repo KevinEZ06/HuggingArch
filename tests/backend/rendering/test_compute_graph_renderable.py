@@ -276,7 +276,7 @@ class TestAllModelsRenderWithoutShapelessEdges(unittest.TestCase):
                 continue
             res = analyze(resolved, parallel=ParallelConfig(),
                           framework_binding=binding,
-                          batch_size=1, avg_input_tokens=1, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
+                          batch_size=1, avg_input_tokens=1, avg_output_tokens=0, phase="prefill", breakdown=False)
             here = {m["fused_op"] for m in res.fusion_matches}
             fused_ops.update(here)
             fused_by_model[name] = here

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, Dict, NamedTuple, Optional
 
 from backend.inference import gpu_specs
-from backend.inference.comm_cost import COMM_REACH_SCALEUP
+from backend.inference.comm_cost import COMM_REACH_SCALEUP, comm_reach
 from backend.inference.gpu_specs import gbps_to_bytes_per_sec, inter_node_bw_gbps
 
 
@@ -49,11 +49,10 @@ class HandoffLink(NamedTuple):
                 and (prefill_result.get("gpu") or {}).get("sku") == sku):
             host = gpu_specs.gpus_per_node(spec)
             occupied = sum(-(-int(n) // host) * host for n in sizes)
-            from .comm_cost import ScaleupPlacement, comm_reach_for_placement
-            placement = ScaleupPlacement(
-                host, gpu_specs.ranks_per_scaleup_domain(spec)
-                if gpu_specs.ranks_per_scaleup_domain(spec) != host else None)
-            if comm_reach_for_placement(occupied, placement) == COMM_REACH_SCALEUP:
+            if comm_reach(
+                    occupied, ranks_per_host=host,
+                    ranks_per_scaleup_domain=gpu_specs.ranks_per_scaleup_domain(
+                        spec)) == COMM_REACH_SCALEUP:
                 return cls(spec.scaleup_fabric or "", spec.scaleup_gbps or None,
                            "" if spec.scaleup_gbps else cls._unstated(
                                sku, "scaleup_gbps"))

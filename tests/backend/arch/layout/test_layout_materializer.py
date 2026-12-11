@@ -318,7 +318,7 @@ class TestUnknownCollectivesRefuse(unittest.TestCase):
             phase="decode",
             batch_size=1,
             step_eval=step,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         public_rs = next(
             row
@@ -525,7 +525,7 @@ class TestUnknownCollectivesRefuse(unittest.TestCase):
             materialize_tree,
         )
         from backend.arch.eval.layer import Layer
-        from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+        from backend.inference.framework_bindings import get_binding
         from backend.inference.fusion_plans import FUSION_SCHEMES
         from backend.inference.phases import compute_per_op_timing
         from tests.serving_fixture import numbers_as_laws
@@ -533,7 +533,7 @@ class TestUnknownCollectivesRefuse(unittest.TestCase):
         analysis = self.step.analysis
         materialized = materialize_comm_tree(analysis)
         post_program, rewrite = Framework.of(
-            get_binding("vllm"), FUSION_SCHEMES, UNKNOWN_CARD
+            get_binding("vllm"), FUSION_SCHEMES
         ).rewrite(materialized.program, analysis)
         matches = Counter(
             match["fused_op"] for match in fusion_matches(

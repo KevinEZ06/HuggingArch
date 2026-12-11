@@ -33,13 +33,12 @@ from backend.inference.capacity import (
     finish_estimates,
 )
 from backend.inference.analysable import layersplit_refusal
-from backend.inference.speculative_draft import (STEP_FORWARD,
-                                                 SpeculativeDraft)
+from backend.inference.speculative_draft import DraftStyle, SpeculativeDraft
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.disagg import disagg_handoff
 from backend.inference.sweep_grid import (
     AUDIT_PARALLEL, ROUTINE_OUTPUT_TOKENS, ROUTINE_TRACKS, SCALING_CONTEXTS,
-    SCALING_DEGREES,
+    SCALING_DEGREES, SPEC_PRESETS,
 )
 from backend.inference.defaults import (
     COMM_LATENCY_US_DEFAULT,
@@ -63,7 +62,7 @@ from backend.arch.loader import get_default_loader
 
 
 from backend.inference.framework_bindings import (
-    DEFAULT_FRAMEWORK, get_binding)
+    DEFAULT_FRAMEWORK, ServingDeployment, get_binding)
 from backend.inference.phases import Speculation
 from backend.inference.pipeline import analyze
 from backend.inference.step_eval import evaluate_encode
@@ -86,7 +85,6 @@ from backend.measure.scope import make_key
 
 from backend.fingerprint import engine_version as _code_version
 from .._models import (
-    FRAMEWORK_FLAGS_RETIRED,
     BenchPlanJobsRequest,
     CompareFrontierRequest,
     InferenceEstimateRequest,
@@ -97,8 +95,6 @@ from .._models import (
     ProcessedMediaRequest,
     SPECULATIVE_WINDOW_RETIRED,
     SweepShapesRequest,
-    card_from_query,
-    deployment_from_query,
     precision_from_query,
 )
 
@@ -216,9 +212,9 @@ async def inference_gpus():
 @app.get("/inference/defaults")
 async def inference_defaults():
     """Product defaults the inference pickers seed from — one declaration
-    in `backend/inference/defaults.py` (+ `sweep_grid.AUDIT_PARALLEL` and
-    the Scaling panel's context / GPU-count grid), so no frontend copy can
-    drift. The speculative axes reach the web through `gallery_axes`."""
+    in `backend/inference/defaults.py` (+ `sweep_grid.AUDIT_PARALLEL`, the
+    speculative presets and the Scaling panel's context / GPU-count grid), so no frontend copy can
+    drift."""
     return {
         "audit_parallel": AUDIT_PARALLEL,
         "scaling_contexts": SCALING_CONTEXTS,
@@ -226,6 +222,7 @@ async def inference_defaults():
         "gpu_memory_fraction": GPU_MEMORY_FRACTION_DEFAULT,
         "comm_latency_us": COMM_LATENCY_US_DEFAULT,
         "launch_floor_us": LAUNCH_FLOOR_US_DEFAULT,
+        "spec_decode_presets": SPEC_PRESETS,
     }
 
 
@@ -620,8 +617,8 @@ async def inference_estimate_parallel_sweep(req: InferenceParallelSweepRequest,
     type, at every context of `contexts`, reporting PER-GPU prefill
     throughput. `modes` batches several axes into one process-pool pass (env
     resolved once). Each deployment is one cell (parallel is part of the
-    seq-invariant preparation); inside it one walk prices every card its
-    recorded decisions are right on, and every context. Decode is the sweep's decode point cloud, kept on the
+    seq-invariant preparation); inside it one walk per card class prices every
+    card and context. Decode is the sweep's decode point cloud, kept on the
     server and read through `/inference/parallel-sweep/frontier`. Each
     `by_mode` point also carries the cell's max `sol` row, so KV storage is a
     local slice rather than a second POST.
@@ -799,6 +796,7 @@ def _speculative_draft(model_id: str,
         "available": reason is None,
         "unavailable_reason": reason,
         "draft_stacks": list(SpeculativeDraft.stacks_of(program)),
+        "styles": [s.value for s in DraftStyle],
     }
 
 
@@ -872,7 +870,6 @@ def _processed_media(model_id: str, raw: Dict[str, Dict[str, int]]
 @app.get("/inference/compute-graph")
 async def inference_compute_graph(
     model_id: str,
-    gpu_sku: str = Query(..., min_length=1),
     framework: str = DEFAULT_FRAMEWORK,
     pp: int = 1,
     tp_attention: int = 1,
@@ -880,7 +877,6 @@ async def inference_compute_graph(
     ep_moe: int = 1,
     tp_moe_expert: int = 1,
     cp: int = 1,
-    dcp: int = 1,
     dp_attention: int = 1,
     dp_replicas: int = 1,
     sequence_parallel: bool = False,
@@ -892,12 +888,10 @@ async def inference_compute_graph(
     prefix_cached_tokens: int = 0,
     speculative_draft_tokens: int = Query(0, ge=0),
     batch_size: int = 1,
-    ep_load_factor: float = Query(1.0, ge=1.0),
-    framework_options: Optional[str] = None,
+    gpu_sku: Optional[str] = None,
+    framework_flags: str = "",
     precision: Optional[str] = None,
-    framework_flags: Optional[str] = Query(None, include_in_schema=False),
     stack: Optional[str] = None,
-    forward: str = Query(STEP_FORWARD),
     media: str = "",
     speculative_window: Optional[str] = Query(None, include_in_schema=False),
 ):
@@ -913,25 +907,6 @@ async def inference_compute_graph(
     `sequence_parallel=true` selects Megatron-SP: the 2 all_reduce per
     block become 2 all_gather + 2 reduce_scatter (norm/residual region
     runs Sharded(S)).
-
-    `gpu_sku` is required: a kernel the framework dispatches only on a
-    device or a compute capability (`when: device` /
-    `min_compute_capability`) is not claimed for a deployment nobody
-    described (`ServingDeployment`), so a card-free request would answer
-    with a graph no card runs — a DeepSeek-V3 decode would draw the naive
-    q-concat chain instead of `mla_q_concat_kv_insert`, and a Kimi-K3
-    decode would draw conv1d + recurrent-KDA + gated norm as three
-    launches instead of `fused_kda_decode`. Every other deployment fact
-    the graph depends on is a parameter here for the same reason: the
-    mesh — `dcp` included, because decode context parallelism splits the
-    KV one rank reads and so the shapes on every attention node —
-    `cp_scheme`, `precision` (the activation dtype a `when:` reads),
-    `framework_options` (the server options set, as JSON: a dispatch reads
-    a flag's value — vLLM's `moe_backend` picks between three MoE kernels)
-    and `ep_load_factor`
-    (ρ = max/mean expert load, which decides how many rows the busiest
-    rank's expert cells run — a language-model step's; an encoder's step
-    is walked at ρ = 1 by the encode evaluation that owns it).
 
     `phase` (prefill / decode) picks the topology the serving stack
     actually runs at that phase. MLA changes its attention form: prefill
@@ -953,38 +928,6 @@ async def inference_compute_graph(
     phase runs it: `batch_size` requests each carrying `media` (JSON, the
     estimate's `media`), no language-model step bound.
 
-    `forward` names WHICH forward of the step this is, because a speculative
-    decode step runs two: the verify forward (`forward=step`, the default —
-    `speculative_draft_tokens` + 1 positions wide) and the draft forward
-    (`forward=draft`), which is one token per sequence through the model's
-    MTP stack, whatever K the step verifies
-    (`SpeculativeDraft.tokens_per_forward`). The draft's own per-op table
-    (`per_op_timing_draft`) prices that forward, so a graph drawn for those
-    rows asks for it here: that walk — its width, the stacks it times and
-    the pipeline stage it runs on — is built by the same
-    `SpeculativeDraft.walk` that priced them, and stated nowhere else.
-    Drawn at the verify width the MTP nodes would carry the verify
-    forward's shapes — `[B, K+1, d_model]` where the rows beside them say
-    `[B, 1, d_model]`. At pp > 1 a draft forward runs on the stage its
-    draft graph is placed on and no other, so that is the stage the answer
-    is of — `stage` names it, whether or not the request did — and a
-    `pp_rank` naming another stage is refused. `forward=draft` IS this route's statement that the
-    step drafts (the estimate body's `speculative_draft`), so it is refused
-    where the estimate refuses to price one: a model that declares no MTP
-    stack, and `speculative_draft_tokens=0`, which is plain autoregressive
-    decode — both by `SpeculativeDraft.refusal`, the one statement of the
-    rule. No phase but decode runs a draft forward.
-
-    What `forward=draft` answers with is THE STEP THAT FORWARD RUNS ON, not
-    that forward's stacks alone: the whole program, walked at the draft's
-    width, exactly as the draft's rows are priced (`capacity` reads the
-    same `SpeculativeDraft.walk`).
-    `forward_stacks` names the stacks the forward actually runs, and it is
-    the only part of a draft answer a reader should price: the backbone
-    blocks in it are drawn at a width no forward of the step runs — the
-    verify forward is K + 1 wide. A reader of one launch (the per-op
-    table's popover, which looks its own node up by `uid`) is unaffected.
-
     A length the sequence world cannot split (a CP prefill of 1 token at
     CP=2) is a 400 whose body carries `reason: "sequence_not_divisible"`
     beside `detail`, with the `extent`, `world` and `degree` involved.
@@ -993,8 +936,6 @@ async def inference_compute_graph(
     (`{"preset": "kv_fp8"}`); absent is as shipped.
     """
     _refuse_retired_window(speculative_window)
-    if framework_flags is not None:
-        raise HTTPException(status_code=422, detail=FRAMEWORK_FLAGS_RETIRED)
     try:
         profile = precision_from_query(precision)
     except ValueError as e:
@@ -1012,17 +953,6 @@ async def inference_compute_graph(
             status_code=400,
             detail="an encode graph names its encoder `stack` (and only an "
                    "encode graph names one)")
-    if forward not in (STEP_FORWARD, SpeculativeDraft.FORWARD):
-        raise HTTPException(
-            status_code=400,
-            detail=f"forward must be {STEP_FORWARD!r} (the phase's own "
-                   f"forward) or {SpeculativeDraft.FORWARD!r} (the "
-                   f"speculative draft's), got {forward!r}")
-    if forward == SpeculativeDraft.FORWARD and phase != "decode":
-        raise HTTPException(
-            status_code=400,
-            detail=f"only a decode step runs a speculative draft forward, "
-                   f"and this is a {phase} graph")
     try:
         media_given = json.loads(media) if media else {}
     except json.JSONDecodeError as e:
@@ -1044,7 +974,6 @@ async def inference_compute_graph(
         ep_moe=ep_moe,
         tp_moe_expert=tp_moe_expert,
         cp=cp,
-        dcp=dcp,
         dp_attention=dp_attention,
         dp_replicas=dp_replicas,
         sequence_parallel=sequence_parallel,
@@ -1057,11 +986,9 @@ async def inference_compute_graph(
         speculative_draft_tokens=speculative_draft_tokens,
         batch_size=batch_size,
         gpu_sku=gpu_sku,
-        ep_load_factor=ep_load_factor,
-        framework_options=framework_options,
+        framework_flags=framework_flags,
         precision=profile,
         stack=stack,
-        forward=forward,
         media=media_given,
     )
 
@@ -1076,7 +1003,6 @@ def _compute_graph(
     ep_moe: int,
     tp_moe_expert: int,
     cp: int,
-    dcp: int,
     dp_attention: int,
     dp_replicas: int,
     sequence_parallel: bool,
@@ -1088,12 +1014,10 @@ def _compute_graph(
     prefix_cached_tokens: int,
     speculative_draft_tokens: int,
     batch_size: int,
-    gpu_sku: str,
-    ep_load_factor: float,
-    framework_options: Optional[str],
+    gpu_sku: Optional[str],
+    framework_flags: str,
     precision: Any,
     stack: Optional[str] = None,
-    forward: str = STEP_FORWARD,
     media: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """The `/inference/compute-graph` answer; runs in a compute worker."""
@@ -1105,26 +1029,13 @@ def _compute_graph(
             detail=f"No framework binding for {framework!r}.",
         )
     # The kernels the framework runs only under conditions (`when:`) are
-    # The card this graph is drawn on, resolved once: a name the sheet does
-    # not carry is the caller's refusal, not a quiet `None`. `get_gpu`
-    # answers an unknown name with `None`, which is the SAME value as "no
-    # card described" — the deployment on which no card-gated kernel is
-    # claimed — so a typo (`H100` for `H100-SXM`) would draw a graph no
-    # card runs rather than fail.
-    try:
-        card = card_from_query(gpu_sku)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
-    # The kernels the framework runs only under conditions (`when:`) are
-    # answered for this deployment: the model's activation dtype under the
-    # profile and the server options set here, the card (its device,
-    # compute capability, peaks) as `analyze`'s `gpu=` below.
-    try:
-        binding = binding.deployed(deployment_from_query(
-            framework_options,
-            ResolvedPrecision(precision, Program.of(resolved)).model_dtype))
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
+    # answered for this deployment: the GPU's device, the model's
+    # activation dtype under the profile, and the server flags turned on.
+    binding = binding.deployed(ServingDeployment.at(
+        gpu_sku=gpu_sku,
+        activation_dtype=ResolvedPrecision(precision, Program.of(resolved)).model_dtype,
+        server_flags={f.strip(): True
+                      for f in framework_flags.split(",") if f.strip()}))
 
     parallel = ParallelConfig.from_dict({
         "pp": pp,
@@ -1133,7 +1044,6 @@ def _compute_graph(
         "ep_moe": ep_moe,
         "tp_moe_expert": tp_moe_expert,
         "cp": cp,
-        "dcp": dcp,
         "dp_attention": dp_attention,
         "dp_replicas": dp_replicas,
         "sequence_parallel": sequence_parallel,
@@ -1150,45 +1060,13 @@ def _compute_graph(
     # The step's axes come from the estimate's phase binding, so the
     # graph and the numbers beside it describe one step.
     s_verify = Speculation(speculative_draft_tokens).s_verify
-    # Which forward of the step this is. What the draft forward's walk is —
-    # its width, its stacks, the stage it runs on — is the draft's own
-    # statement (`SpeculativeDraft.walk`, read below), so this route draws
-    # the walk `per_op_timing_draft` was priced on by asking for it, not by
-    # describing it.
-    draft = None
-    if forward == SpeculativeDraft.FORWARD:
-        # Whether this step drafts at all is one statement
-        # (`SpeculativeDraft.refusal`, which every constructor passes
-        # through), and it reads K too: 0 drafted tokens is plain
-        # autoregressive decode, which runs no draft forward — the estimate
-        # refuses the same request, and a graph drawn for it would be a
-        # picture of a forward no step runs.
-        program = Program.of(resolved)
-        reason = SpeculativeDraft.refusal(
-            program, draft_tokens=speculative_draft_tokens)
-        if reason is not None:
-            raise HTTPException(status_code=400, detail=reason)
-        draft = SpeculativeDraft.of(
-            program, draft_tokens=speculative_draft_tokens)
-    # The pipeline stage the drawn forward runs on, when the draft's walk
-    # names one (`SpeculativeDraft.walk`); None when this is the step's own
-    # forward, which runs on every stage.
-    draft_stage = None
     try:
         if phase == "encode":
             result = analyze(
                 resolved,
                 parallel=parallel,
                 framework_binding=binding,
-                # The card the kernels dispatch on: the binding carries
-                # none.
-                gpu=card,
                 batch_size=max(1, int(batch_size)),
-                # No ρ here: an encode step's routing skew is
-                # `evaluate_encode`'s own (it walks the encoder at ρ = 1),
-                # and `analyze` reads `ep_load_factor` only when it builds
-                # the step itself. Passing it would read as if the request's
-                # ρ were honoured.
                 phase=phase,
                 step_eval=evaluate_encode(
                     resolved, parallel, stack=stack,
@@ -1199,39 +1077,18 @@ def _compute_graph(
                 breakdown=True,
             )
         else:
-            # The step's own forward is built here from the request's
-            # workload; the draft forward is built by the module that
-            # prices it, at its own width over the same cache and batch. ρ
-            # goes to whichever of the two builds the step, and only there:
-            # `analyze` reads it when it builds one itself, so passing it
-            # beside a `step_eval` would read as a second arrival of the
-            # same fact.
-            step = (
-                dict(avg_input_tokens=avg_input_tokens,
-                     avg_output_tokens=avg_output_tokens,
-                     s_prefix_cached=prefix_cached_tokens,
-                     s_verify=s_verify,
-                     ep_load_factor=ep_load_factor)
-                if draft is None else
-                draft.walk(resolved, parallel,
-                           batch=max(1, int(batch_size)),
-                           avg_input_tokens=avg_input_tokens,
-                           avg_output_tokens=avg_output_tokens,
-                           ep_load_factor=ep_load_factor,
-                           precision=precision))
-            draft_stage = step.get("stage")
             result = analyze(
                 resolved,
                 parallel=parallel,
                 framework_binding=binding,
-                # The card the kernels dispatch on: the binding carries
-                # none.
-                gpu=card,
                 batch_size=max(1, int(batch_size)),
+                avg_input_tokens=avg_input_tokens,
+                avg_output_tokens=avg_output_tokens,
+                s_prefix_cached=prefix_cached_tokens,
                 phase=phase,
+                s_verify=s_verify,
                 precision=precision,
                 breakdown=True,
-                **step,
             )
     except IndivisibleSequence as e:
         return JSONResponse(status_code=400, content={
@@ -1258,32 +1115,16 @@ def _compute_graph(
         pre_full_shapes=result.pre_full_shapes,
         kv=KVMarks.of_serving(result),
     )
-    if pp_rank is not None and (pp <= 1 or not (0 <= pp_rank < pp)):
-        raise HTTPException(
-            status_code=400,
-            detail=f"pp_rank requires pp > 1 and 0 <= pp_rank < pp "
-                   f"(pp={pp}, pp_rank={pp_rank})",
-        )
-    # A draft forward runs on ONE stage — the one its draft graph is placed
-    # on, which is the stage the walk was built on
-    # (`SpeculativeDraft.walk`), read from that walk and not worked out
-    # again here. So that is the stage this answer is of, whether or not
-    # the request names a rank; naming another one is a request for a
-    # picture of a stage that runs no draft forward, which is a
-    # contradiction and not something to answer.
-    if (draft_stage is not None and pp_rank is not None
-            and pp_rank != draft_stage):
-        raise HTTPException(
-            status_code=400,
-            detail=f"the speculative draft forward runs on pipeline "
-                   f"stage {draft_stage} (where this model's draft "
-                   f"graph is placed); stage {pp_rank} runs none of it",
-        )
     stage = None
-    at_rank = pp_rank if pp_rank is not None else draft_stage
-    if at_rank is not None:
+    if pp_rank is not None:
+        if pp <= 1 or not (0 <= pp_rank < pp):
+            raise HTTPException(
+                status_code=400,
+                detail=f"pp_rank requires pp > 1 and 0 <= pp_rank < pp "
+                       f"(pp={pp}, pp_rank={pp_rank})",
+            )
         graph = slice_pipeline_fragment(
-            graph, StagePlacement.of(result.analysis).view(at_rank))
+            graph, StagePlacement.of(result.analysis).view(pp_rank))
         stage = graph.pop("stage")
     # Shown per declaration: the derived groups of one fold into one box,
     # themselves unchanged inside it. Last, so the stage slice saw the
@@ -1306,10 +1147,6 @@ def _compute_graph(
         },
         "phase": phase,
         "stack": stack,
-        # Which forward of the step was drawn, and — when it is the draft's —
-        # the stacks that forward runs.
-        "forward": forward,
-        "forward_stacks": list(draft.stacks) if draft is not None else None,
         "stage": stage,
         "graph": graph,
     }

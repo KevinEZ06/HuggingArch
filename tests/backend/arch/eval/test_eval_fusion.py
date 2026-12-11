@@ -27,7 +27,6 @@ from typing import Any, Optional, Tuple, ClassVar
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.arch.eval.domain import Answers
 from backend.arch.eval.fusion import (
     BoundaryView, Framework, FusedNode, Fusion, materialize_tree,
     rebase_analysis, union_consts)
@@ -36,10 +35,8 @@ from backend.arch.eval.transforms import DECODE, Deployment
 from backend.arch.eval import traffic
 from backend.arch.eval import dim as dim_mod
 from tests.snapshots import shared_program, shared_walk
-from backend.inference.framework_bindings import (
-    CardEnvironment, ServingDeployment, get_binding)
+from backend.inference.framework_bindings import ServingDeployment, get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
-from backend.inference.gpu_specs import get_gpu
 
 MODELS = ["meta-llama__Llama-3.2-1B", "deepseek-ai__DeepSeek-V3",
           "Qwen__Qwen3-30B-A3B", "moonshotai__Kimi-K3"]
@@ -49,13 +46,7 @@ def _framework(name: str) -> Framework:
     binding = get_binding(name)
     if binding is None:
         raise KeyError(f"no framework binding for {name}")
-    return Framework.of(binding, FUSION_SCHEMES, _card(None))
-
-
-def _card(sku: Optional[str]) -> CardEnvironment:
-    """The card a build runs on, named beside the binding; the unknown card
-    for none."""
-    return CardEnvironment.of(get_gpu(sku) if sku else None)
+    return Framework.of(binding, FUSION_SCHEMES)
 
 
 def _only(framework: Framework, *schemes: str) -> Framework:
@@ -66,7 +57,7 @@ def _only(framework: Framework, *schemes: str) -> Framework:
     kept = tuple(f for f in framework.fusions if f.scheme_name in schemes)
     if {f.scheme_name for f in kept} != set(schemes):
         raise KeyError(f"{framework.name} binds none of {schemes}")
-    return Framework(framework.name, kept, card=framework.card)
+    return Framework(framework.name, kept)
 
 
 def _program(name: str) -> Program:
@@ -386,8 +377,8 @@ def _gemma_tail_ops(moe: bool) -> dict:
     analysis = shared_walk(Deployment(Program.of(resolved)).at(input_tokens=4))
     fused, _ = Framework.of(
         get_binding("sglang").deployed(ServingDeployment.at(
-            activation_dtype="BF16")),
-        FUSION_SCHEMES, _card("H100-SXM")).rewrite(analysis.program, analysis)
+            gpu_sku="H100-SXM", activation_dtype="BF16")),
+        FUSION_SCHEMES).rewrite(analysis.program, analysis)
     return {n.op: sorted(analysis.program.by_uid(u).name for u in n.origins)
             for n in fused.nodes()
             if isinstance(n, FusedNode) and n.op.startswith("gemma_")}
@@ -422,7 +413,7 @@ class TestDispatchConditionReadsTheWalk(unittest.TestCase):
         by_name = {n.name: n for n in analysis.program.walked_nodes()}
         bound = {"norm": by_name["q_norm"], "rope": by_name["q_rope"]}
         return GraphCondition(head_dim=(8,), rotation_covers_head=True
-                              ).admits_match(bound, analysis).holds
+                              ).admits_match(bound, analysis)
 
     def test_a_norm_written_as_a_dims_mapping_is_covered(self):
         self.assertTrue(self._admitted("dim: d_head", "d_head"))
@@ -499,9 +490,9 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         self.assertNotIn("fused_qk_norm_rope", sglang)
         flagged = Framework.of(get_binding("sglang").deployed(
             ServingDeployment.at(
-                activation_dtype="BF16",
+                gpu_sku="H100-SXM", activation_dtype="BF16",
                 server_flags={"enable_fused_qk_norm_rope": True})),
-            FUSION_SCHEMES, _card("H100-SXM"))
+            FUSION_SCHEMES)
         self.assertIn("fused_qk_norm_rope",
                       {f.scheme_name for f in flagged.fusions} - vllm)
 
@@ -511,13 +502,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         norms + rotates q, the latent KV row and each pooled compressor entry
         in a launch apiece, and never rotates q and k together."""
         analysis = _walked("deepseek-ai__DeepSeek-V4-Flash")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fused_ops(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op for n in fused.nodes() if not n.children}
 
         vllm, sglang = fused_ops("vllm"), fused_ops("sglang")
@@ -540,15 +531,15 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         key concat joins a different tensor and stays a copy, and in the
         absorbed decode form the query's concat does too. A whole-head
         rotation (Llama) is untouched."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def launches(name, framework, phase=None):
             d = Deployment(_program(name)).at(input_tokens=128)
             analysis = shared_walk(d.during(DECODE, cache_len=4096) if phase else d)
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {node.op: sorted(analysis.program.by_uid(u).op
                                     for u in node.origins)
                     for node in fused.nodes()
@@ -574,13 +565,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         launches; no fused node may hold both rotations there. vLLM's wider
         q + KV rope launch may."""
         analysis = _walked("deepseek-ai__DeepSeek-V4.1-Flash")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def pairs(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return [n for n in fused.nodes() if isinstance(n, FusedNode)
                     and sum(analysis.program.by_uid(u).op == "rope_emb"
                             for u in n.origins) >= 2]
@@ -597,9 +588,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                     .during(DECODE, cache_len=4096)))
         fused, rewrite = Framework.of(
             get_binding("vllm").deployed(ServingDeployment.at(
-                activation_dtype="BF16")),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+                gpu_sku="H100-SXM", activation_dtype="BF16")),
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         self.assertIn("fused_qk_rope_partial", {n.op for n in fused.nodes()})
 
         def cache_reads(walk):
@@ -631,13 +621,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
 
         unfused = dspark_cache_reads(analysis)
         self.assertEqual(unfused, 2 * 2458368)
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for name in ("vllm", "sglang"):
             with self.subTest(framework=name):
                 fused, rewrite = Framework.of(
                     get_binding(name).deployed(deployment),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 rebased = rebase_analysis(analysis, fused, rewrite)
                 self.assertEqual(cache.context_span_gaps(rebased), ())
                 self.assertEqual(dspark_cache_reads(rebased), 2458368)
@@ -647,14 +637,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         head-weight scaling is one launch in vLLM and sglang for DeepSeek-V4;
         V4.1 has no Hadamard and its split sglang kernel runs only in SM100+
         decode."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def indexer_origins(model, framework, op):
             analysis = _walked(model)
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return sorted(analysis.program.by_uid(u).name
                           for n in fused.nodes()
                           if n.op == op
@@ -685,14 +675,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         kernel.py:605-713, wrappers :814/:852). DeepSeek's flat chain — the same sum over every
         indexer head at once, no grouping views — matches the same plan with
         exactly the four nodes it always did."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def indexer(model, framework):
             analysis = _walked(model)
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             nodes = [n for n in fused.nodes()
                      if isinstance(n, FusedNode) and n.op == "indexer_logits"]
             origins = [sorted(analysis.program.by_uid(u).name
@@ -726,14 +716,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         never fuses an a-norm pair. The MTP block's `enorm` / `hnorm` each feed the
         whole layer after them — q and k alike — so neither is the query's
         side, and they are not taken for a q/kv pair."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fused(model, framework):
             analysis = _walked(model)
             program, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return [sorted(analysis.program.by_uid(u).name for u in n.origins)
                     for n in program.nodes() if n.op == "fused_q_kv_rmsnorm"]
 
@@ -750,7 +740,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         has the same per-head pair in front of the same rotation but norms
         q and k with two plain RMSNorm calls, so the class, not the
         pattern, decides."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def pairs(model, phase):
             base = Deployment(_program(model)).at(input_tokens=128)
@@ -758,7 +749,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                                if phase else base)
             program, _ = Framework.of(
                 get_binding("sglang").deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             return [sorted(walk.program.by_uid(u).name for u in n.origins)
                     for n in program.nodes() if n.op == "fused_q_kv_rmsnorm"]
 
@@ -775,10 +766,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         q and k are never rotated as a pair on their own. The indexer key
         is `indexer_k_norm_rope_store`, one launch too."""
         analysis = _walked("deepseek-ai__DeepSeek-V4.1-Flash")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, _ = Framework.of(get_binding("vllm").deployed(deployment),
-                                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                                    analysis.program, analysis)
+                                FUSION_SCHEMES).rewrite(analysis.program,
+                                                        analysis)
         ops = [n.op for n in fused.nodes() if not n.children]
         self.assertIn("fused_qnorm_rope_kv_insert_no_q_norm", ops)
         # The indexer key, on the layers that own one: norm + rope + store.
@@ -792,12 +784,12 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         signed-sqrt sigmoid gate, the gated add) is one Triton launch in
         vLLM and sglang alike; the lookup and `wkv` stay their own."""
         analysis = _walked("deepseek-ai__DeepSeek-V4.1-Flash")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for framework in ("vllm", "sglang"):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             gates = [n for n in fused.nodes() if n.op == "fused_engram_gate"]
             self.assertTrue(gates, framework)
             for node in gates:
@@ -815,13 +807,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         both also keeps the 3-node pre-mix GEMM plan off the exit's
         same-shaped first three leaves."""
         analysis = _walked("deepseek-ai__DeepSeek-V4-Flash")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def heads(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return [n for n in fused.nodes() if n.op == "fused_hc_head"]
 
 
@@ -843,7 +835,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         reach the same kernel. sglang binds neither."""
         program = _program("deepseek-ai__DeepSeek-V4.1-Flash")
         prefill = Deployment(program).at(input_tokens=128)
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for analysis, pool in (
                 (shared_walk(prefill), "fused_save_compress_norm"),
                 (shared_walk(prefill.during(DECODE, cache_len=4096)),
@@ -851,8 +844,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             for framework, expected in (("vllm", True), ("sglang", False)):
                 fused, _ = Framework.of(
                     get_binding(framework).deployed(deployment),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 ops = {n.op for n in fused.nodes() if not n.children}
                 self.assertEqual({pool, "fused_compress_rope_store"} <= ops,
                                  expected, (framework, pool))
@@ -864,14 +856,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         not a rope pair there. sglang rotates them together and norms
         separately. GLM-5.2's shared-indexer layers take the indexer-free
         form."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         analysis = _walked("zai-org__GLM-5.2")
 
         def ops(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op for n in fused.nodes() if not n.children}
 
         vllm, sglang = ops("vllm"), ops("sglang")
@@ -886,14 +878,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         """enorm + hnorm + concat is one launch in sglang's DeepSeek NextN
         draft (DeepSeek-V3 included) and in vLLM's V3.2 / GLM-5 MTP; vLLM's
         DeepSeek-V3 MTP runs the two norms and the cat apart."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fused(model, framework):
             analysis = _walked(model)
             program, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return any(n.op == "fused_eh_norm" for n in program.nodes())
 
         self.assertTrue(fused("zai-org__GLM-5", "vllm"))
@@ -921,8 +913,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         def count(walk, sku):
             fused = rewrite_serving_graph(
                 walk, framework_binding=get_binding("vllm").deployed(
-                    ServingDeployment.at(activation_dtype="BF16")),
-                answers=Answers(_card(sku))).program
+                    ServingDeployment.at(gpu_sku=sku,
+                                         activation_dtype="BF16"))).program
             ops = [n.op for n in fused.nodes() if not n.children]
             return (ops.count("fused_q_kv_rmsnorm"),
                     ops.count("fused_q_kv_rmsnorm_quant"))
@@ -948,8 +940,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         def fused(sku):
             out, _ = Framework.of(
                 get_binding("vllm").deployed(ServingDeployment.at(
-                    activation_dtype="BF16")),
-                FUSION_SCHEMES, _card(sku)).rewrite(analysis.program, analysis)
+                    gpu_sku=sku, activation_dtype="BF16")),
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return [(n.op, sorted(analysis.program.by_uid(u).name
                                   for u in n.origins))
                     for n in out.nodes() if isinstance(n, FusedNode)]
@@ -981,8 +973,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         def fused(walk, sku):
             out, _ = Framework.of(
                 get_binding("sglang").deployed(ServingDeployment.at(
-                    activation_dtype="BF16")),
-                FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                    gpu_sku=sku, activation_dtype="BF16")),
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             return any(n.op == "fused_indexer_q_rope_quant_split"
                        for n in out.nodes())
 
@@ -1009,8 +1001,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         def norms(framework, sku):
             out, _ = Framework.of(
                 get_binding(framework).deployed(ServingDeployment.at(
-                    activation_dtype="BF16")),
-                FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                    gpu_sku=sku, activation_dtype="BF16")),
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             return sorted(walk.program.by_uid(u).name
                           for n in out.nodes() if n.op == "fused_norm_rope"
                           for u in n.origins
@@ -1025,8 +1017,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         `framework`, each as the sorted names of the nodes it absorbed."""
         out, _ = Framework.of(
             get_binding(framework).deployed(ServingDeployment.at(
-                activation_dtype="BF16")),
-            FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                gpu_sku=sku, activation_dtype="BF16")),
+            FUSION_SCHEMES).rewrite(walk.program, walk)
         return sorted(tuple(sorted(walk.program.by_uid(u).name
                                    for u in n.origins))
                       for n in out.nodes()
@@ -1064,7 +1056,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         interleaved (`n_indexer_rope_interleave`, bound from
         `indexer_rope_interleave`): GLM-5 yes in both phases, DeepSeek-V3.2
         (NeoX) no. vLLM's binding does not ask it."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         plans = {"fused_indexer_q_rope_first_quant",
                  "fused_indexer_k_norm_rope_store"}
         for stem, fused in (("zai-org__GLM-5", True),
@@ -1075,8 +1068,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                 def ops(framework):
                     out, _ = Framework.of(
                         get_binding(framework).deployed(deployment),
-                        FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                            walk.program, walk)
+                        FUSION_SCHEMES).rewrite(walk.program, walk)
                     return {n.op: sorted(walk.program.by_uid(u).name
                                          for u in n.origins)
                             for n in out.nodes() if n.op in plans}
@@ -1129,13 +1121,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         program = _program("deepseek-ai__DeepSeek-V4.1-Flash")
         analysis = shared_walk(Deployment(program).at(input_tokens=128)
                                .during(DECODE, cache_len=4096))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="B200",
+                                          activation_dtype="BF16")
         from backend.inference.serving import rewrite_serving_graph
         # The serving graph: only it has the casts grafted.
         fused = rewrite_serving_graph(
             analysis, framework_binding=get_binding("deepinfer").deployed(
-                deployment),
-            answers=Answers(_card("B200"))).program
+                deployment)).program
         self.assertTrue([n for n in fused.nodes()
                          if n.op == "mhc_mega_post_pre"])
 
@@ -1149,14 +1141,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         from backend.inference.serving import rewrite_serving_graph
         program = _program("zai-org__GLM-5.3-Flash")
         prefill = Deployment(program).at(input_tokens=128)
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for analysis in (shared_walk(prefill),
                          shared_walk(prefill.during(DECODE, cache_len=4096))):
             for framework in ("vllm", "sglang"):
                 serving = rewrite_serving_graph(
                     analysis, framework_binding=get_binding(
-                        framework).deployed(deployment),
-                    answers=Answers(_card("H100-SXM")))
+                        framework).deployed(deployment))
                 pools = [n for n in serving.program.nodes()
                          if n.op == "fused_kpool_compress_store"]
                 self.assertTrue(pools, framework)
@@ -1174,13 +1166,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         vLLM folds the SiLU into both; sglang's causal-conv kernel takes no
         dilation, so its PLE conv and SiLU stay two launches."""
         analysis = _walked("Qwen__Qwen3.8-Flash-Next")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fused_convs(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return sorted(analysis.node_dims[analysis.program.by_uid(uid)]
                           ["dilation"]
                           for node in fused.nodes()
@@ -1201,11 +1193,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         analysis = (shared_walk(Deployment(_program("deepseek-ai__DeepSeek-V4-Flash"))
                     .at(batch=2, input_tokens=4096)
                     .during(DECODE, cache_len=4096)))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, rewrite = _only(Framework.of(
             get_binding("vllm").deployed(deployment),
-            FUSION_SCHEMES, _card("H100-SXM")),
-            "fused_overlap_compress_norm_rope_store").rewrite(
+            FUSION_SCHEMES), "fused_overlap_compress_norm_rope_store").rewrite(
                 analysis.program, analysis)
         self.assertIn("fused_overlap_compress_norm_rope_store",
                       {n.op for n in fused.nodes()})
@@ -1225,15 +1217,15 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         and vLLM runs the split, both l2norms and the gates as one
         (`fused_gdn_post_conv_prep`)."""
         base = Deployment(_program("Qwen__Qwen3.8-27B")).at(input_tokens=128)
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         new = {"fused_recurrent_gated_delta_rule", "fused_gdn_gating",
                "fused_gdn_post_conv_prep"}
 
         def fired(framework, analysis):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op for n in fused.nodes()} & new
 
         prefill = shared_walk(base)
@@ -1254,10 +1246,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
 
         walk = shared_walk(Deployment(_program("Qwen__Qwen3.8-27B")).at(
             batch=1, input_tokens=4096))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, rewrite = Framework.of(
             get_binding("sglang").deployed(deployment),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+            FUSION_SCHEMES).rewrite(walk.program, walk)
         rebased = rebase_analysis(walk, fused, rewrite)
         leaves = traffic.derive(rebased).leaves().values
         gates = [n for n in fused.nodes() if n.op == "fused_gdn_gating"]
@@ -1291,10 +1284,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         and both gates from the launch's ports."""
         walk = shared_walk(Deployment(_program("Qwen__Qwen3.8-27B")).at(
             batch=1, input_tokens=4096))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, rewrite = Framework.of(
             get_binding("vllm").deployed(deployment),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+            FUSION_SCHEMES).rewrite(walk.program, walk)
         leaves = traffic.derive(rebase_analysis(walk, fused, rewrite)
                                 ).leaves().values
         (prep,) = [n for n in fused.nodes()
@@ -1328,16 +1322,16 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         walk = (shared_walk(Deployment(_program("Qwen__Qwen3.8-27B"))
                 .at(batch=2, input_tokens=4096)
                 .during(DECODE, cache_len=4096)))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         binding = get_binding("sglang").deployed(deployment)
         without = replace(binding, op_implementations=tuple(
             (op, impl) for op, impl in binding.op_implementations
             if op != "fused_gdn_gating"))
 
         def totals(b):
-            fused, rewrite = Framework.of(
-                b, FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    walk.program, walk)
+            fused, rewrite = Framework.of(b, FUSION_SCHEMES).rewrite(
+                walk.program, walk)
             leaves = traffic.derive(rebase_analysis(walk, fused, rewrite)
                                     ).leaves().values.values()
             return (sum(int(t.act_reads + t.act_writes) for t in leaves),
@@ -1352,11 +1346,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         analysis = (shared_walk(Deployment(_program("Qwen__Qwen3.8-27B"))
                     .at(batch=2, input_tokens=4096)
                     .during(DECODE, cache_len=4096)))
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, rewrite = Framework.of(
             get_binding("vllm").deployed(deployment),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         self.assertIn("fused_recurrent_gated_delta_rule",
                       {n.op for n in fused.nodes()})
 
@@ -1382,13 +1376,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         only for one group and goes native here. Neither framework's
         `rmsnorm_gated` (norm first) matches it."""
         analysis = _walked("nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fired(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op for n in fused.nodes()} & {
                 "mamba2_rmsnorm_gated", "rmsnorm_gated"}
 
@@ -1408,7 +1402,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             _program("nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
             config=ParallelConfig(tp_attention=8)).at(input_tokens=16)))
         self.assertEqual(analysis.rule.world_degree("tp_attention"), 8)
-        condition = {op: c for op, c, _x, _card in get_binding("sglang").dispatched()}[
+        condition = {op: c for op, c, _x in get_binding("sglang").dispatched()}[
             "mamba2_rmsnorm_gated"]
         self.assertEqual(condition.world_local,
                          ("tp_attention", "n_ssm_groups", ()))
@@ -1431,14 +1425,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                                  (16, False)):
             walk = type("Walk", (), {"node_dims": analysis.node_dims,
                                      "rule": Degree(degree)})()
-            self.assertEqual(condition.admits_match(bound, walk).holds, admitted,
+            self.assertEqual(condition.admits_match(bound, walk), admitted,
                              degree)
         # A match none of whose nodes binds the dim answers no.
         walk = type("Walk", (), {"node_dims": analysis.node_dims,
                                  "rule": Degree(1)})()
         self.assertFalse(GraphCondition(
             world_local=("tp_attention", "n_lin_v_heads", ())
-        ).admits_match(bound, walk).holds)
+        ).admits_match(bound, walk))
     def test_an_ungrouped_router_is_one_launch(self):
         """The ungrouped top-K routers end where each kernel ends: Hy3's
         sigmoid router with its routed scale, MiniMax-M2.7's without one
@@ -1447,14 +1441,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         routed scale left a launch of its own, and DeepSeek-V4's sqrt-softplus
         and hash routers. Hy4 keeps its degenerate group nodes and the
         grouped kernel."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def routers(name, framework):
             analysis = _walked(name)
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {(node.op, tuple(sorted(analysis.program.by_uid(u).op
                                            for u in node.origins)))
                     for node in fused.nodes()
@@ -1493,7 +1487,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         phases, so score, softmax and apply are one `flash_dsa_sink` launch.
         sglang (v0.5.22) does the same: Hy4's attention forces the sparse
         flashmla path with the sink in both phases, never dense MHA."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         attention = {"dsa_attention_score", "dsa_softmax",
                      "dsa_attention_apply"}
         for phase in (None, DECODE):
@@ -1505,8 +1500,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             def ops(framework):
                 fused, _ = Framework.of(
                     get_binding(framework).deployed(deployment),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 return {n.op for n in fused.nodes()}
 
             for framework in ("vllm", "sglang"):
@@ -1519,7 +1513,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         post-FFN norm, the residual add and the layer scalar into another,
         and soft-caps the logits in place; vLLM runs each step on its own.
         Gemma-2 shares only the soft-cap."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         mine = {"gemma_qkv_rmsnorm", "gemma_rmsnorm_residual_scalar",
                 "softcap_logits"}
 
@@ -1527,8 +1522,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             analysis = _walked(name)
             out, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op: sorted(analysis.program.by_uid(u).op
                                  for u in n.origins)
                     for n in out.nodes()
@@ -1565,12 +1559,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         takes the gate, beta and both l2 norms as kernel arguments — while
         sglang's chunk path launches the gate apart, so only vLLM claims
         GLM's prefill. The recurrent state read stays on the launch."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def rewrite(framework, analysis):
             return Framework.of(get_binding(framework).deployed(deployment),
-                                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                                    analysis.program, analysis)
+                                FUSION_SCHEMES).rewrite(analysis.program,
+                                                        analysis)
 
         def fired(framework, analysis):
             fused, _ = rewrite(framework, analysis)
@@ -1601,9 +1596,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                .during(DECODE, cache_len=4096)))
         fused, rw = _only(Framework.of(
             get_binding("sglang").deployed(ServingDeployment.at(
-                activation_dtype="BF16")),
-            FUSION_SCHEMES, _card("H100-SXM")),
-            "fused_recurrent_kda").rewrite(glm.program, glm)
+                gpu_sku="H100-SXM", activation_dtype="BF16")),
+            FUSION_SCHEMES), "fused_recurrent_kda").rewrite(glm.program, glm)
         self.assertIn("fused_recurrent_kda", {n.op for n in fused.nodes()})
         self.assertEqual(cache_reads(rebase_analysis(glm, fused, rw)),
                          cache_reads(glm))
@@ -1637,13 +1631,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         the recurrence launch, so this gate-only plan binds nothing there
         (Kimi-K3's prefill is the per-channel span instead); decode is the
         decode plans' in both frameworks."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fired(framework, analysis):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return any(n.op == "fused_kda_gate" for n in fused.nodes())
 
         for model in ("moonshotai__Kimi-K3", "zai-org__GLM-5.3-Flash"):
@@ -1684,13 +1678,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         """The launch writes the (chunk-cumsummed) gate and beta as float32,
         each on a named port (`output_dtype: {output, beta_out}`): traffic
         bills both writes at 4 bytes and the recurrence reads both at 4."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for model in ("moonshotai__Kimi-K3", "zai-org__GLM-5.3-Flash"):
             walk = shared_walk(Deployment(_program(model)).at(
                 batch=1, input_tokens=4096))
             fused, rewrite = Framework.of(
                 get_binding("sglang").deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             leaves = traffic.derive(rebase_analysis(walk, fused, rewrite)
                                     ).leaves().values
             gates = [n for n in fused.nodes() if n.op == "fused_kda_gate"]
@@ -1721,10 +1716,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             for sku, dtype, expected in (("H100-SXM", "BF16", True),
                                          ("H100-SXM", "FP32", False),
                                          (None, "BF16", any_platform)):
-                deployment = ServingDeployment.at(activation_dtype=dtype)
+                deployment = ServingDeployment.at(gpu_sku=sku,
+                                                  activation_dtype=dtype)
                 fused, _ = Framework.of(
                     get_binding("vllm").deployed(deployment),
-                    FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                    FUSION_SCHEMES).rewrite(walk.program, walk)
                 self.assertEqual(any(n.op == op for n in fused.nodes()),
                                  expected, (model, sku, dtype))
 
@@ -1741,8 +1737,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         for framework, expected in (("vllm", False), ("sglang", True)):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(ServingDeployment.at(
-                    activation_dtype="FP32")),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+                    gpu_sku="H100-SXM", activation_dtype="FP32")),
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             ops = {n.op for n in fused.nodes()}
             for launch in ("ihc_pre_mix", "ihc_pre_gate_reduce"):
                 self.assertEqual(launch in ops, expected,
@@ -1750,8 +1746,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             # Both fuse at BF16: the asymmetry is the dtype key, not the bind.
             fused_bf16, _ = Framework.of(
                 get_binding(framework).deployed(ServingDeployment.at(
-                    activation_dtype="BF16")),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(walk.program, walk)
+                    gpu_sku="H100-SXM", activation_dtype="BF16")),
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             ops_bf16 = {n.op for n in fused_bf16.nodes()}
             for launch in ("ihc_pre_mix", "ihc_pre_gate_reduce"):
                 self.assertIn(launch, ops_bf16, (framework, launch, "BF16"))
@@ -1762,13 +1758,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         sglang also runs the attention output gate x * sigmoid(g) as one,
         while vLLM runs it as two eager ops."""
         analysis = _walked("tencent__Hy4-preview")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
 
         def fired(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return sorted(analysis.program.by_uid(n.sink).name
                           for n in fused.nodes()
                           if n.op in ("ihc_post", "sigmoid_gate_mul"))
@@ -1785,14 +1781,14 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         binds none of them in prefill — its only Qwen4Exp hc launch at a
         vLLM boundary is the decode write (the next test)."""
         analysis = _walked("Qwen__Qwen3.8-Flash-Next")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         new = {"hc_silu", "hc_gate_mix", "hc_combine_norm", "ple_gate"}
 
         def fired(framework):
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return {n.op for n in fused.nodes()} & new
 
         self.assertEqual(fired("vllm"), new)
@@ -1811,10 +1807,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         new = {"hc_silu", "hc_gate_mix", "hc_combine_norm"}
 
         def fired(framework, sku):
-            deployment = ServingDeployment.at(activation_dtype="BF16")
+            deployment = ServingDeployment.at(gpu_sku=sku,
+                                              activation_dtype="BF16")
             fused, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             return {n.op for n in fused.nodes()} & new
 
         self.assertEqual(fired("vllm", "H100-SXM"), new)
@@ -1830,11 +1827,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         from backend.arch.eval.fusion import materialize_tree
 
         analysis = _walked("Qwen__Qwen3.8-Flash-Next")
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         fused, rewrite = Framework.of(
             get_binding("vllm").deployed(deployment),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         tree = materialize_tree(analysis.program, fused, rewrite)
         self.assertTrue(tree.fused_layers)
         post = Program(resolved=analysis.program.resolved, ir=tree,
@@ -1860,10 +1857,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                                      ("B200", "prefill", False),
                                      ("H100-SXM", "decode", False)):
             walk = walks[phase]
-            deployment = ServingDeployment.at(activation_dtype="BF16")
+            deployment = ServingDeployment.at(gpu_sku=sku,
+                                              activation_dtype="BF16")
             fused, _ = Framework.of(
                 get_binding("sglang").deployed(deployment),
-                FUSION_SCHEMES, _card(sku)).rewrite(walk.program, walk)
+                FUSION_SCHEMES).rewrite(walk.program, walk)
             self.assertEqual(
                 any(n.op == "fused_indexer_q_rope_quant_split"
                     for n in fused.nodes()), expected, (sku, phase))
@@ -1879,7 +1877,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         is prefill-only (see the key-pool test). The key pool carries the
         ring's state: a decode step reads the same cache bytes fused or
         not."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         for phase in (None, DECODE):
             d = Deployment(_program("Qwen__Qwen3.8-Flash-Next")).at(
                 batch=2, input_tokens=4096)
@@ -1889,8 +1888,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             def fused(framework):
                 out, rewrite = Framework.of(
                     get_binding(framework).deployed(deployment),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 return out, rewrite, {
                     n.op: sorted(analysis.program.by_uid(u).name
                                  for u in n.origins)
@@ -1940,7 +1938,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         `feeds: q` is what keeps the query plan off the key chain's own
         norm -> rope -> re-join once the wider key plan is not there to take
         it first."""
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         d = Deployment(_program("Qwen__Qwen3.8-Flash-Next")).at(
             batch=2, input_tokens=4096)
         for phase in (None, DECODE):
@@ -1950,8 +1949,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             def spans(framework):
                 out, _ = Framework.of(
                     get_binding(framework).deployed(deployment),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 return {n.op: sorted(analysis.program.by_uid(u).name
                                      for u in n.origins)
                         for n in out.nodes()
@@ -1987,10 +1985,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                     shared_walk(base.during(DECODE, cache_len=4096)))
 
         def fired(framework, analysis, sku="H100-SXM"):
-            deployment = ServingDeployment.at(activation_dtype="BF16")
+            deployment = ServingDeployment.at(gpu_sku=sku,
+                                              activation_dtype="BF16")
             fused, rewrite = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card(sku)).rewrite(analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             return ({n.op for n in fused.nodes()}
                     & {"fused_kda_decode", "fused_recurrent_kda_per_channel"},
                     fused, rewrite)
@@ -2019,9 +2018,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
 
         fused, rewrite = _only(Framework.of(
             get_binding("vllm").deployed(ServingDeployment.at(
-                activation_dtype="BF16")),
-            FUSION_SCHEMES, _card("H100-SXM")),
-            "fused_kda_decode").rewrite(tp1.program, tp1)
+                gpu_sku="H100-SXM", activation_dtype="BF16")),
+            FUSION_SCHEMES), "fused_kda_decode").rewrite(tp1.program, tp1)
         self.assertIn("fused_kda_decode", {n.op for n in fused.nodes()})
         rebased = rebase_analysis(tp1, fused, rewrite)
         self.assertGreater(cache_reads(tp1), 0)
@@ -2052,11 +2050,11 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                     shared_walk(base.during(DECODE, cache_len=4096)))
 
         def fused(framework, analysis):
-            deployment = ServingDeployment.at(activation_dtype="BF16")
+            deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                              activation_dtype="BF16")
             program, _ = Framework.of(
                 get_binding(framework).deployed(deployment),
-                FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                    analysis.program, analysis)
+                FUSION_SCHEMES).rewrite(analysis.program, analysis)
             out: dict = {}
             for n in program.nodes():
                 if isinstance(n, FusedNode):
@@ -2135,10 +2133,10 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         intermediate divisors repeat the same graph vocabulary."""
         from backend.arch.layout.parallel_config import ParallelConfig
 
-        deployment = ServingDeployment.at(activation_dtype="BF16")
+        deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                          activation_dtype="BF16")
         framework = _only(Framework.of(
-            get_binding("vllm").deployed(deployment), FUSION_SCHEMES,
-            _card("H100-SXM")),
+            get_binding("vllm").deployed(deployment), FUSION_SCHEMES),
             "merged_column_parallel_linear_wide")
         unfused = []
         for tp in (1, 8, 96):
@@ -2167,7 +2165,7 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
             config=ParallelConfig(tp_attention=32)).at(
             batch=1, input_tokens=128).during(DECODE, cache_len=4096))
         vllm = Framework.of(get_binding("vllm").deployed(ServingDeployment.at(
-            activation_dtype="BF16")), FUSION_SCHEMES, _card("H100-SXM"))
+            gpu_sku="H100-SXM", activation_dtype="BF16")), FUSION_SCHEMES)
 
         def leaves(*schemes):
             fused, rewrite = _only(vllm, *schemes).rewrite(walk.program, walk)
@@ -2214,13 +2212,13 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
                                  (5, False)):
             stub = type("Walk", (), {"node_dims": walk.node_dims,
                                      "rule": Degree(degree)})()
-            self.assertEqual(local.admits_match(bound, stub).holds, admitted,
+            self.assertEqual(local.admits_match(bound, stub), admitted,
                              degree)
 
         plain = GraphCondition(dims=(("n_verify", (1,)),))
         verify = GraphCondition(dims=(("n_verify", (2, 3, 4)),))
-        self.assertTrue(plain.admits_match(bound, walk).holds)
-        self.assertFalse(verify.admits_match(bound, walk).holds)
+        self.assertTrue(plain.admits_match(bound, walk))
+        self.assertFalse(verify.admits_match(bound, walk))
 
         speculating = (shared_walk(Deployment(_program("moonshotai__Kimi-K3"))
                        .at(batch=1, input_tokens=16, s_verify=3)
@@ -2228,8 +2226,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         spec_bound = {"rule": {n.name: n for n
                                in speculating.program.walked_nodes()
                                }["delta_rule"]}
-        self.assertFalse(plain.admits_match(spec_bound, speculating).holds)
-        self.assertTrue(verify.admits_match(spec_bound, speculating).holds)
+        self.assertFalse(plain.admits_match(spec_bound, speculating))
+        self.assertTrue(verify.admits_match(spec_bound, speculating))
 
         symbolic = (shared_walk(Deployment(_program("moonshotai__Kimi-K3"))
                     .at(batch=1, input_tokens=16,
@@ -2239,48 +2237,8 @@ class TestFrameworkDecidesWhichSchemesExist(unittest.TestCase):
         sym_bound = {"rule": {n.name: n for n
                               in symbolic.program.walked_nodes()
                               }["delta_rule"]}
-        self.assertFalse(plain.admits_match(sym_bound, symbolic).holds)
-        self.assertFalse(verify.admits_match(sym_bound, symbolic).holds)
-        # Not decided at any point of the walk: each match states the
-        # decision it took (false), and the walk's domain leaves out exactly
-        # the widths the entry lists (`WalkDomain`).
-        from backend.arch.eval.domain import Dependency, WalkDomain
-        [taken] = plain.admits_match(sym_bound, symbolic).dependencies
-        self.assertEqual(taken, Dependency("Eq(s_verify, 1)", False))
-        domain = WalkDomain.of([taken])
-        self.assertFalse(domain.admits({"s_verify": 1}))
-        self.assertTrue(domain.admits({"s_verify": 4}))
-        [taken] = verify.admits_match(sym_bound, symbolic).dependencies
-        domain = WalkDomain.of([taken])
-        self.assertFalse(domain.admits({"s_verify": 4}))
-        self.assertTrue(domain.admits({"s_verify": 5}))
-        self.assertEqual(WalkDomain.from_json(domain.to_json()), domain)
-        with self.assertRaises(ValueError):
-            domain.admits({})           # a width the environment does not bind
-        # Two extents of one match are one decision, their conjunction: a
-        # walk whose batch is a law too takes it otherwise only where both
-        # lie in their values.
-        from backend.arch.eval.transforms import Workload
-        counts = Workload.symbols()
-        both_walk = (shared_walk(Deployment(_program("moonshotai__Kimi-K3"))
-                     .at(batch=counts["batch"], input_tokens=16,
-                         s_verify=counts["s_verify"])
-                     .during(DECODE, cache_len=64)))
-        both_bound = {"rule": {n.name: n for n
-                               in both_walk.program.walked_nodes()
-                               }["delta_rule"]}
-        both = GraphCondition(dims=(("n_verify", (1,)), ("B", (1,))))
-        [taken] = both.admits_match(both_bound, both_walk).dependencies
-        self.assertEqual(taken.variables(), {"B", "s_verify"})
-        domain = WalkDomain.of([taken])
-        self.assertFalse(domain.admits({"B": 1, "s_verify": 1}))
-        self.assertTrue(domain.admits({"B": 1, "s_verify": 2}))
-        self.assertTrue(domain.admits({"B": 8, "s_verify": 1}))
-        # A decided answer depends on nothing.
-        self.assertEqual(plain.admits_match(bound, walk).dependencies,
-                         frozenset())
-        with self.assertRaises(TypeError):
-            bool(plain.admits_match(bound, walk))
+        self.assertFalse(plain.admits_match(sym_bound, symbolic))
+        self.assertFalse(verify.admits_match(sym_bound, symbolic))
 
     def test_unknown_framework_is_an_error(self):
         with self.assertRaises(KeyError):
@@ -2391,7 +2349,8 @@ class TestASeamCrossesComponentsInsideOneLayer(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.DEPLOYMENT = ServingDeployment.at(activation_dtype="BF16")
+        cls.DEPLOYMENT = ServingDeployment.at(gpu_sku="H100-SXM",
+                                              activation_dtype="BF16")
 
     def _ops(self, model: str, framework: str, phase: Optional[str] = None,
              ) -> Tuple[Any, Any, Any]:
@@ -2402,8 +2361,7 @@ class TestASeamCrossesComponentsInsideOneLayer(unittest.TestCase):
         analysis = shared_walk(walk)
         fused, rewrite = Framework.of(
             get_binding(framework).deployed(self.DEPLOYMENT),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         return analysis, fused, rewrite
 
     def _counts(self, model: str, framework: str, phase: str) -> dict:
@@ -2572,8 +2530,7 @@ class TestASeamCrossesComponentsInsideOneLayer(unittest.TestCase):
                 analysis = shared_walk(walk)
                 fused, rewrite = Framework.of(
                     get_binding("vllm").deployed(self.DEPLOYMENT),
-                    FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                        analysis.program, analysis)
+                    FUSION_SCHEMES).rewrite(analysis.program, analysis)
                 tree = materialize_tree(analysis.program, fused, rewrite)
                 post = Program.of(analysis.program.resolved, tree)
                 seams = [node for node in post.nodes()
@@ -2628,7 +2585,8 @@ class TestTheShiftedSeamIsTheSameLaunchesOverACarriedPre(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.DEPLOYMENT = ServingDeployment.at(activation_dtype="BF16")
+        cls.DEPLOYMENT = ServingDeployment.at(gpu_sku="H100-SXM",
+                                              activation_dtype="BF16")
 
     def _ops(self, framework: str, phase: Optional[str] = None
              ) -> Tuple[Any, Any, Any]:
@@ -2639,8 +2597,7 @@ class TestTheShiftedSeamIsTheSameLaunchesOverACarriedPre(unittest.TestCase):
         analysis = shared_walk(walk)
         fused, rewrite = Framework.of(
             get_binding(framework).deployed(self.DEPLOYMENT),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         return analysis, fused, rewrite
 
     def _counts(self, framework: str, phase: str) -> dict:
@@ -2723,8 +2680,7 @@ class TestTheShiftedSeamIsTheSameLaunchesOverACarriedPre(unittest.TestCase):
                     analysis = shared_walk(walk)
                     fused, rewrite = Framework.of(
                         get_binding(framework).deployed(self.DEPLOYMENT),
-                        FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                            analysis.program, analysis)
+                        FUSION_SCHEMES).rewrite(analysis.program, analysis)
                     runs = analysis.instances.rebase_counts(rewrite, fused)
                     counts: dict = {}
                     for node in fused.nodes():
@@ -2853,9 +2809,8 @@ class TestTheFusedTreeIsAValidGraph(unittest.TestCase):
         analysis = shared_walk(walk)
         fused, rewrite = Framework.of(
             get_binding("vllm").deployed(ServingDeployment.at(
-                activation_dtype="BF16")),
-            FUSION_SCHEMES, _card("H100-SXM")).rewrite(
-                analysis.program, analysis)
+                gpu_sku="H100-SXM", activation_dtype="BF16")),
+            FUSION_SCHEMES).rewrite(analysis.program, analysis)
         tree = materialize_tree(analysis.program, fused, rewrite)
         return analysis, fused, Program.of(analysis.program.resolved, tree)
 
@@ -2941,6 +2896,10 @@ class TestARegionIsNotSubtractedTwiceOrBackwards(unittest.TestCase):
 
         class _Fused:
             allocates_output = allocates
+            # A launch publishes its members' secondary outputs here;
+            # this double has none, and says so rather than leaving the
+            # reader to default it (`FusedNode.secondary_ports`).
+            secondary_ports: ClassVar[dict] = {}
             output_dtype: ClassVar[dict] = {}
 
         return _passed_through(

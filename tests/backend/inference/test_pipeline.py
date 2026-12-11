@@ -107,7 +107,7 @@ class TestIdentityEquivalence(unittest.TestCase):
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
             peak_flops_per_sec=1e12, peak_hbm_bw_bytes_per_sec=1e12,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         # Tree structurally unchanged from the one the fusion rewrite
         # started from — the serving tree with its comm and cast grafts
@@ -162,7 +162,7 @@ class TestFlashAttentionSavingThroughPipeline(unittest.TestCase):
             parallel=ParallelConfig(),
             framework_binding=binding,
             batch_size=B, avg_input_tokens=S, avg_output_tokens=0,
-            breakdown=True, gpu=None,
+            breakdown=True,
             )
         n_matches = len(result.fusion_matches)
         self.assertGreater(n_matches, 0, "expected ≥ 1 FlashAttention match")
@@ -199,7 +199,7 @@ class TestFusionDelta(unittest.TestCase):
             parallel=ParallelConfig(tp_attention=2, tp_dense_ffn=2),
             framework_binding=binding, batch_size=1, avg_input_tokens=256, avg_output_tokens=0,
             peak_flops_per_sec=1e15, peak_hbm_bw_bytes_per_sec=3e12,
-            interconnect_bw_bytes_per_sec=4e11, gpus_per_node=8, breakdown=True, gpu=None)
+            interconnect_bw_bytes_per_sec=4e11, gpus_per_node=8, breakdown=True)
 
     def test_pre_fusion_rows_price_the_collectives(self):
         from backend.inference.framework_bindings import (
@@ -232,7 +232,7 @@ class TestPerOpTimingShape(unittest.TestCase):
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
             peak_flops_per_sec=312e12, peak_hbm_bw_bytes_per_sec=2e12,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         self.assertGreater(len(result.per_op_timing), 0)
         # Each entry has the required keys (M4 adds t_op_s / source /
@@ -410,7 +410,6 @@ class TestPerOpTimingShape(unittest.TestCase):
             # placed) that `ring_factor` prices it by; None on every other
             # collective and every compute row.
             "comm_route_fanout",
-            "comm_reducer",
             # Each tensor's dtype beside its shape: one per `shape_in` input,
             # one per `shape_outs` port, and the streamed weights no input
             # names (`LeafAccess.weights`).
@@ -460,7 +459,7 @@ class TestPerOpTimingShape(unittest.TestCase):
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
             peak_flops_per_sec=None, peak_hbm_bw_bytes_per_sec=None,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         self.assertGreater(len(result.per_op_timing), 0)
         for row in result.per_op_timing:
@@ -484,7 +483,7 @@ class TestTheRowCarriesTheWalksShare(unittest.TestCase):
             resolved, parallel=ParallelConfig(), framework_binding=None,
             batch_size=1, avg_input_tokens=256, avg_output_tokens=0,
             peak_flops_per_sec=312e12, peak_hbm_bw_bytes_per_sec=2e12,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         share = result.analysis.active_share.values
         rows = {row["uid"]: row["active_ratio_per_token"]
@@ -539,7 +538,7 @@ class TestFullStepCoverage(unittest.TestCase):
                     parallel=ParallelConfig(),
                     framework_binding=None,
                     batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-                    breakdown=True, gpu=None,
+                    breakdown=True,
                 )
                 # per_op_timing now excludes aux modules (MTP / vision /
                 # audio / speculative) — they don't run on every step.
@@ -593,7 +592,7 @@ class TestFullStepCoverage(unittest.TestCase):
             parallel=ParallelConfig(),
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         dropped = []
         for uid, ab in result.pre_access.values.items():
@@ -646,7 +645,7 @@ class TestFullStepCoverage(unittest.TestCase):
             parallel=ParallelConfig(),
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         access = _by_sid(result.pre_program, result.pre_access)
         counts = _by_sid(result.pre_program, result.pre_instances)
@@ -672,7 +671,7 @@ class TestFullStepCoverage(unittest.TestCase):
             parallel=ParallelConfig(),
             framework_binding=None,
             batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-            breakdown=True, gpu=None,
+            breakdown=True,
         )
         # q_proj is in the transformer block template → count = 16.
         # Llama's template is `block`; pipeline keys leaves by
@@ -700,7 +699,7 @@ class TestFullStepCoverage(unittest.TestCase):
                     parallel=ParallelConfig(),
                     framework_binding=None,
                     batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-                    breakdown=True, gpu=None,
+                    breakdown=True,
                 )
                 pre_step = _sum_full_per_step(
                     result.pre_access, result.pre_instances
@@ -734,12 +733,12 @@ class TestActivationRuleAccessBytes(unittest.TestCase):
 
     def test_ffn_moe_f32_activations_widen_only_moe_writes(self):
         resolved = _resolve("deepseek-ai__DeepSeek-V3")
-        baseline = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+        baseline = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         with_rule = analyze(
             resolved, parallel=ParallelConfig(),
             precision=_profile({"activations": [
                 {"select": {"roles": ["ffn_moe"]},
-                 "format": {"dtype": "F32"}}]}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+                 "format": {"dtype": "F32"}}]}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         moe_hit = False
         non_moe_hit = False
         baseline_access = _by_sid(baseline.pre_program, baseline.pre_access)
@@ -801,7 +800,7 @@ class TestActivationRuleAccessBytes(unittest.TestCase):
                                  "format": {"dtype": "F32"}}],
                 "weights": [{"select": {"roles": ["attention"]},
                              "format": {"dtype": "F32"}}],
-            }), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+            }), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         access = _by_sid(over.pre_program, over.pre_access)
         swa_attn = [ab for sid, ab in access.items()
                     if "swa" in sid.lower() and "self_attn." in sid]
@@ -839,12 +838,12 @@ class TestWeightRuleAccessBytes(unittest.TestCase):
             tp_attention=8, tp_dense_ffn=8, tp_moe_expert=8,
             ep_moe=1, cp=1, dp_replicas=1,
         )
-        baseline = analyze(resolved, parallel=parallel, avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+        baseline = analyze(resolved, parallel=parallel, avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         with_rule = analyze(
             resolved, parallel=parallel,
             precision=_profile({"weights": [
                 {"select": {"roles": ["ffn_moe"]},
-                 "format": {"scheme": "fp8"}}]}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+                 "format": {"scheme": "fp8"}}]}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         moe_hit = False
         non_moe_hit = False
         baseline_access = _by_sid(baseline.pre_program, baseline.pre_access)
@@ -879,9 +878,9 @@ class TestWeightRuleAccessBytes(unittest.TestCase):
 
     def test_empty_profile_is_as_shipped(self):
         resolved = _resolve("meta-llama__Llama-3.2-3B")
-        baseline = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+        baseline = analyze(resolved, parallel=ParallelConfig(), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         with_empty = analyze(
-            resolved, parallel=ParallelConfig(), precision=_profile({}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True, gpu=None)
+            resolved, parallel=ParallelConfig(), precision=_profile({}), avg_input_tokens=1, avg_output_tokens=0, breakdown=True)
         baseline_access = _by_sid(baseline.pre_program, baseline.pre_access)
         empty_access = _by_sid(with_empty.pre_program, with_empty.pre_access)
         for sid, ab_base in baseline_access.items():

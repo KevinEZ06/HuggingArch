@@ -233,7 +233,7 @@ def of_sweep_step(theory_key: str, cell: int, index: int) -> ResultIdentity:
                           local_only=True)
 
 
-def of_walk(version: Any, *, model: str, layout: Any, card: str,
+def of_walk(version: Any, *, model: str, layout: Any, card_class: str,
             precision: str, pp_stage: Any, anchor: Any) -> ResultIdentity:
     """The identity of a WALK — the expensive half of every number this
     site publishes, named by the facts it is a function of.
@@ -241,14 +241,13 @@ def of_walk(version: Any, *, model: str, layout: Any, card: str,
     A walk is the graph walked once for one deployment at one point, with
     every row carrying its law in the workload's counts and the card rather
     than a number. Every other point of that deployment — another context,
-    another batch, another card of the same environment, another K, another floor,
+    another batch, another card of the same class, another K, another floor,
     another routing skew (`ep_load_factor`) — is read off it by substitution.
     So the walk is worth keying, and the
     key is the enforcement: a caller asks for the walk OF something rather
     than being handed a walk object to move onto a card itself, which is
     how one card's rows came twice to be published as another card's
-    (both now refused by the walk's recorded decisions,
-    `inference.capacity.walks_on`).
+    (`inference.card.Card.refuse_unless_one_class` names both).
 
     The six components, each a fact a walk's ROWS depend on:
 
@@ -260,22 +259,20 @@ def of_walk(version: Any, *, model: str, layout: Any, card: str,
                       a fresh key with no invalidation pass;
       * `layout`    — the `ParallelConfig`. A walk is layout-specific: the
                       per-rank projection is a rule ON the walk;
-      * `card`      — the card's environment, by its key
-                      (`inference.card.Card.environment`): the structural
-                      half of a card and the only half that may be keyed —
-                      what a framework's dispatch reads of it and which
-                      peak columns the sheet lists. Two cards of one
-                      environment ask every build alike, so they share this
-                      entry; cards of two environments share a walk's
-                      content where it is right on both (a content bundle,
-                      keyed `domain:<digest>` here instead);
+      * `card_class` — `inference.card.Card.klass`, by its `key()`. The
+                      structural half of a card and the only half that may
+                      be keyed: what a framework's dispatch reads of it and
+                      which peak columns the sheet lists. Two cards it
+                      answers alike walk alike, so they share this entry;
+                      two it answers differently cannot, which makes the
+                      cross-class read unrepresentable rather than merely
+                      refused;
       * `precision` — `PrecisionProfile.key`. Deployment precision has one
                       entry (CLAUDE.md §2.4);
       * `pp_stage`  — the pipeline stage the card's HBM binds
                       (`capacity.CapacityCeilings.pp_stage`), or None
-                      without pipelining. The environment alone is too
-                      coarse here: two cards of one environment with
-                      different HBM can run out
+                      without pipelining. Class alone is too coarse here:
+                      two cards of one class with different HBM can run out
                       on different stages, and then they are genuinely
                       different walks;
       * `anchor`    — the point the walk was TAKEN at, and the walk-time
@@ -301,7 +298,7 @@ def of_walk(version: Any, *, model: str, layout: Any, card: str,
     """
     return ResultIdentity(
         kind="walk", version=version,
-        content={"model": model, "layout": layout, "card": card,
+        content={"model": model, "layout": layout, "card_class": card_class,
                  "precision": precision, "pp_stage": pp_stage,
                  "anchor": anchor},
         scope=NONE, reads=False)

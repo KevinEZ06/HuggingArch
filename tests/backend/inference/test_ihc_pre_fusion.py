@@ -60,7 +60,7 @@ def _walk(framework: str, phase: str):
     resolved = shared_loader().match(fetch_config(MODEL), model_id=MODEL)
     gpu = get_gpu(CARD)
     binding = get_binding(framework).deployed(
-        ServingDeployment.at(activation_dtype="BF16"))
+        ServingDeployment.at(gpu_sku=CARD, activation_dtype="BF16"))
     _WALKS[key] = analyze(
         resolved, parallel=ParallelConfig(), framework_binding=binding,
         batch_size=1, avg_input_tokens=PROMPT, avg_output_tokens=256,

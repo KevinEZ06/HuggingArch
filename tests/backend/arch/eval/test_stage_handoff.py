@@ -53,7 +53,7 @@ def test_the_embedding_sum_is_reduced_once():
             {"model_type": "handoff", "torch_dtype": "bfloat16", "hidden_size": 8}, model_id="handoff")
     result = analyze(resolved, parallel=ParallelConfig(tp_attention=2,
                                                        tp_dense_ffn=2),
-                     batch_size=1, avg_input_tokens=16, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
+                     batch_size=1, avg_input_tokens=16, avg_output_tokens=0, phase="prefill", breakdown=False)
     nodes = {n.name: n for n in result.program.nodes()}
     embed, pre = nodes["embed"], nodes["pre"]
     # The embedding's own output is the pending sum ...

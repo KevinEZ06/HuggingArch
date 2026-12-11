@@ -103,20 +103,18 @@ class TestRankSeedsAreTheInvocations(unittest.TestCase):
 
 
 class TestTheAlignHookRunsOutsideTheWindows(unittest.TestCase):
-    def test_a_group_without_a_device_is_refused(self):
+    def test_every_sample_aligns_once(self):
         from unittest.mock import patch
         from kernel_bench.timing import time_callable
+        hits = []
 
-        class _Group:
-            def agree(self, value):
-                return value
-            def align(self):
-                return None
-            def slowest(self, samples):
-                return samples
+        def align():
+            hits.append(1)
+
         with patch("kernel_bench.timing.detect_backend", return_value=None):
-            with self.assertRaises(RuntimeError):
-                time_callable(lambda: None, warmup=2, iters=5, group=_Group())
+            stats = time_callable(lambda: None, warmup=2, iters=5, align=align)
+        self.assertEqual(len(hits), 5)
+        self.assertEqual(stats.samples, 5)
 
     def test_no_align_is_the_old_clock(self):
         from unittest.mock import patch

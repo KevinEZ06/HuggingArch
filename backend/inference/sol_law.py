@@ -25,7 +25,6 @@ from backend.measure.auto_sweep import (
 )
 
 from .capacity import (
-    OtherCard,
     max_batch_rung,
     CapacityKnobs,
     capacity_ceilings,
@@ -36,11 +35,9 @@ from .capacity import (
     point_served,
     without_step,
 )
-from backend.arch.eval.domain import EVERYWHERE, AnotherWalk, WalkDomain
-from backend.arch.eval.transforms import Workload
 from .card import Card
 from .comm_cost import CollectiveSignature
-from .gpu_specs import hbm_bytes, load_gpu_specs, peak_flops_for_dtype, peak_hbm_bw
+from .gpu_specs import peak_flops_for_dtype, peak_hbm_bw
 from .phases import Speculation, phase_binding, phase_throughput, step_tokens
 from .parallel_config import ParallelConfig
 from .prefill_geometry import PrefillChunkSchedule, PrefillEndpointGeometry
@@ -50,12 +47,11 @@ from .row_roofline import (FloorForm, FloorTerm, StepSum, candidate_symbols,
                            floor_of, law_symbol)
 from .sol_data import walkRecordSchema as servingLawSchema
 from .calibration_overlay import point_keys
-from .speculative_draft import SpeculativeDraft
 from .serving_view import servingCapacityView
 from backend.code_trace.memo import memoize
 from .sweep_grid import (
     FRONTIER_BATCH_GRID,
-    SPEC_DRAFT_TOKENS,
+    FRONTIER_DRAFT_TOKENS,
     GALLERY_SEQ_LENS,
 )
 from .batch_sweep import point_measures
@@ -64,13 +60,11 @@ from .batch_sweep import point_measures
 #: A step law's per-term outputs are `term_<k>`, k the step term's index
 #: (`StepSum.terms`, the measured formula's), each its share of `t_sol_s`.
 _TERM = "term_"
-_MEASURE_POINTS_SCHEMA = "measure-points-v9"
+_MEASURE_POINTS_SCHEMA = "measure-points-v8"
 
-# One draft law serves every speculative K and both ways a step is counted:
-# the walk says which draft stack exists, and this symbol how many of its
-# forwards a point runs — K when the draft is counted (draft + target), 0 when
-# the step is the target's verify alone (`_lawPoint`).
-draftForwardsLaw = law_symbol("draft_forwards")
+# One draft law serves every speculative K: the request says which draft stack
+# exists, while this symbol says how many forwards the point runs.
+draftForwardsLaw = sp.Symbol("s_verify") - 1
 
 
 def _csePreservingExtrema(values: Sequence[sp.Expr]):
@@ -634,8 +628,8 @@ def _measurePointsToJson(
     Every distinct string and physical key is named once. Launches and term
     metadata are properties of the step's rows, held by a term variant rather
     than repeated at every point. A point names only the looked-up terms and
-    the key entry each reads. The grid is a walk's, shared by every card it
-    is right on: its measures name no card (`_measurePointTables`), and a reader stamps its own
+    the key entry each reads. The grid is a walk class's: its measures name
+    no card (`_measurePointTables`), and a reader stamps its own
     (`measure_matrix.stored_key`).
     """
     strings: list[str] = []
@@ -703,7 +697,7 @@ def _measurePointsToJson(
             shape = at_shape[canonicalShape] = len(shapes)
             shapes.append(shapeRow)
         if value.gpu:
-            raise ValueError("a walk's shared measure key names a card")
+            raise ValueError("a walk class's measure key names a card")
         fields = [text(value.signature), shape, text(value.dtype_env_json),
                   text(value.phase)]
         anchor = indexed(anchors, at_anchor, read.get("anchor"))
@@ -716,7 +710,7 @@ def _measurePointsToJson(
         return got
 
     points = []
-    for context, batch, draft_tokens, count_draft, measure in items:
+    for context, batch, draft_tokens, measure in items:
         keyed = []
         for i, (physical, read) in enumerate(
                 zip(measure.keys, measure.inputs, strict=True)):
@@ -725,11 +719,10 @@ def _measurePointsToJson(
             keyed.append((i, key(physical, read)))
         selection = dict(measure.context or {})
         if selection.pop("gpu", ""):
-            raise ValueError("a walk's shared selection context names a card")
+            raise ValueError("a walk class's selection context names a card")
         points.append({
             "context": int(context), "batch": int(batch),
             "draftTokens": int(draft_tokens),
-            "countDraft": bool(count_draft),
             "variant": variant(measure),
             "contextIndex": indexed(contexts, at_context, selection),
             "keyedTerms": [term for term, _key in keyed],
@@ -747,15 +740,13 @@ def _measurePointsToJson(
 
 def _measurePointAt(table: Mapping[str, Any], *, gpu_sku: str,
                     context: int, batch: int, draft_tokens: int = 0,
-                    count_draft: bool = False,
                     as_object: bool = False) -> dict[str, Any]:
     """One stored table row as the `PointMeasure` a fold reads on
     `gpu_sku`."""
     point = next((candidate for candidate in table["points"]
                   if int(candidate["context"]) == int(context)
                   and int(candidate["batch"]) == int(batch)
-                  and int(candidate["draftTokens"]) == int(draft_tokens)
-                  and bool(candidate["countDraft"]) == bool(count_draft)),
+                  and int(candidate.get("draftTokens", 0)) == int(draft_tokens)),
                  None)
     if point is None:
         raise KeyError(f"the serving law has no measured point for {gpu_sku} "
@@ -788,85 +779,47 @@ def _measurePointAt(table: Mapping[str, Any], *, gpu_sku: str,
             "terms": [], "phase": "decode"}
 
 
-def measureView(draft_tokens: int, count_draft: bool) -> str:
-    """The name of one public view's measure table in a record
-    (`measurePoints.views`): its K and whether the draft is counted."""
-    return f"{int(draft_tokens)}/{int(bool(count_draft))}"
-
-
-def _measureTable(record: Mapping[str, Any], draft_tokens: int,
-                  count_draft: bool) -> Mapping[str, Any]:
-    """A record's measure table for one view: each view is its own table,
-    so a fold parses the view it reads and no other (`splitMeasureViews`)."""
-    stored = record.get("phases", {}).get("decode", {}).get("measurePoints")
-    if stored is None:
-        raise ValueError("the serving law carries no measured points")
-    view = measureView(draft_tokens, count_draft)
-    table = (stored.get("views") or {}).get(view)
-    if table is None:
-        raise KeyError(f"the serving law has no measured view {view}")
-    if table.get("schema") != _MEASURE_POINTS_SCHEMA:
-        raise ValueError(
-            f"a serving law measure table must be {_MEASURE_POINTS_SCHEMA}, "
-            f"got {table.get('schema')!r}")
-    return table
-
-
-def splitMeasureViews(record: Mapping[str, Any]
-                      ) -> Tuple[dict, Dict[str, dict]]:
-    """A record as it is kept apart from its measure tables: the law with
-    the names of its views (`measureViews`), and one record per view
-    holding that view's table alone — what a fold of the view reads."""
-    decode = record["phases"]["decode"]
-    views = dict((decode.get("measurePoints") or {}).get("views") or {})
-    law = {**record, "measureViews": sorted(views),
-           "phases": {**record["phases"],
-                      "decode": {k: v for k, v in decode.items()
-                                 if k != "measurePoints"}}}
-    return law, {
-        view: {"schema": record.get("schema"),
-               "phases": {"decode": {"measurePoints": {"views": {view: table}}}}}
-        for view, table in views.items()}
-
-
 def servingMeasurePoint(record: Mapping[str, Any], *, card: Card,
                         context: int, batch: int,
-                        draft_tokens: int = 0,
-                        count_draft: bool = False) -> dict[str, Any]:
+                        draft_tokens: int = 0) -> dict[str, Any]:
     """A record's stored decode measurement at one public point.
 
     The producer derived every key through `calibration_overlay.point_keys`.
     This read is a table lookup; it neither replays a law nor walks.
     """
-    table = _measureTable(record, draft_tokens, count_draft)
+    table = record.get("phases", {}).get("decode", {}).get("measurePoints")
+    if table is None:
+        raise ValueError("the serving law carries no measured points")
+    if table.get("schema") != _MEASURE_POINTS_SCHEMA:
+        raise ValueError(
+            f"a serving law measure table must be {_MEASURE_POINTS_SCHEMA}, "
+            f"got {table.get('schema')!r}")
     return _measurePointAt(
         table, gpu_sku=card.sku, context=int(context), batch=int(batch),
-        draft_tokens=int(draft_tokens), count_draft=bool(count_draft))
+        draft_tokens=int(draft_tokens))
 
 
 def servingMeasureMatrix(record: Mapping[str, Any], *, card: Card,
-                         points: Sequence[Tuple[int, int, int, bool]]) -> MeasureMatrix:
-    """A record's measured points of one view as the matrix its fold
-    reads."""
-    views = {(int(k), bool(count)) for _c, _b, k, count in points}
-    if len(views) != 1:
+                         points: Sequence[Tuple[int, int, int]]) -> MeasureMatrix:
+    """A record's measured points as the matrix its fold reads."""
+    table = record.get("phases", {}).get("decode", {}).get("measurePoints")
+    if table is None:
+        raise ValueError("the serving law carries no measured points")
+    if table.get("schema") != _MEASURE_POINTS_SCHEMA:
         raise ValueError(
-            f"a measure matrix reads one view's table, asked {sorted(views)}")
-    [(k, count)] = views
-    return MeasureMatrix.of_record(_measureTable(record, k, count),
-                                   card=card, wanted=points)
+            f"a serving law measure table must be {_MEASURE_POINTS_SCHEMA}, "
+            f"got {table.get('schema')!r}")
+    return MeasureMatrix.of_record(table, card=card, wanted=points)
 
 
 def _measurePointTables(pending: Any, preparation: Any,
                         base: Mapping[str, Any],
                         plain_capacity: Sequence[Mapping[str, Any]],
                         draft_capacity: Optional[Sequence[Mapping[str, Any]]] = None, *,
-                        outputTokens: int,
                         cards: Sequence[str],
                         contexts: Sequence[int],
                         batchGrid: Sequence[Mapping[str, Any]]
-                        ) -> Tuple[Dict[str, dict[str, Any]], list[list[Any]],
-                                   WalkDomain]:
+                        ) -> Dict[str, dict[str, Any]]:
     """Every public point's `PointMeasure`, derived once while the walk is live.
 
     Each point uses the same road a plan and a live estimate use:
@@ -875,44 +828,23 @@ def _measurePointTables(pending: Any, preparation: Any,
     resulting `PointMeasure`s are plain data; a pool reader never replays a
     symbolic row key. The public pool carries the decode measured track:
     prefill and custom plan points walk and ask `point_keys` there.
-
-    Returns the tables, the public points the walk's domain leaves out, and
-    the card decisions the tables' providers took (`PointRow.
-    dispatch_domain`, their union): where a card answers them alike, the
-    tables name its providers.
     """
     base_phases = base.get("phases") or {}
     base = {name: rows for name, rows in base.items()
             if name in ("per_op_timing_decode", "per_op_timing_draft")}
-
-    byPhase: Dict[str, list[tuple[int, int, int, bool, PointMeasure]]] = {}
-    # The public points the walk's domain leaves out, with the dependencies
-    # each takes otherwise: another walk's (`gallery_frontier._layout_laws`).
-    outside: list[list[Any]] = []
-    dispatched: set = set()
+    all_facts = {"plain": plain_capacity, "draft": draft_capacity or plain_capacity}
+    byPhase: Dict[str, list[tuple[int, int, int, PointMeasure]]] = {}
     speculative = preparation.draft is not None
     draft_phase = dict(base_phases.get("decode") or {})
     plain_phase = {key: value for key, value in draft_phase.items()
                    if key != "speculative_draft"}
     if speculative and "speculative_draft" not in draft_phase:
         raise ValueError("the walked decode phase does not state its draft")
-    # A walk at width 1 (the number) is plain decode alone. A walk at a
-    # speculative width (the symbol) is plain decode and every K of the
-    # target's verify alone and, with a draft graph, every K with its draft
-    # counted — each point but one where a dispatch question the walk could
-    # not decide holds, which is another walk's (`_checkPoint`).
-    views = [(0, False)]
-    if not Workload.walked_as_number("s_verify", preparation.s_verify):
-        views += [(k, False) for k in SPEC_DRAFT_TOKENS]
-        if speculative:
-            views += [(k, True) for k in SPEC_DRAFT_TOKENS]
-    domain = pending.walk_of_rows["per_op_timing_decode"].analysis.domain
-    draftDomain = _draftDomain(pending)
+    ks = (0, *FRONTIER_DRAFT_TOKENS) if speculative else (0,)
     for context in contexts:
-        for k, countDraft in views:
+        for k in ks:
             facts = {(str(fact["gpu_sku"]), int(fact["context"])): fact
-                     for fact in servedCapacity(plain_capacity, draft_capacity,
-                                                countDraft)}
+                     for fact in all_facts["plain" if k == 0 else "draft"]}
             cardFacts = [(gpu_sku, facts.get((gpu_sku, int(context))))
                          for gpu_sku in cards]
             cardFacts = [pair for pair in cardFacts if pair[1] is not None]
@@ -927,30 +859,17 @@ def _measurePointTables(pending: Any, preparation: Any,
             # draw, and the exact ceiling stays a capacity fact.
             wanted.update(max_batch_rung(pair[1]["max_decode_batch"])
                           for pair in cardFacts)
-            phase = plain_phase if not countDraft else {
+            phase = plain_phase if k == 0 else {
                 **draft_phase,
                 "speculative_draft": {
                     **draft_phase["speculative_draft"],
                     "draft_tokens": k, "forwards": k,
                 },
             }
-            # The rows are priced on the card they were walked on: the keys
-            # read no card (`point_keys` with none) and the points are every
-            # card's of `cards`.
-            onCard = replace(preparation, s_verify=k + 1)
+            atPreparation = replace(preparation, s_verify=k + 1)
+            onCard = _restamp_gpu(atPreparation, Card.of(cards[0]))
             for decodeBatch in sorted(wanted):
                 if decodeBatch <= 0:
-                    continue
-                at = _lawPoint({}, batch=decodeBatch, context=int(context),
-                               outputTokens=outputTokens, prefixCached=0,
-                               verifyWidth=k + 1)
-                refused = domain.refusals(at) + (
-                    draftDomain.refusals(SpeculativeDraft.forward_point(at))
-                    if countDraft else [])
-                if refused:
-                    outside.append([measureView(k, countDraft), int(context),
-                                    decodeBatch,
-                                    [d.to_json() for d in refused]])
                     continue
                 if not any(point_served(
                         max_batch_per_gpu=fact["max_decode_batch"],
@@ -966,7 +885,7 @@ def _measurePointTables(pending: Any, preparation: Any,
                     base, onCard, batches, pending,
                     Point({"s_input": int(context)}), breakdown=False,
                     costs=False)
-                # The rows are the bundle's (`onCard`), so the keys are too:
+                # The rows are the class's (`onCard`), so the keys are too:
                 # derived once per point with no card at all (`gpu_sku`
                 # empty) — what a key reads of a card cannot be written
                 # here, and the writer refuses a key that names one. A
@@ -979,43 +898,21 @@ def _measurePointTables(pending: Any, preparation: Any,
                         walk.analysis, rows.get(name) or [], walk.workload,
                         replace(walk.deployment, gpu_sku=""),
                         model_id=walk.model_id, spec_hash=walk.spec_hash)
-                    dispatched.update(
-                        dependency for row in keyed[name]
-                        for dependency in row.dispatch_domain.dependencies)
                 measures = point_measures(
                     pending, rows, keyed, {"decode": phase},
                     gpu_sku="", as_objects=True)
                 for phase_name, measure in measures.items():
                     byPhase.setdefault(phase_name, []).append(
-                        (int(context), decodeBatch, k, countDraft,
-                         measure["measure"]))
-    # One table per view (`measureView`): a fold reads one view's.
-    out: Dict[str, dict[str, Any]] = {}
-    for phase, items in byPhase.items():
-        byView: Dict[str, list] = {}
-        for item in items:
-            byView.setdefault(measureView(item[2], item[3]), []).append(item)
-        out[phase] = {"views": {view: _measurePointsToJson(viewItems)
-                                for view, viewItems in byView.items()}}
-    return out, outside, WalkDomain.of(dispatched)
+                        (int(context), decodeBatch, k, measure["measure"]))
+    return {phase: _measurePointsToJson(items)
+            for phase, items in byPhase.items()}
 
-
-
-def _draftDomain(pending: Any) -> WalkDomain:
-    """Where the step's draft forwards are right: their walk's domain, whole.
-    It is asked at the draft's own point (`SpeculativeDraft.forward_point`),
-    not the step's."""
-    walk = pending.walk_of_rows.get("per_op_timing_draft")
-    return EVERYWHERE if walk is None else walk.analysis.domain
 
 
 def _phase(rows: list[Mapping[str, Any]],
            *, mla_absorbed: bool = False,
            draft_rows: Iterable[Mapping[str, Any]] = (),
-           draft_forwards: int = 0,
-           domain: WalkDomain = EVERYWHERE,
-           draft_domain: WalkDomain = EVERYWHERE,
-           card_domain: WalkDomain = EVERYWHERE) -> dict[str, Any]:
+           draft_forwards: int = 0) -> dict[str, Any]:
     """One phase's law and every collective its summed terms name.
 
     Draft rows are terms of this same step (`StepSum.of`): their collectives
@@ -1036,18 +933,7 @@ def _phase(rows: list[Mapping[str, Any]],
     return {"law": graph.to_json(),
             "collectives": list(_collectives((*rows, *draft_rows))),
             "terms": len(rows) + len(draft_rows),
-            "mla_absorbed": bool(mla_absorbed),
-            # Where the walk is right (`WalkDomain`) — its rows' and, apart,
-            # its draft's: a point outside is another walk (`_checkPoint`).
-            "domain": domain.to_json(),
-            "draftDomain": draft_domain.to_json(),
-            # Every decision the phase's walks took, the card's included
-            # (`rewrite.domain`, unrestricted): which cards this record is
-            # right on (`recordOn`).
-            "cardDomain": card_domain.to_json(),
-            # The card decisions its stored providers took
-            # (`_measurePointTables`, which writes the decode phase's).
-            "dispatchDomain": []}
+            "mla_absorbed": bool(mla_absorbed)}
 
 
 def _capacityFacts(preparation: Any, outputTokens: int, *,
@@ -1059,15 +945,10 @@ def _capacityFacts(preparation: Any, outputTokens: int, *,
     This is the only construction; `servingLawCapacity` publishes it, and a
     speculative serving record receives the plain answer as `publicCapacity`
     rather than recomputing it.
-
-    Any card: a card's facts are its price (`_restamp_gpu`); whether the
-    walk's rows are its own is the record's to say (`recordOn`).
     """
-    def recordCard(cardSku: str) -> Any:
-        return _restamp_gpu(preparation, Card.of(cardSku))
-
     if preparation.refusal_reason is not None:
-        refusedOn = recordCard
+        def refusedOn(cardSku: str) -> Any:
+            return _restamp_gpu(preparation, Card.of(cardSku))
 
         return [{
             "gpu_sku": cardSku, "context": int(context),
@@ -1082,7 +963,7 @@ def _capacityFacts(preparation: Any, outputTokens: int, *,
         } for cardSku in cards for context in contexts]
     out: list[dict[str, Any]] = []
     for cardSku in cards:
-        onCard = recordCard(cardSku)
+        onCard = _restamp_gpu(preparation, Card.of(cardSku))
         for context in contexts:
             ceilings = capacity_ceilings(
                 onCard, avg_input_tokens=int(context),
@@ -1105,30 +986,32 @@ def servingLawRecord(environment: Mapping[str, Any], *, gpu_sku: str,
                      parallel: Any,
                      capacityCards: Sequence[str] = (),
                      capacityContexts: Sequence[int] = (),
+                     draft_forwards: Any = None,
                      measureContexts: Sequence[int] | None = None,
                      measureBatchGrid: Sequence[Mapping[str, Any]] | None = None,
                      publicCapacity: Sequence[Mapping[str, Any]] | None = None,
-                     publicPointCapacity: Sequence[Mapping[str, Any]] | None = None,
                      ) -> dict[str, Any]:
-    """Walk one layout once and keep its SOL laws, no expanded points.
-
-    `capacityCards` are the cards whose capacity the record carries (its
-    environment's, `cards`); the public points its tables hold and the ones
-    it leaves out are every sheet card's (`sheetCards`), so the law is the
-    same content whichever environment's card walks it. `publicCapacity` /
-    `publicPointCapacity`: those two, plain, when the caller holds them
-    (a speculating walk states the plain capacity, `_layout_laws`)."""
+    """Walk one layout once and keep its SOL laws, no expanded points."""
     knobs = CapacityKnobs.from_kwargs(environment, envelope=frozenset({
         "config", "gpu_sku", "avg_output_tokens", "prefill_batch_size",
         "decode_batch_size", "prefill_chunk_size"}))
     preparation = _capacity_preparation(
         config=environment["config"], gpu_sku=gpu_sku, knobs=knobs)
-    facts = _lawCardFacts(preparation, environment, outputTokens,
-                          cards=capacityCards or (gpu_sku,),
-                          contexts=capacityContexts or (1024,),
-                          publicCapacity=publicCapacity)
-    if "refused" in facts:
-        return facts
+    if preparation.refusal_reason is not None:
+        return {"refused": preparation.refusal_reason}
+
+    capacity = (list(publicCapacity) if publicCapacity is not None else
+                _capacityFacts(preparation, outputTokens,
+                               cards=capacityCards or (gpu_sku,),
+                               contexts=capacityContexts or (1024,),
+                               prefillChunkSize=environment.get(
+                                   "prefill_chunk_size")))
+    if all(int(fact["max_decode_batch"] or 0) <= 0
+           and int(fact["max_prefill_batch"] or 0) <= 0
+           for fact in capacity):
+        return {"refused": next(
+            fact.get("infeasibility_reason") or "layout admits no request"
+            for fact in capacity)}
 
     pending = _capacity_pending(
         preparation,
@@ -1139,187 +1022,79 @@ def servingLawRecord(environment: Mapping[str, Any], *, gpu_sku: str,
         breakdown=False,
         fold_prefill_chunks=False,
         prefill_capacity=False,
-        # The law's rows are read at every public point (`servingLawPoints`,
-        # `_measurePointTables`), each through the walk's domain; batch 1 is
-        # only where they are walked.
-        anchor=True,
     )
     prefillWalk = pending.walk_of_rows["per_op_timing"]
     decodeWalk = pending.walk_of_rows["per_op_timing_decode"]
     prefillRows = prefillWalk.analysis.per_op_timing
     decodeRows = decodeWalk.analysis.per_op_timing
-    draftWalk = pending.walk_of_rows.get("per_op_timing_draft")
-    draftRows = (draftWalk and draftWalk.analysis.per_op_timing) or ()
+    draftRows = (
+        (pending.walk_of_rows.get("per_op_timing_draft")
+         and pending.walk_of_rows["per_op_timing_draft"].analysis.per_op_timing)
+        or ())
 
-    # The draft's forwards are the law's own input (`draftForwardsLaw`), so
-    # one walk answers each K both with and without the draft counted.
-    draftForwards = 0 if preparation.draft is None else draftForwardsLaw
+    draftForwards = (0 if preparation.draft is None
+                     else preparation.draft.forwards)
+    if draft_forwards is not None:
+        draftForwards = draft_forwards
     phases = {
         "prefill": _phase(
             prefillRows,
-            mla_absorbed=bool(prefillWalk.step_eval.mla_absorbed),
-            domain=prefillWalk.analysis.domain,
-            card_domain=prefillWalk.analysis.rewrite.domain),
+            mla_absorbed=bool(prefillWalk.step_eval.mla_absorbed)),
         "decode": _phase(
             decodeRows,
             mla_absorbed=bool(decodeWalk.step_eval.mla_absorbed),
             draft_rows=draftRows,
-            draft_forwards=draftForwards,
-            domain=decodeWalk.analysis.domain,
-            draft_domain=_draftDomain(pending),
-            card_domain=decodeWalk.analysis.rewrite.domain.meet(
-                EVERYWHERE if draftWalk is None
-                else draftWalk.analysis.rewrite.domain)),
+                         draft_forwards=draftForwards),
     }
     base = pending.finish()
-    # The walk's public points (plain decode at width 1; at a speculative
-    # width every K, each way it is counted) are point views over this one
-    # walk, each keyed through the same `point_keys` road a plan uses. The
-    # table's K and count fields are the only difference between the views;
-    # its strings, shapes and physical keys remain record-level deduplicated
-    # facts.
-    # The public points are every card's of the sheet, not the bundle's:
-    # a law's tables and the points it leaves out are content any card that
-    # answers its decisions alike reads (docs R6), so they name no card set.
-    sheet = sheetCards()
-    pointFacts = (list(publicPointCapacity)
-                  if publicPointCapacity is not None else _capacityFacts(
-                      preparation, outputTokens, cards=sheet,
-                      contexts=capacityContexts or (1024,),
-                      prefillChunkSize=environment.get("prefill_chunk_size")))
-    pointDraftFacts = (None if preparation.draft is None else _capacityFacts(
-        preparation, outputTokens, cards=sheet,
-        contexts=capacityContexts or (1024,),
-        prefillChunkSize=environment.get("prefill_chunk_size")))
-    measures, outside, dispatchDomain = _measurePointTables(
-        pending, preparation, base, pointFacts, pointDraftFacts,
-        outputTokens=outputTokens,
-        cards=sheet,
+    draftCapacity = (
+        None if preparation.draft is None else _capacityFacts(
+            preparation, outputTokens,
+            cards=capacityCards or (gpu_sku,),
+            contexts=capacityContexts or (1024,),
+            prefillChunkSize=environment.get("prefill_chunk_size")))
+    # K=0 and every public speculative K are point views over this one walk,
+    # each keyed through the same `point_keys` road a plan uses. The table's
+    # K field is the only difference between the views; its strings, shapes
+    # and physical keys remain record-level deduplicated facts.
+    measures = _measurePointTables(
+        pending, preparation, base, capacity, draftCapacity,
+        cards=capacityCards or (gpu_sku,),
         contexts=GALLERY_SEQ_LENS if measureContexts is None
         else measureContexts,
         batchGrid=FRONTIER_BATCH_GRID if measureBatchGrid is None
         else measureBatchGrid)
     for name, table in measures.items():
         phases[name]["measurePoints"] = table
-    phases["decode"]["outside"] = outside
-    # The card decisions the stored providers took (`dispatch_for`).
-    phases["decode"]["dispatchDomain"] = dispatchDomain.to_json()
     # The record's producer is the boundary at which the lazily built walk is
     # complete; re-account its shared family before publishing the record.
     if preparation.account_cells is not None:
         preparation.account_cells()
     return {
         "schema": servingLawSchema,
+        "walked_on": gpu_sku,
         "framework": str(knobs.framework or ""),
         "parallel": preparation.parallel.to_dict(),
         "speculative": preparation.draft is not None,
-        # The verify width the walk was taken at: which widths its law
-        # answers (`_checkVerifyWidth`).
-        "verifyWidth": int(preparation.s_verify),
         "gpu_memory_fraction": knobs.gpu_memory_fraction,
         "max_context_tokens": preparation.max_context,
         "parallel_warnings": preparation.wb.get("parallel_warnings", []),
         "phases": phases,
-        **facts,
+        "capacity": capacity,
+        **({} if draftCapacity is None else {"draft_capacity": draftCapacity}),
     }
-
-
-def _lawCardFacts(preparation: Any, environment: Mapping[str, Any],
-                  outputTokens: int, *, cards: Sequence[str],
-                  contexts: Sequence[int],
-                  publicCapacity: Sequence[Mapping[str, Any]] | None = None
-                  ) -> dict[str, Any]:
-    """A law record's facts of its cards (`cards`) off its preparation — each card's capacity (`publicCapacity` when the caller
-    holds the plain one), and with a draft its drafted capacity — or the
-    record's refusal: the preparation's own, or no card of them admitting a
-    request. One statement for a walked record (`servingLawRecord`) and one
-    another card's walk answers (`servingLawOnCards`)."""
-    if preparation.refusal_reason is not None:
-        return {"refused": preparation.refusal_reason}
-    chunk = environment.get("prefill_chunk_size")
-    capacity = (list(publicCapacity) if publicCapacity is not None else
-                _capacityFacts(preparation, outputTokens, cards=cards,
-                               contexts=contexts, prefillChunkSize=chunk))
-    if all(int(fact["max_decode_batch"] or 0) <= 0
-           and int(fact["max_prefill_batch"] or 0) <= 0
-           for fact in capacity):
-        return {"refused": next(
-            fact.get("infeasibility_reason") or "layout admits no request"
-            for fact in capacity)}
-    out: dict[str, Any] = {"capacity": capacity}
-    if preparation.draft is not None:
-        out["draft_capacity"] = _capacityFacts(
-            preparation, outputTokens, cards=cards, contexts=contexts,
-            prefillChunkSize=chunk)
-    # One key, the record's facts of its cards: what a bundle keeps of a law
-    # whose content another environment's cards may share (`sol_data.
-    # ServingLawPool`).
-    return {"cards": out}
-
-
-def servingLawOnCards(record: Mapping[str, Any],
-                      environment: Mapping[str, Any], *, gpu_sku: str,
-                      outputTokens: int, capacityCards: Sequence[str],
-                      capacityContexts: Sequence[int],
-                      publicCapacity: Sequence[Mapping[str, Any]] | None = None
-                      ) -> dict[str, Any] | None:
-    """The record a walk of `environment` on `gpu_sku` would publish for
-    `capacityCards`, off `record` — a served law another card walked — where
-    that walk is right on `gpu_sku` (`_lawOn`: `record` states another
-    environment's facts, which this replaces): the law's content, these cards'
-    facts (`_lawCardFacts`, a preparation and no walk). None where it is
-    not (walk it)."""
-    # Every card the record would state facts for, not one standing for
-    # them: a group need not be one environment for its laws to be right on
-    # each (`_lawOn`).
-    try:
-        content = _lawOn(record, Card.of(gpu_sku))
-        for sku in capacityCards:
-            _lawOn(record, Card.of(sku))
-    except OtherCard:
-        return None
-    knobs = CapacityKnobs.from_kwargs(environment, envelope=frozenset({
-        "config", "gpu_sku", "avg_output_tokens", "prefill_batch_size",
-        "decode_batch_size", "prefill_chunk_size"}))
-    preparation = _capacity_preparation(
-        config=environment["config"], gpu_sku=gpu_sku, knobs=knobs)
-    facts = _lawCardFacts(preparation, environment, outputTokens,
-                          cards=capacityCards, contexts=capacityContexts,
-                          publicCapacity=publicCapacity)
-    if "refused" in facts:
-        return facts
-    return {**content, **facts}
-
-
-def joinMeasureViews(law: Mapping[str, Any],
-                     views: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """A law kept apart from its measure tables (`splitMeasureViews`) with
-    them put back: `views` by view, each the record `splitMeasureViews`
-    made."""
-    decode = dict(law["phases"]["decode"])
-    decode["measurePoints"] = {"views": {
-        view: table["phases"]["decode"]["measurePoints"]["views"][view]
-        for view, table in views.items()}}
-    return {**{k: v for k, v in law.items() if k != "measureViews"},
-            "phases": {**law["phases"], "decode": decode}}
-
-
-def sheetCards() -> Tuple[str, ...]:
-    """Every card of the sheet a walk can be priced on (it states its
-    memory): the cards a law's public points are every one of
-    (`servingLawRecord`)."""
-    return tuple(gpu.sku for gpu in load_gpu_specs()
-                 if hbm_bytes(gpu) is not None)
 
 
 def servingLawCapacity(environment: Mapping[str, Any], *, gpu_sku: str,
                        parallel: Any,
                        capacityCards: Sequence[str] = (),
                        capacityContexts: Sequence[int] = ()) -> list[Any]:
-    """The plain (non-speculative) capacity facts without a phase law: what
-    a speculating walk's record states as its `capacity`
-    (`servingLawRecord(publicCapacity=)`), its preparation also loading the
-    draft stack (`draft_capacity`)."""
+    """The plain (non-speculative) capacity facts without a phase law.
+
+    A speculative record's decode law already covers K=0 through its
+    `s_verify` symbol, but its preparation also loads the draft stack. Capacity
+    keeps both answers: this plain one and the drafted one
+    (`servingLawRecord.draft_capacity`)."""
     knobs = CapacityKnobs.from_kwargs(environment, envelope=frozenset({
         "config", "gpu_sku", "avg_output_tokens", "prefill_batch_size",
         "decode_batch_size", "prefill_chunk_size"}))
@@ -1331,9 +1106,8 @@ def servingLawCapacity(environment: Mapping[str, Any], *, gpu_sku: str,
         contexts=capacityContexts or (1024,),
         prefillChunkSize=environment.get("prefill_chunk_size"))
 
-
 def _capacityAt(record: Mapping[str, Any], card: Card, context: int):
-    for item in record["cards"]["capacity"]:
+    for item in record.get("capacity") or ():
         if item["gpu_sku"] == card.sku and item["context"] == context:
             return item
     raise KeyError(
@@ -1388,53 +1162,15 @@ def servingLawPhaseView(record: Mapping[str, Any], name: str, *, batch: int,
 
 
 def _lawPoint(cardValues: Mapping[str, float], *, batch: int, context: int,
-              outputTokens: int, prefixCached: int, verifyWidth: int,
-              draftForwards: int = 0) -> dict:
+              outputTokens: int, prefixCached: int, verifyWidth: int) -> dict:
     """The binding a phase's law is evaluated at: the card, then the
-    request's batch, context, output length, prefix, verify width and the
-    draft forwards a step runs (`draftForwardsLaw`)."""
+    request's batch, context, output length, prefix and verify width."""
     return {
         **cardValues, "B": max(1, batch), "s_input": context,
         "s_output": outputTokens, "s_prefix": int(prefixCached),
-        "s_verify": verifyWidth, "draft_forwards": int(draftForwards),
+        "s_verify": verifyWidth,
         "rho": 1,
     }
-
-
-def _checkPoint(record: Mapping[str, Any], name: str,
-                point: Mapping[str, Any], *, countDraft: bool = False) -> None:
-    """Refuse reading a phase's law at a point its walk is not right at
-    (`WalkDomain.admit`, the draft's too when it is counted): a count the
-    walk took as a number read at another (a width-1 walk at a speculative
-    width), or a point it dispatches otherwise — another walk.
-    `batch_sweep.rows_at` refuses the same move of rows."""
-    phase = record["phases"][name]
-    WalkDomain.from_json(phase["domain"]).admit(point)
-    if countDraft:
-        WalkDomain.from_json(phase["draftDomain"]).admit(
-            SpeculativeDraft.forward_point(point))
-
-
-def servedCapacity(plain: Any, drafted: Any, countDraft: bool) -> Any:
-    """The capacity facts a point is served under: the drafted ones when the
-    draft is counted — its stack's cache is kept beside the backbone's —
-    else the plain ones. The one answer to "which capacity"; counting a
-    draft there are no drafted facts for is refused."""
-    if not countDraft:
-        return plain
-    if drafted is None:
-        raise ValueError(
-            "the serving law has no draft graph: a step with the draft "
-            "counted has nothing to price it with")
-    return drafted
-
-
-def _capacityRecord(record: Mapping[str, Any],
-                    countDraft: bool) -> Mapping[str, Any]:
-    """`servedCapacity` of a record, as `_capacityAt` reads it."""
-    cards = record["cards"]
-    return {"cards": {"capacity": servedCapacity(
-        cards["capacity"], cards.get("draft_capacity"), countDraft)}}
 
 
 def _servingLawPoint(record: Mapping[str, Any], *, facts: Mapping[str, Any],
@@ -1447,7 +1183,6 @@ def _servingLawPoint(record: Mapping[str, Any], *, facts: Mapping[str, Any],
                      verifyWidth: int,
                      draftTokens: int, acceptanceRate: float,
                      prefillTimes: dict[tuple[int, int, int, int], float],
-                     countDraft: bool = False,
                      floorForms: bool = False) -> dict:
     # The `max` sentinel resolves through the rung like every other max
     # shape (`max_batch_rung`): the point the panels draw is the rung,
@@ -1464,10 +1199,7 @@ def _servingLawPoint(record: Mapping[str, Any], *, facts: Mapping[str, Any],
         graph = graphs[name]
         point = _lawPoint(cardValues, batch=batch, context=context,
                           outputTokens=outputTokens,
-                          prefixCached=prefixCached, verifyWidth=verifyWidth,
-                          draftForwards=Speculation(draftTokens, count_draft=countDraft).draft_forwards)
-        _checkPoint(record, name, point,
-                    countDraft=countDraft and name == "decode")
+                          prefixCached=prefixCached, verifyWidth=verifyWidth)
         if name == "prefill":
             key = (int(context), int(prefixCached), prefillB,
                    int(verifyWidth))
@@ -1534,15 +1266,15 @@ def servingLawPoint(record: Mapping[str, Any], *, card: Card,
                     prefixCached: int = 0,
                     verifyWidth: int = 1,
                     draftTokens: int = 0,
-                    countDraft: bool = False,
                     acceptanceRate: float = 1.0,
                     comm_latency_us: float, launch_floor_us: float) -> dict:
     """One served point on `card`, derived from the law and the card's
     capacity facts. `card` must walk as the record's walk card does
-    (`cardBinding`, the one place a card enters a law). `countDraft` counts
-    the draft's K forwards in the step (draft + target); off, the step is the
-    target's verify alone."""
-    facts = _capacityAt(_capacityRecord(record, countDraft), card, context)
+    (`cardBinding`, the one place a card enters a law)."""
+    draftCapacity = (
+        {"capacity": record["draft_capacity"]} if draftTokens
+        and "draft_capacity" in record else record)
+    facts = _capacityAt(draftCapacity, card, context)
     return _servingLawPoint(
         record, facts=facts,
         cardValues=cardBinding(
@@ -1557,18 +1289,20 @@ def servingLawPoint(record: Mapping[str, Any], *, card: Card,
         prefillBatch=prefillBatch, prefixCached=prefixCached,
         verifyWidth=verifyWidth,
         draftTokens=draftTokens, acceptanceRate=acceptanceRate,
-        countDraft=countDraft, prefillTimes={})
+        prefillTimes={})
 
 
 def servingLawCapacityFacts(record: Mapping[str, Any], *, card: Card,
                             contexts: Sequence[int],
-                            countDraft: bool = False) -> dict[int, dict[str, Any]]:
+                            draftTokens: int = 0) -> dict[int, dict[str, Any]]:
     """The capacity facts a serving projection needs, by context.
 
     The law is not read here: this is the cheap existence half of a
     projection, asked before any point is priced.
     """
-    capacityRecord = _capacityRecord(record, countDraft)
+    capacityRecord = (
+        {"capacity": record["draft_capacity"]} if draftTokens
+        and "draft_capacity" in record else record)
     return {int(context): dict(_capacityAt(capacityRecord, card, int(context)))
             for context in contexts}
 
@@ -1580,7 +1314,6 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
                      prefixCached: int | Sequence[int] = 0,
                      verifyWidth: int | Sequence[int] = 1,
                      draftTokens: int = 0,
-                     countDraft: bool = False,
                      acceptanceRate: float = 1.0,
                      comm_latency_us: float, launch_floor_us: float,
                      servedOnly: bool = False,
@@ -1591,9 +1324,7 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
     This is not a second walk: it reads the same two graphs as
     ``servingLawPoint``. The grid only changes what is shared — the card
     binding, each context's capacity fact and each context's prefill chunk
-    schedule — and binds each context's prefix and verify width. A point
-    outside the law's walk domain (`_checkPoint`) is None: another walk's to
-    answer, the rest of the grid read. With
+    schedule — and binds each context's prefix and verify width. With
     ``servedOnly``, capacity is asked before the law is evaluated; a missing
     capacity fact is an absent point, as a reader of one point already
     treats its exception as absence. With ``floorForms``, each point's
@@ -1622,7 +1353,6 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
         raise ValueError("verifyWidth must name one width per context")
     graphs = {name: LawGraph.from_json(record["phases"][name]["law"])
               for name in ("prefill", "decode")}
-    capacityRecord = _capacityRecord(record, countDraft)
     prefillTimes: dict[tuple[int, int, int, int], float] = {}
     out: list[list[dict | None]] = []
     # Every decode point's floor form, the program run once per floor
@@ -1632,7 +1362,10 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
     decodePoints: list[dict] = []
     for context_index, context in enumerate(contexts):
         try:
-            facts = _capacityAt(capacityRecord, card, int(context))
+            facts = _capacityAt(
+                {"capacity": record["draft_capacity"]} if draftTokens
+                and "draft_capacity" in record else record,
+                card, int(context))
         except KeyError:
             continue    # the loop below answers a missing capacity fact
         for batch_index, decodeBatch in enumerate(decodeBatches):
@@ -1649,13 +1382,15 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
                        else max_batch_rung(facts["max_decode_batch"])),
                 context=int(context), outputTokens=outputTokens,
                 prefixCached=int(prefixes[context_index]),
-                verifyWidth=int(widths[context_index]),
-                draftForwards=Speculation(draftTokens, count_draft=countDraft).draft_forwards))
+                verifyWidth=int(widths[context_index])))
     decodeForms = dict(zip(
         decodeKeys,
         graphs["decode"].floorForm_batch(decodePoints, floorCard)
         if decodePoints else (), strict=True))
     for context_index, context in enumerate(contexts):
+        capacityRecord = (
+            {"capacity": record["draft_capacity"]} if draftTokens
+            and "draft_capacity" in record else record)
         prefixCached = int(prefixes[context_index])
         verifyWidth = int(widths[context_index])
         try:
@@ -1677,23 +1412,16 @@ def servingLawPoints(record: Mapping[str, Any], *, card: Card,
             prefillBatch = (
                 prefillBatches if isinstance(prefillBatches, int)
                 else prefillBatches[i])
-            try:
-                point = _servingLawPoint(
-                    record, facts=facts, cardValues=cardValues,
-                    floorCard=floorCard,
-                    graphs=graphs, context=int(context),
-                    outputTokens=outputTokens,
-                    decodeBatch=decodeBatch, prefillBatch=prefillBatch,
-                    prefixCached=prefixCached, verifyWidth=verifyWidth,
-                    draftTokens=draftTokens, countDraft=countDraft,
-                    acceptanceRate=acceptanceRate, prefillTimes=prefillTimes,
-                    floorForms=floorForms,
-                    precomputedForm=decodeForms[(context_index, i)])
-            except AnotherWalk:
-                # Not this law's point: absent here, another walk's to
-                # answer — the rest of the grid stands.
-                row.append(None)
-                continue
+            point = _servingLawPoint(
+                record, facts=facts, cardValues=cardValues,
+                floorCard=floorCard,
+                graphs=graphs, context=int(context), outputTokens=outputTokens,
+                decodeBatch=decodeBatch, prefillBatch=prefillBatch,
+                prefixCached=prefixCached, verifyWidth=verifyWidth,
+                draftTokens=draftTokens,
+                acceptanceRate=acceptanceRate, prefillTimes=prefillTimes,
+                floorForms=floorForms,
+                precomputedForm=decodeForms[(context_index, i)])
             row.append(without_step(point, ())
                        if facts.get("infeasibility_reason") else point)
         out.append(row)
@@ -1723,71 +1451,18 @@ class FloorCard:
             (comm_latency_us * 1e-6, launch_floor_us * 1e-6))
 
 
-def recordOn(record: Mapping[str, Any], card: Card) -> Mapping[str, Any]:
-    """`record` read on `card` — or `OtherCard` unless it states `card`'s
-    facts (`cards`, its producer's cards) and its laws are right there
-    (`_lawOn`). The one road a card enters a record (`cardBinding`, the
-    projections and the measure reader go through it)."""
-    if card.sku not in {fact["gpu_sku"]
-                        for fact in record["cards"]["capacity"]}:
-        raise OtherCard(
-            f"the record states no capacity on {card.sku}: another environment's")
-    _lawOn(record, card)
-    return record
-
-
-def lawDomain(record: Mapping[str, Any]) -> WalkDomain:
-    """Where every walk `record`'s laws are read off is right — each
-    phase's decisions and its stored providers' (`cardDomain`,
-    `dispatchDomain`), and a nested speculating record's: what a producer
-    orders kept records by (`WalkDomain.canonical_key`)."""
-    out = WalkDomain()
-    for phase in record["phases"].values():
-        if phase:
-            out = out.meet(WalkDomain.from_json(phase["cardDomain"])).meet(
-                WalkDomain.from_json(phase["dispatchDomain"]))
-    nested = record.get("speculating")
-    return out.meet(lawDomain(nested)) if nested else out
-
-
-def _lawOn(record: Mapping[str, Any], card: Card) -> dict[str, Any]:
-    """`record`'s laws — its content, without its cards' facts (`cards`, its
-    producer's: no caller can read another environment's facts off this
-    value) — read on `card`, or `OtherCard` unless the card answers every decision the
-    record's walks and stored providers took alike (`cardDomain`,
-    `dispatchDomain`) and leaves the residual the record publishes
-    (`domain`, `draftDomain`: its points and tables are that residual's).
-    What a producer asks of another card's record whose content it would
-    publish with its own cards' facts (`servingLawOnCards`); a reader of
-    the record's numbers asks `recordOn`. Shares `WalkDomain.restrict`
-    with the estimate's gate (`capacity.walks_on`)."""
-    env = card.environment
-    for name, phase in record["phases"].items():
-        if not phase:
-            continue
-        whole = WalkDomain.from_json(phase["cardDomain"])
-        provided = WalkDomain.from_json(phase["dispatchDomain"])
-        published = WalkDomain.from_json(phase["domain"]).meet(
-            WalkDomain.from_json(phase["draftDomain"]))
-        if (whole.contradicts(env) or provided.contradicts(env)
-                or whole.restrict(env) != published):
-            raise OtherCard(
-                f"the record's {name} walk took {whole.to_json()} "
-                f"(providers {provided.to_json()}), which {card.sku} answers "
-                f"otherwise ({env}): another record")
-    return {k: v for k, v in record.items() if k != "cards"}
-
-
 def cardBinding(record: Mapping[str, Any], card: Card, *,
                 comm_latency_us: float, launch_floor_us: float,
                 dtypes: Sequence[str] = ()) -> dict[str, float]:
     """The card half of a law graph's inputs — `card`'s peaks, bandwidth and
-    fabric — for a card the record is right on (`recordOn`), refused for any
-    other: a law's terms are one walk's rows, and a card that answers one of
-    its decisions otherwise runs other rows (another kernel, another
-    activation format). Its symbols would bind and the number would look
-    right."""
-    recordOn(record, card)
+    fabric — for a card of the class the record's rows were walked on
+    (`walked_on`), refused for any other (`Card.refuse_unless_one_class`).
+
+    The one door a card enters a law through, so the rule is asked here and
+    not by each projection: a law's terms are one walk's rows, and a card of
+    another class runs other rows (another kernel, another activation
+    format). Its symbols would bind and the number would look right."""
+    Card.of(record["walked_on"]).refuse_unless_one_class(card)
     gpu = card.spec
     fabric = card.fabric(comm_latency_us * 1e-6)
     out: dict[str, float] = {

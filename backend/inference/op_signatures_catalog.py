@@ -2980,19 +2980,6 @@ register_signature(OpSignature(
     doc="Sum over one axis: x[rows, d_reduce, d_model] → y[rows, d_model].",
 ))
 
-# Same tensor walk as the sum, a compare instead of an add: timed on the
-# axis the graph reduces, for the same reason.
-register_signature(OpSignature(
-    name="max_reduce",
-    binds_ops=("max_reduce",),
-    inputs=(
-        TensorLayout("x", (("B", "s_query"), "d_reduce", "d_model")),
-    ),
-    dtype_slots=("activation",),
-    shape_projection="reduce_axis",
-    doc="Max over one axis: x[rows, d_reduce, d_model] → y[rows, d_model].",
-))
-
 
 def _binary_act(name: str, doc: str, first=0) -> None:
     """`first`: the operand `a` is — a primitive op's position 0, or the
@@ -3329,8 +3316,20 @@ register_signature(OpSignature(
     inputs=(_HC_RESIDUAL, _HC_FN,
             TensorLayout("scale", (3,), role="metadata"),
             TensorLayout("base", (_HC_MIX,), role="metadata")),
+    # Named, not positional: the fusion's operands are its pattern's
+    # ports, and a position means a different tensor the day the
+    # pattern gains one (`op_signatures` refuses positions here).
     engine_inputs=(("residual", _HC_RESIDUAL_ENGINE),
                    ("mix_weight", _HC_FN)),
+    # The copy count is an axis no tensor of the SPLIT carries — the mix
+    # vector is one `n²+2n` row per token — and the Sinkhorn rounds are
+    # work: the kernel alternates a row and a column normalisation over
+    # the `n_hidden_copies²` block that many times. Measured on a 910C
+    # die at T=1024, 20 rounds against 100 is 119.2 us against 164.0, so
+    # two iteration counts are two measurements and the count is in the
+    # identity. The deployment's value is the checkpoint's, read at the
+    # fields the framework binding names
+    # (`FrameworkBinding.hc_sinkhorn_iters_from`).
     structural_axes=("n_hidden_copies", "sinkhorn_repeat"),
     dtype_slots=("activation",),
     doc=("Hyper-connection PRE-mix, whole, as ONE launch: flatten the "

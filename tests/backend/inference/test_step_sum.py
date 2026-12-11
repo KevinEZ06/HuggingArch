@@ -377,7 +377,7 @@ class TestTheCardFormIsTheLaw:
     """A step's card form (`CardForm`) is its rows' laws with the card left
     free: bound to a card (`capacity.floor_form_on`) it is the step an
     estimate on that card publishes, at any floors — the walk's own card,
-    and another card of its environment (`card.Card.environment`)."""
+    and another card of its class (`framework_bindings.card_class`)."""
 
     def test_a_counted_draft_weighs_its_collectives_hops_too(self):
         """The MTP draft's forwards weigh every term of a draft row — the
@@ -431,12 +431,13 @@ class TestTheCardFormIsTheLaw:
             assert ph["hop_latency_s"] == pytest.approx(4.4e-6)
             assert ph["latency_s"] > 0
 
-    def test_on_another_card_of_its_environment_it_is_that_cards_estimate(self):
+    def test_on_another_card_of_its_class_it_is_that_cards_estimate(self):
         """The rows walked on H100 bound to H200 — another HBM bandwidth,
         the collectives' ranges re-decided on its fabric — are what an
         estimate walked on H200 publishes."""
-        from backend.inference.card import Card
-        assert Card.of("H100-SXM").environment == Card.of("H200").environment
+        from backend.inference.framework_bindings import card_class
+        from backend.inference.gpu_specs import get_gpu
+        assert card_class(get_gpu("H100-SXM")) == card_class(get_gpu("H200"))
         parallel = ParallelConfig(tp_attention=2, tp_dense_ffn=2,
                                   dp_attention=2, ep_moe=4)
         walked = _estimates("Qwen/Qwen3-30B-A3B", "H100-SXM", parallel,

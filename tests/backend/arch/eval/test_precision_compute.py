@@ -16,9 +16,6 @@ from functools import lru_cache
 
 import pytest
 
-from backend.arch.eval.domain import Answers
-from backend.inference.framework_bindings import CardEnvironment
-
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -139,55 +136,18 @@ def test_mma_family_ladders_are_an_explicit_launch_semantics():
             mma_dtypes=("F8_E4M3", "MXFP4"),
             promotion_ladder=ladder)
 
-    card = Answers(CardEnvironment(90, "cuda", frozenset({"fp8", "bf16"})))
-    default = precision.on_card(card).with_launches([launch(ladder=False)])
+    default = precision.with_launches(
+        [launch(ladder=False)], peak_families=("fp8", "bf16"))
     assert default._launch_for(node.role, "", reps) is None
     assert default.launch_gap(node.role, "", reps) == (
         "missing_card_mma:1:MXFP4")
     assert default.launch_promotion_ladder(node.role, "", reps) is False
 
-    ladder = precision.on_card(card).with_launches([launch(ladder=True)])
+    ladder = precision.with_launches(
+        [launch(ladder=True)], peak_families=("fp8", "bf16"))
     assert ladder._launch_for(node.role, "", reps) is not None
     assert ladder.mma_dtypes(node.role, "", reps) == ("F8_E4M3", "MXFP4")
     assert ladder.launch_promotion_ladder(node.role, "", reps) is True
-
-
-def test_a_matmul_runs_at_what_its_card_lists_of_its_launch():
-    """`runs_at` — the dtype a matmul runs at on the card and whether its
-    activation converts there — asks the card each family the taken launch
-    declares. A ladder promotes to the widest family the card lists, still
-    converting (Humming on Hopper); with none of them listed the matmul
-    runs weight-only at the edge, no conversion (Marlin pre-Hopper); a
-    default launch needing a missing family is never taken at all."""
-    precision, node, reps = _reps("openai__gpt-oss-20b",
-                                  "mlp.experts.gate_up_proj")
-    scheme = reps[0].resident.scheme.name
-
-    def runs(peaks, *, ladder=True):
-        card = Answers(CardEnvironment(90, "cuda", frozenset(peaks)))
-        return precision.on_card(card).with_launches([PrecisionLaunch(
-            schemes=(scheme,), requested_activation_formats=(),
-            activation_format="fp8_token_group128_ue8m0",
-            compute_dtype="F8_E4M3", mma_dtypes=("F8_E4M3", "MXFP4"),
-            promotion_ladder=ladder)]).runs_at(node.role, "", reps)
-
-    declared = precision.compute_dtype(node.role, "", reps)
-    assert runs({"fp8", "fp4", "bf16"}) == ("F8_E4M3", True, True)
-    assert runs({"fp8", "bf16"}) == ("F8_E4M3", True, True)
-    assert runs({"fp4", "bf16"}) == ("MXFP4", True, True)
-    # No rung listed, or a default launch short of a family: the launch is
-    # not taken, and the matmul runs as the checkpoint declares.
-    assert runs({"bf16"}) == (declared, True, True)
-    assert runs({"fp8", "bf16"}, ladder=False) == (declared, True, True)
-
-    # An FP8 checkpoint on a card with no FP8 column: weight-only, at the
-    # edge, no conversion (vLLM's FP8 Marlin path on pre-Hopper).
-    fp8, fp8_node, fp8_reps = _reps("deepseek-ai__DeepSeek-V3",
-                                    "self_attn.q_b_proj")
-    ampere = fp8.on_card(Answers(CardEnvironment(
-        80, "cuda", frozenset({"bf16", "fp16", "fp32", "int8"}))))
-    assert ampere.runs_at(fp8_node.role, "", fp8_reps) == (
-        fp8.edge_dtype(fp8_node.role, ""), False, True)
 
 
 # -- the conversion (§3.7) --------------------------------------------------
@@ -250,7 +210,7 @@ def _conversion_rows(name: str, *, framework, phase="prefill"):
     result = analyze(
         resolve_snapshot(name), parallel=ParallelConfig(), batch_size=1,
         avg_input_tokens=256, avg_output_tokens=0, phase=phase,
-        framework_binding=FRAMEWORK_BINDINGS[framework] if framework else None, breakdown=True, gpu=None)
+        framework_binding=FRAMEWORK_BINDINGS[framework] if framework else None, breakdown=True)
     precision = result.analysis.resolved_precision
     program = result.program
     walked = result.analysis.formats.values
@@ -429,7 +389,7 @@ def _cast_records(name: str, *, framework, phase="prefill"):
         resolve_snapshot(name), parallel=ParallelConfig(), batch_size=1,
         avg_input_tokens=256, avg_output_tokens=0, phase=phase,
         framework_binding=FRAMEWORK_BINDINGS[framework] if framework else None,
-        breakdown=True, gpu=None)
+        breakdown=True)
     program = result.program
     layer = traffic_layer.derive(result.analysis, program=program,
                                  rewrite=result.rewrite)
@@ -471,7 +431,7 @@ def test_a_surviving_conversion_is_published_as_the_launch_it_is():
         resolve_snapshot("deepseek-ai__DeepSeek-V3"),
         parallel=ParallelConfig(), batch_size=1,
         avg_input_tokens=256, avg_output_tokens=0, phase="prefill",
-        framework_binding=None, breakdown=True, gpu=None)
+        framework_binding=None, breakdown=True)
     layer = traffic_layer.derive(result.analysis)
     casts = []
     for uid, flow in layer.values.items():
@@ -507,18 +467,15 @@ def test_an_absorbed_conversion_publishes_no_launch():
 
 def _dsv4_precision(framework: str | None):
     """DeepSeek-V4-Flash's resolved precision as the serving path hands it,
-    with and without a deployed framework (deployed on a B200, named beside
-    the binding)."""
+    with and without a deployed framework."""
     from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
-    from backend.inference.gpu_specs import get_gpu
     from backend.inference.pipeline import analyze
 
     binding = (None if framework is None else get_binding(framework).deployed(
-        ServingDeployment.at(activation_dtype="BF16")))
+        ServingDeployment.at(gpu_sku="B200", activation_dtype="BF16")))
     result = analyze(resolve_snapshot("deepseek-ai__DeepSeek-V4-Flash"),
                      parallel=ParallelConfig(), framework_binding=binding,
-                     gpu=None if framework is None else get_gpu("B200"),
                      batch_size=1, avg_input_tokens=128, avg_output_tokens=1,
                      phase="prefill", breakdown=False)
     return result.analysis.resolved_precision
@@ -661,19 +618,17 @@ def test_the_as_shipped_column_keeps_the_launches_selection_environment():
     dtype: under no profile at all, the file's answer and the deployment's
     answer are the same answer."""
     program = shared_program("deepseek-ai__DeepSeek-V4-Flash")
-    from backend.inference.gpu_specs import get_gpu
-
-    card = CardEnvironment.of(get_gpu("H100-SXM"))
-    binding = get_binding("vllm").deployed(
-        ServingDeployment.at(activation_dtype="BF16"))
+    deployment = ServingDeployment.at(gpu_sku="H100-SXM",
+                                      activation_dtype="BF16")
+    binding = get_binding("vllm").deployed(deployment)
     walk = shared_walk(Deployment(program).at(batch=1, input_tokens=16))
-    served = replace(walk, precision=walk.resolved_precision.on_card(
-        Answers(card)).with_launches(
+    served = replace(walk, precision=walk.resolved_precision.with_launches(
         binding.precision_launches_for(),
+        peak_families=deployment.peak_families,
         unavailable_launches=binding.unavailable_precision_launches_for()))
     assert served.resolved_precision.launches, "the card took a launch"
-    assert served.shipped_precision.card.env == card, (
-        "the as-shipped side kept the card")
+    assert served.shipped_precision.launch_peak_families == (
+        deployment.peak_families), "the as-shipped side kept the card"
     rows = {row["selector"]: row
             for row in served.precision_effective()["effective"]
             if row["category"] == "compute"}

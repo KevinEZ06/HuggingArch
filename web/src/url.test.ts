@@ -5,10 +5,9 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
-  inferenceHref, linkableDeployment, mergeHash, playgroundCompareHref, playgroundSearch, readHash,
-  readPlaygroundState, RETIRED_PRECISION_KEYS, type InferHash, type PlaygroundPick,
+  mergeHash, playgroundCompareHref, playgroundSearch, readHash, readPlaygroundState,
+  RETIRED_PRECISION_KEYS, type InferHash, type PlaygroundPick,
 } from "./url";
-import { parallelOf } from "./parallel";
 
 const emptyInferHash = (): InferHash =>
   Object.fromEntries([
@@ -121,85 +120,4 @@ describe("playground picks", () => {
     expect(playgroundCompareHref([{ name: "moe_ffn", model_id: null, call: null }]))
       .toBe("/playground.html?pick=moe_ffn");
   });
-});
-
-describe("inferenceHref", () => {
-  // A point on another page's chart becomes a plan on this one. What is
-  // pinned here is that the link names the WHOLE deployment: a key the
-  // link leaves out is a key the Inference page fills in for itself, and
-  // the plan that opens is then not the point that was clicked.
-  const par = parallelOf({ ep_moe: 8, dp_attention: 8 });
-  /** A built link read back the way a browser would: from its `#`. */
-  const linkParams = (href: string) => params(href.slice(href.indexOf("#")));
-
-  test("the link names the card, the context, the batch and every axis", () => {
-    const p = linkParams(inferenceHref("deepseek-ai/DeepSeek-V3",
-      { gpu: "H100-SXM", seq: 4096, batch: 64, par }));
-    expect(p.get("model")).toBe("deepseek-ai/DeepSeek-V3");
-    expect(p.get("gpu")).toBe("H100-SXM");
-    expect(p.get("in_tok")).toBe("4096");
-    expect(p.get("dec_batch")).toBe("64");
-    expect(p.get("ep")).toBe("8");
-    expect(p.get("dp_attn")).toBe("8");
-  });
-
-  test("an axis of one is still named", () => {
-    // Naming no axis lets the page seed its own default deployment —
-    // which is a different deployment under the clicked point's name.
-    const p = linkParams(inferenceHref("m", { par: parallelOf({}) }));
-    for (const k of ["tp_attn", "tp_ffn", "tp_moe", "ep", "cp", "pp", "dp_attn", "dp_rep"]) {
-      expect(p.get(k)).toBe("1");
-    }
-  });
-
-  test("what the point was priced under rides along", () => {
-    const p = linkParams(inferenceHref("m", { par }, {
-      out_tok: "256", comm_lat: "2", launch_floor: "1.5",
-      spec_mode: "custom", spec_drafts: "7", spec_alpha: "0.8", spec_draft: "recursive",
-    }));
-    expect(p.get("out_tok")).toBe("256");
-    expect(p.get("comm_lat")).toBe("2");
-    expect(p.get("launch_floor")).toBe("1.5");
-    expect([p.get("spec_mode"), p.get("spec_drafts"), p.get("spec_alpha"), p.get("spec_draft")])
-      .toEqual(["custom", "7", "0.8", "recursive"]);
-  });
-
-  test("a floor of exactly zero is written, not dropped as falsy", () => {
-    // A reader who priced a frontier with no launch floor gets that same
-    // floor on the plan; dropping "0" would hand the page the server's
-    // default and quietly price the point differently.
-    const p = linkParams(inferenceHref("m", { par }, {
-      comm_lat: "0", launch_floor: "0" }));
-    expect([p.get("comm_lat"), p.get("launch_floor")]).toEqual(["0", "0"]);
-  });
-
-  test("it refuses a layout with an axis it has no key for", () => {
-    // `ParallelConfig` grows axes without growing fields; a link that
-    // dropped one would open a deployment that is not the point.
-    expect(linkableDeployment({ ...parallelOf({ ep_moe: 8 }), cp_scheme: "pcp" })).toBe(true);
-    // At its identity there is nothing to say, so nothing is lost.
-    expect(linkableDeployment({ ...parallelOf({}), dcp: 1, world_degrees: {} })).toBe(true);
-    expect(linkableDeployment({ ...parallelOf({}), dcp: 2 })).toBe(false);
-    expect(linkableDeployment({ ...parallelOf({}), sequence_parallel: true })).toBe(false);
-    expect(linkableDeployment({ ...parallelOf({}), world_degrees: { indexer: 4 } })).toBe(false);
-    expect(linkableDeployment(null)).toBe(false);
-  });
-
-  test("the CP scheme rides along, because the two pages only agree on it by default", () => {
-    const p = linkParams(inferenceHref("m", { par: parallelOf({ cp: 2 }), cpScheme: "layersplit" }));
-    expect(p.get("cp_scheme")).toBe("layersplit");
-    expect(p.get("cp")).toBe("2");
-  });
-
-  test("it lands on the Inference page, and the model survives a slash", () => {
-    const href = inferenceHref("deepseek-ai/DeepSeek-V3", {});
-    expect(href.startsWith("/inference.html#")).toBe(true);
-    expect(href).toContain("model=deepseek-ai%2FDeepSeek-V3");
-    expect(readHashOf(href).model).toBe("deepseek-ai/DeepSeek-V3");
-  });
-
-  function readHashOf(href: string): Partial<InferHash> {
-    vi.stubGlobal("window", { location: { hash: href.slice(href.indexOf("#")) } });
-    return readHash();
-  }
 });

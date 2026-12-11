@@ -27,12 +27,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from tests.snapshots import resolve_snapshot
 
-from backend.arch.eval.domain import Answers
 from backend.arch.precision_profile import PRESETS, PrecisionProfile
-from backend.inference.framework_bindings import (CardEnvironment,
-                                                  ServingDeployment,
-                                                  get_binding)
-from backend.inference.gpu_specs import get_gpu
+from backend.inference.framework_bindings import ServingDeployment, get_binding
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.serving import rewrite_serving_graph
 from backend.inference.step_eval import evaluate_step
@@ -61,10 +57,8 @@ def _launches(model_id: str, framework: str, *, phase: str = "decode",
         resolve_snapshot(model_id), ParallelConfig(), phase=phase, batch=1,
         input_tokens=512, output_tokens=64, precision=precision).analysis
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        activation_dtype=analysis.precision.model_dtype))
-    serving = rewrite_serving_graph(
-        analysis, framework_binding=binding,
-        answers=Answers(CardEnvironment.of(get_gpu("H100-SXM"))))
+        gpu_sku="H100-SXM", activation_dtype=analysis.precision.model_dtype))
+    serving = rewrite_serving_graph(analysis, framework_binding=binding)
     pre = serving.pre_program
     launches: Dict[str, List[Tuple[str, ...]]] = {}
     for node in serving.program.nodes():

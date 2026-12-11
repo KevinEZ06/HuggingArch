@@ -217,7 +217,7 @@ class TestTheWalkSaysHowTheCacheIsStored(unittest.TestCase):
                          parallel=ParallelConfig(), avg_input_tokens=64,
                          avg_output_tokens=0, phase="decode",
                          framework_binding=get_binding(DEFAULT_FRAMEWORK),
-                         breakdown=True, gpu=None)
+                         breakdown=True)
         identity = RowIdentity(result, kv_block_size=64)
         cells = []
         for row in result.per_op_timing:

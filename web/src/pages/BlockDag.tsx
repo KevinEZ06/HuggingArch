@@ -264,10 +264,6 @@ export type BlockNode = {
   formal?: number;
   child_edges?: BlockEdge[];
   is_source?: boolean;
-  /** The node's identity in the walk that produced this graph — the same
-   *  `uid` a per-op row of that walk carries, which is how a row is joined
-   *  to the launch it priced (`findFusedNode`). */
-  uid?: number;
   // The serving graph's fused kernels name the fusion they stand for.
   fused?: string;
   /** Set only on a Fused graph node carrying its runtime-table row. */

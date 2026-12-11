@@ -52,10 +52,10 @@ def _resolve(snapshot: str):
 
 def _peak(resolved, **parallel):
     from backend.inference.step_eval import estimate_peak_activation
-    from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+    from backend.inference.framework_bindings import get_binding
     from backend.inference.parallel_config import ParallelConfig
     return estimate_peak_activation(
-        resolved, batch=1, seq_len=SEQ, card=UNKNOWN_CARD,
+        resolved, batch=1, seq_len=SEQ,
         parallel=ParallelConfig(**parallel) if parallel else None,
         framework_binding=get_binding("vllm"),
     )

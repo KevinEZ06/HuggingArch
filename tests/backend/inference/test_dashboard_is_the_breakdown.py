@@ -34,7 +34,6 @@ from backend.inference.capacity import estimate_pending
 from backend.inference.framework_bindings import (DEFAULT_FRAMEWORK,
                                                   ServingDeployment,
                                                   get_binding)
-from backend.inference.gpu_specs import get_gpu
 from backend.inference.module_rows import physical_module_rows
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.pipeline import analyze
@@ -105,18 +104,18 @@ def _serving_graft_flops(resolved, phase: str, rows) -> dict:
     attributed to the carrier row.
 
     Read off a re-run of the phase's serving walk (`pipeline.analyze`)
-    under the estimate's own binding (the default framework's, deployed at
-    the request's activation dtype) on the request's card — guarded to reproduce the
+    under the estimate's own binding (the default framework's, deployed on
+    the request's card and activation dtype) — guarded to reproduce the
     estimate's table row for row, so the uids the graft shares are keyed
     by are the table's.
     """
     step = evaluate_step(resolved, ParallelConfig(), phase=phase, batch=BATCH,
                          input_tokens=PROMPT, output_tokens=0)
     binding = get_binding(DEFAULT_FRAMEWORK).deployed(ServingDeployment.at(
+        gpu_sku="B200",
         activation_dtype=step.analysis.resolved_precision.model_dtype))
     result = analyze(step.spec, parallel=ParallelConfig(), step_eval=step,
-                     framework_binding=binding, gpu=get_gpu("B200"),
-                     breakdown=True)
+                     framework_binding=binding, breakdown=True)
     mine = physical_module_rows(result, result.per_op_timing)
 
     def identity(row) -> tuple:

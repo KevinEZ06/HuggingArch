@@ -25,7 +25,7 @@ def test_the_clamped_swiglu_rows_carry_the_models_bound():
         json.loads(path.read_text())["config"], model_id=model_id)
     result = analyze(resolved, parallel=ParallelConfig(),
                      framework_binding=get_binding("vllm"),
-                     batch_size=1, avg_input_tokens=128, avg_output_tokens=0, breakdown=True, gpu=None)
+                     batch_size=1, avg_input_tokens=128, avg_output_tokens=0, breakdown=True)
     pre = [r for r in result.pre_per_op_timing if r["op"] == "clamp"]
     post = [r for r in result.per_op_timing
             if r["op"] == "silu_and_mul_with_clamp"]

@@ -35,7 +35,7 @@ from backend.arch.eval.launch import FusedNode
 from backend.arch.eval.program import Program
 from backend.arch.eval.transforms import Deployment
 from backend.arch.eval.values import product
-from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+from backend.inference.framework_bindings import get_binding
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from tests.snapshots import resolve_snapshot, shared_loader
 
@@ -76,7 +76,7 @@ def _behind(src: Any, edges: Edges, shapes: Any) -> Optional[Any]:
 def test_a_fused_input_is_charged_the_tensor_behind_its_views(model_id, framework):
     resolved = resolve_snapshot(model_id, shared_loader())
     analysis = (Deployment(Program.of(resolved)).at(batch=1, input_tokens=1024)
-                .fused(Framework.of(get_binding(framework), FUSION_SCHEMES, UNKNOWN_CARD))
+                .fused(Framework.of(get_binding(framework), FUSION_SCHEMES))
                 .analyze())
     program = analysis.program
     edges = Edges(analysis)

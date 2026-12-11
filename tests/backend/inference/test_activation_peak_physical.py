@@ -35,7 +35,7 @@ from tests.snapshots import resolve_snapshot, snapshot_config
 
 from backend.arch.eval.cache import Edges
 from backend.arch.layout.physical import physical_kernel_shapes
-from backend.inference.framework_bindings import UNKNOWN_CARD, get_binding
+from backend.inference.framework_bindings import get_binding
 
 
 def _vllm():
@@ -81,8 +81,7 @@ def test_peak_leaf_uids_match_the_serving_rewrite(model_id: str, seq_len: int):
 
     resolved, _cfg = _try_resolve(model_id)
     public = estimate_peak_activation(
-        resolved, batch=1, seq_len=seq_len, card=UNKNOWN_CARD,
-        framework_binding=_vllm(),
+        resolved, batch=1, seq_len=seq_len, framework_binding=_vllm(),
     )
     analysis = _analysis(resolved, batch=1, seq_len=seq_len)
     serving = rewrite_serving_graph(
@@ -261,7 +260,7 @@ def test_activation_fold_never_replays_the_evaluator():
         batch=2,
         input_tokens=128, output_tokens=0,
     )
-    out = activation_peak_at(step, card=UNKNOWN_CARD)
+    out = activation_peak_at(step)
 
     assert out["batch"] == 2
     assert out["seq_len"] == 128
@@ -283,7 +282,7 @@ def test_activation_fold_rejects_decode_analysis():
     )
 
     with pytest.raises(ValueError, match="requires a prefill or encode analysis"):
-        activation_peak_at(step, card=UNKNOWN_CARD)
+        activation_peak_at(step)
 
 
 def test_peak_grows_linearly_with_seq_post_wiring():
@@ -300,12 +299,10 @@ def test_peak_grows_linearly_with_seq_post_wiring():
     from backend.inference.step_eval import estimate_peak_activation
     resolved, _cfg = _try_resolve("meta-llama/Llama-3.2-1B")
     p_short = estimate_peak_activation(
-        resolved, batch=1, seq_len=4096, card=UNKNOWN_CARD,
-        framework_binding=_vllm(),
+        resolved, batch=1, seq_len=4096, framework_binding=_vllm(),
     )["peak_activation_bytes_per_rank"]
     p_long = estimate_peak_activation(
-        resolved, batch=1, seq_len=8192, card=UNKNOWN_CARD,
-        framework_binding=_vllm(),
+        resolved, batch=1, seq_len=8192, framework_binding=_vllm(),
     )["peak_activation_bytes_per_rank"]
     growth = p_long / p_short
     assert 1.9 <= growth <= 2.2, (

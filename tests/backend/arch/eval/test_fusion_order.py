@@ -8,7 +8,6 @@ import pytest
 
 from backend.arch.eval.fusion import Framework, Fusion
 from backend.arch.eval.transforms import Deployment
-from backend.inference.framework_bindings import UNKNOWN_CARD
 from backend.inference.fusion_plans import FUSION_SCHEMES
 from tests.snapshots import shared_program, shared_walk
 
@@ -24,8 +23,7 @@ def test_two_equally_specific_plans_on_one_node_set_are_refused():
     analysis = _walk()
     scheme = FUSION_SCHEMES["fused_add_rmsnorm"]
     framework = Framework("twins", (Fusion("a_twin", scheme),
-                                    Fusion("b_twin", scheme)),
-                          card=UNKNOWN_CARD)
+                                    Fusion("b_twin", scheme)))
     with pytest.raises(ValueError, match="'a_twin' and 'b_twin'"):
         framework.rewrite(analysis.program, analysis)
 
@@ -33,6 +31,6 @@ def test_two_equally_specific_plans_on_one_node_set_are_refused():
 def test_one_plan_alone_is_not_refused():
     analysis = _walk()
     framework = Framework("one", (Fusion.named(
-        "fused_add_rmsnorm", FUSION_SCHEMES),), card=UNKNOWN_CARD)
+        "fused_add_rmsnorm", FUSION_SCHEMES),))
     _program, rewrite = framework.rewrite(analysis.program, analysis)
     assert rewrite.origins

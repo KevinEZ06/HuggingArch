@@ -190,27 +190,11 @@ def response_cell(book: Any = None) -> Any:
     """The walk a response's rows are read off, as `batch_sweep.rows_at`
     and `phase_at` take it (`cell`): their laws, read back off their text
     into a book of their own (`LawBook`, or `book`). A response carries no
-    walk to admit a point against — nor its walk's domain
-    (`AnalysisResult.domain`): the test reads rows the response published
-    at points its walk answered."""
+    walk to admit a point against."""
     from types import SimpleNamespace
 
-    from backend.arch.eval.domain import EVERYWHERE
-    from backend.arch.eval.layer import Rewrite
     from backend.inference.row_roofline import LawBook
-    return SimpleNamespace(laws=SimpleNamespace(book=book or LawBook()),
-                           rewrite=Rewrite(), domain=EVERYWHERE)
-
-
-def response_walk(book: Any = None) -> Any:
-    """A walk as the gate hands one to a road that prices it on a card
-    (`capacity.walks_on`): the response's cell (`response_cell`), read on
-    any card as itself — a response carries no card decision."""
-    from types import SimpleNamespace
-
-    walk = SimpleNamespace(analysis=response_cell(book))
-    walk.on_card = lambda _card: walk
-    return walk
+    return SimpleNamespace(laws=SimpleNamespace(book=book or LawBook()))
 
 
 def rescale_rows(rows: List[dict], counts: Mapping[str, int],

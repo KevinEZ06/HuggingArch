@@ -23,6 +23,7 @@ fix flips them to failures, and the step removes the mark.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,8 +34,7 @@ from backend.inference.parallel_sweep import DEFAULT_SWEEP_GPUS
 from backend.inference.phases import Speculation, step_tokens
 from tests.sweep_parity import (AMBIGUOUS, MISSING, ROW_LISTS, Deployment, FixtureBench,
                                 diff, law_view, measured_rows, phase_scalars, report,
-                                response_walk, rows_at,
-                                without_breakdown)
+                                response_cell, rows_at, without_breakdown)
 
 LLAMA = "meta-llama/Llama-3.2-1B"
 QWEN_MOE = "Qwen/Qwen3-30B-A3B"
@@ -42,27 +42,22 @@ GPT_OSS = "openai/gpt-oss-20b"   # sliding-window attention
 #: A model whose FUSED GRAPH depends on the card: vLLM gates
 #: `fused_kda_decode` at `min_compute_capability: "9.0"`, so its decode walk
 #: on an Ada card carries the three KDA ops the Hopper and Blackwell walks
-#: have fused into one. The only model here that can tell a walk read on a
-#: card that answers its decisions otherwise from the right one — see
-#: `_row_shape`.
+#: have fused into one. The only model here that can tell a walk of the
+#: wrong card class from the right one — see `_row_shape`.
 KIMI_K3 = "moonshotai/Kimi-K3"
 CTX = 4096
-#: The cheap card pair the parity checks run on: two cards of DIFFERENT
-#: environments (compute capability 9.0 and 10.0). A point on one is read
-#: off the other's walk exactly where that walk's recorded decisions answer
-#: alike there (`PendingEstimate.admits`; for the models here B200 reads
-#: H100-SXM's), and walks its own elsewhere; either way it must equal the
-#: direct estimate.
+#: The cheap card pair the parity checks run on: two cards, deliberately of
+#: DIFFERENT walk classes (compute capability 9.0 and 10.0), so a point read
+#: on one is never read off the other's walk.
 CARDS = ("H100-SXM", "B200")
 #: The cards a point or a row is READ on: the deployment's own card,
-#: another card of its environment (H100-SXM and H200 are one — the
-#: re-pricing a sweep always pays) and a card of another environment (read
-#: off the same walk only where its decisions answer alike, else walked for
-#: itself, `_card_walks`). Both legs of the reuse rule, in the order a sweep
-#: pays them.
+#: another card of ITS class (H100-SXM and H200 are one class — the
+#: re-pricing a sweep actually pays for) and a card of another class
+#: (which a sweep walks for itself, `_class_walks`). Both legs of the
+#: reuse rule, in the order a sweep pays them.
 POINT_CARDS = ("H100-SXM", "H200", "B200")
-#: The Scaling panel's whole series — four card environments
-#: (`card.Card.environment`). `CARDS` is two of them; the mixed-series
+#: The Scaling panel's whole series — four walk classes
+#: (`framework_bindings.card_class`). `CARDS` is two of them; the mixed-series
 #: oracle below runs all of it, which is the sweep's real shape.
 SERIES = tuple(DEFAULT_SWEEP_GPUS)
 
@@ -116,9 +111,8 @@ _LAYOUTS = [
 
 @pytest.mark.parametrize("dep", _LAYOUTS)
 def test_parallel_sweep_phase_numbers_equal_direct(dep):
-    """Walk once per answer to the cards' decisions, restamp per card,
-    rescale to the card's batch: every phase number equals a direct
-    estimate's there."""
+    """Walk once per card class, restamp per card, rescale to the card's
+    batch: every phase number equals a direct estimate's there."""
     swept = _parallel_cell(dep)
     for card in CARDS:
         direct = _direct_at_point(dep, card, swept[card])
@@ -141,13 +135,12 @@ def _row_shape(rows) -> list:
     """Each per-op row's identity, in order: which op ran, where in the
     graph, how many instances the step runs, and the format it ran in.
 
-    This is the part a card's ENVIRONMENT decides, and the reason the oracle below
+    This is the part a card's CLASS decides, and the reason the oracle below
     cannot be a comparison of step times. Fusion happens in the walk, so a
     kernel a framework runs only above some compute capability ABSORBS the
     rows it replaces: Kimi-K3's decode step is 1092 rows on an Ada card and
     1012 on Hopper and Blackwell, because vLLM gates `fused_kda_decode` at
-    9.0. A card priced off a walk whose decisions it answers otherwise
-    therefore publishes a
+    9.0. A card priced off another class's walk therefore publishes a
     different row LIST, and comparing the list in ORDER also catches a
     regrouping that keeps the count.
 
@@ -160,7 +153,7 @@ def _row_shape(rows) -> list:
       * Llama-3.2-3B, `test_parallel_sweep.py::
         test_two_gpus_match_per_sku_singles`       GREEN
 
-    Those last two deploy the same graph on every card, so no number of
+    Those last two deploy the same graph on every class, so no number of
     theirs moves and no amount of numeric tolerance would have caught the
     bug. A capability-split model compared on its ROW SET is what catches
     it, which is why Kimi-K3 is the first case below.
@@ -178,16 +171,14 @@ def _row_shape(rows) -> list:
 
 
 #: Mixed-series cases, priced across the whole Scaling series. Kimi-K3 is
-#: FIRST because it is the one that turns red when a card is priced off a
-#: walk whose decisions it answers otherwise: its fused decode graph differs
-#: between Ada and
+#: FIRST because it is the one that turns red when a card is priced off
+#: another class's walk: its fused decode graph differs between Ada and
 #: everything above it. Qwen3-MoE is second as the breadth case — it serves
 #: on more of the series, so it compares more cards' verdicts — but it
-#: deploys one graph on every card and so discriminates nothing on its own
-#: (`_row_shape`). Both full comparisons are regression: the cheap walk-count
+#: deploys one graph on every class and so discriminates nothing on its own
+#: (`_row_shape`). Both full comparisons are regression: the cheap class-count
 #: and refusal tests guard the mechanism on every PR, while this one proves a
-#: published card's rows came from a walk whose recorded decisions it
-#: answers alike.
+#: published card's rows came from its own class.
 _MIXED_SERIES = [
     pytest.param(Deployment(KIMI_K3, parallel=ParallelConfig(
         tp_attention=8, tp_dense_ffn=8, ep_moe=8)), SERIES,
@@ -197,20 +188,18 @@ _MIXED_SERIES = [
 ]
 
 
-# The mechanism tests catch a wrong walk count or a re-price off a walk the
-# card answers otherwise on every PR; this regression catches a wrong walk
-# PUBLISHED as a card's own numbers.
+# The mechanism tests catch a wrong class count or a cross-class re-price on
+# every PR; this regression catches a wrong walk PUBLISHED as a card's own
+# numbers.
 @pytest.mark.parametrize(("dep", "cards"), _MIXED_SERIES)
 def test_a_mixed_series_card_is_the_direct_walk_on_that_card(dep, cards):
     """Every card of the Scaling series, priced in ONE sweep cell, is what a
     fresh direct walk on that card gives — feasible or infeasible.
 
-    The sweep walks once per answer to the cards' recorded decisions and
-    restamps on every card that answers alike
-    (`parallel_sweep._estimate_layout`), so this is the check that the
-    recorded decisions are the right test of reuse. It compares the per-op
-    ROW SET, not only the step time, because the row set is what a decision
-    answered otherwise changes (`_row_shape`):
+    The sweep walks once per card CLASS and restamps within it
+    (`parallel_sweep._estimate_layout`), so this is the check that the class
+    is the right unit of reuse. It compares the per-op ROW SET, not only the
+    step time, because the row set is what a class changes (`_row_shape`):
     reverting `_estimate_layout` to one anchor for the series turns the
     Kimi-K3 case red on `per_op_timing_decode.rows` — the Ada walk's 1092
     decode rows against B300's own 1012 — where every number-only check
@@ -290,13 +279,12 @@ def test_rows_read_at_a_point_equal_the_walk_there(dep):
     (`rows_at`), equal a walk at B on that card on every column the laws
     state.
 
-    Off the walk a sweep would price each card from (`_card_walks`): one
-    whose recorded decisions the card answers alike. The laws are
-    card-parametric, but which rows there ARE is not — a card that answers
-    a decision otherwise fuses the graph differently — so reading a point
-    off such a walk compares a row to whichever row happens to sit at its
-    index."""
-    at = _card_walks(dep, POINT_CARDS)
+    Off the walk a sweep would price each card from (`_class_walks`): the
+    card's own class's. The laws are card-parametric, but which rows there
+    ARE is not — a card of another class fuses the graph differently — so
+    reading a point off another class's walk compares a row to whichever
+    row happens to sit at its index."""
+    at = _class_walks(dep, POINT_CARDS)
     for card in POINT_CARDS:
         anchor = at[card][0]
         for batch in (3, 64):
@@ -311,19 +299,20 @@ def test_rows_read_at_a_point_equal_the_walk_there(dep):
                 assert not diffs, f"{card} B={batch}:\n{report(diffs)}"
 
 
-def _card_walks(dep: Deployment, cards) -> dict:
+def _class_walks(dep: Deployment, cards) -> dict:
     """Per card of `cards`, the walk a sweep prices it off: that walk's
     anchor estimate at B=1, and the preparation the point is read on.
 
-    `dep`'s own card's walk where the engine admits it on the card — the
-    card answers every card decision that walk recorded alike — else a walk
-    on the card itself, which is what a sweep does there
-    (`parallel_sweep._estimate_layout`, `ContextAnchors`).
+    `dep`'s own card's walk when the engine lets a prepared walk be
+    re-priced on the card — one card class — else a walk on the card
+    itself, which is what a sweep does for a card of another class
+    (`parallel_sweep._estimate_layout`: one walk per class, and so one
+    anchor per class here).
 
-    The rule is ASKED of the engine (`PendingEstimate.admits`, the
-    question `capacity.walks_on` refuses on) and never
-    restated here. That is the point: reverting it prices B200 off the
-    H100-SXM walk again — which is the row diff
+    The rule is ASKED of the engine (`capacity._restamp_gpu`'s refusal) and
+    never restated here. That is the point: the engine's refusal is the
+    only statement of when a walk may be re-priced elsewhere, so reverting
+    it prices B200 off the H100-SXM walk again — which is the row diff
     `test_a_point_is_the_walk_there_whole` reports."""
     from backend.inference import capacity as cap
     env = dep.env()
@@ -332,46 +321,41 @@ def _card_walks(dep: Deployment, cards) -> dict:
          if k not in ("config", "gpu_sku", "avg_output_tokens")})
     own = cap._capacity_preparation(config=env["config"], gpu_sku=dep.gpu_sku,
                                     knobs=knobs)
-    walked = cap._capacity_pending(
-        own, avg_input_tokens=CTX, avg_output_tokens=dep.avg_output_tokens,
-        prefill_batch_override=1, decode_batch_override=1, breakdown=False)
     anchors: dict = {}
     out = {}
-    reused = []
     for card in cards:
-        if walked.admits(Card.of(card)):
+        try:
             walk_card, p = dep.gpu_sku, (
                 own if card == dep.gpu_sku else cap._restamp_gpu(
                     own, Card.of(card)))
-            if card != dep.gpu_sku:
-                reused.append(card)
-        else:
+        except ValueError:
             walk_card, p = card, cap._capacity_preparation(
                 config=env["config"], gpu_sku=card, knobs=knobs)
         if walk_card not in anchors:
             anchors[walk_card] = dep.on(walk_card).direct(
                 avg_input_tokens=CTX, prefill_batch=1, decode_batch=1)
         out[card] = (anchors[walk_card], p)
-    # The reuse is exercised, not only the refusal: some card other than
-    # the walk's own reads it (`B200` for the `(H100-SXM, B200)` pair every
-    # breakdown case asks — Llama-3.2-1B and Qwen3-30B-A3B take no card
-    # decision those two answer apart — and `H200`, H100-SXM's own
-    # environment, for `POINT_CARDS`). An `admits` that never admits
-    # would walk every card itself and leave every comparison above
-    # trivially green.
-    assert reused, (dep, cards)
     return out
+
+
+def _walk_card(dep: Deployment, card: str) -> str:
+    """The card whose class `card` reads: the deployment's when the two walk
+    alike, else `card` itself (`capacity._class_walks` states the rule)."""
+    from backend.inference.card import Card
+
+    own = Card.of(dep.gpu_sku)
+    return own.sku if own.walks_alike(Card.of(card)) else card
 
 
 def _stamped_at(dep: Deployment, anchor: dict, p, card: str, batch: int, *,
                 breakdown: bool) -> tuple:
-    """`anchor` (walked on the card `_card_walks` names for `card`) re-read
+    """`anchor` (walked on the card `_class_walks` names for `card`) re-read
     on `card` at `batch` — exactly that batch, as a direct estimate runs it
     (`capacity._direct_batches`): the card restamp and the batch rescale
     (`capacity._stamp_gpu_on_result`), as a sweep reads a point. Returns the
     restamped result and its per-op rows there.
 
-    `p` is the preparation `_card_walks` gives — the one a sweep would
+    `p` is the preparation `_class_walks` gives — the one a sweep would
     read this point on — and it supplies this card's ceilings. What is
     under test is the ROW LAW read at another batch and card (`rows_at`
     below) and the phase re-read from it."""
@@ -383,8 +367,10 @@ def _stamped_at(dep: Deployment, anchor: dict, p, card: str, batch: int, *,
     rows = {k: rows_at(anchor.get(k) or [], b, card=card, breakdown=breakdown)
             for k, b in batches.items()}
     # The anchor is a response: its rows' laws are read off their text.
-    walks = {k: response_walk() for k in rows}
+    walks = {k: SimpleNamespace(analysis=response_cell()) for k in rows}
+    from backend.inference.card import Card
     return cap._stamp_gpu_on_result(anchor, p, ceilings,
+                                    Card.of(_walk_card(dep, card)),
                                     batches=batches,
                                     rows=rows, walks=walks, point=Point({}),
                                     breakdown=breakdown), rows
@@ -407,7 +393,7 @@ def test_a_point_read_with_or_without_breakdown_is_the_same_point(dep):
     import json
 
     from backend.inference.module_rows import served
-    at = _card_walks(dep, (dep.gpu_sku, "B200"))
+    at = _class_walks(dep, (dep.gpu_sku, "B200"))
     for card in (dep.gpu_sku, "B200"):
         anchor, p = at[card]
         for batch in (1, 64):
@@ -437,20 +423,18 @@ _POINT_CASES = [
 
 @pytest.mark.parametrize("dep", _POINT_CASES)
 def test_a_point_is_the_walk_there_whole(dep):
-    """One walk per answer to its card decisions at B=1; at every batch of
-    {1, 3, 16, 64} on
+    """One walk per card CLASS at B=1; at every batch of {1, 3, 16, 64} on
     every card of `POINT_CARDS`, the rows read through their laws and the
     phases re-read from them are the direct estimate's there — every field,
     prefill and decode (identity aside, `_without_identity`): integers and
     text exactly, floats to 1e-12 relative.
 
     Which walk a card is priced off is the engine's answer, not this
-    test's (`_card_walks`): a card the walk is admitted on is re-priced
-    off it, any other is walked for itself, and nothing here restates that
-    rule. So the check spans the two cases a sweep has — H200 off the
-    H100-SXM walk, B200 (which lists an FP4 column the walk asked about)
-    off its own — and it is also the mutation witness for the rule itself:
-    revert the engine's admission and
+    test's (`_class_walks`): a card of the walk's class is re-priced off
+    it, a card of another class is walked for itself, and nothing here
+    restates that rule. So the check spans the two cases a sweep has —
+    H200 off the H100-SXM walk, B200 off its own — and it is also the
+    mutation witness for the rule itself: revert the engine's refusal and
     B200 is priced off the H100-SXM walk again, which `per_op_timing.rows`
     below reports as DeepSeek-V4-Flash's 270 H100 rows against B200's own
     274, the routed activation BF16 where that card runs it FP8.
@@ -460,7 +444,7 @@ def test_a_point_is_the_walk_there_whole(dep):
     that moved under sixty thousand byte differences, and a row count or a
     `t_sol` would not see it at all."""
     assert dep.gpu_sku in POINT_CARDS, "the walked card must be one of them"
-    at = _card_walks(dep, POINT_CARDS)
+    at = _class_walks(dep, POINT_CARDS)
     for card in POINT_CARDS:
         anchor, p = at[card]
         for batch in (1, 3, 16, 64):

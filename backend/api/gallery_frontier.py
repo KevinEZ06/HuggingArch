@@ -14,15 +14,14 @@ Every number is the estimate's own: a point reads its decode phase's
 (`capacity.served_points`). A layout is one walk, every (context, batch)
 of it by substitution (`capacity.sweep_points`), each its own compute job.
 
-The walk does not depend on the GPU, only on the decisions it recorded of
-the card's environment (`card.Card.environment`: what a framework's
-dispatch reads of the card and the dtypes it lists a peak for — what
-changes a walk's rows; `arch.eval.domain.WalkDomain`). A model has one CSE
-SOL law per layout and environment bundle (`_layout_law`, the shared SOL
-pool), its content stored once and shared by every card it is right on
-(`sol_data.contentDigest`); each card's entry substitutes that law at its
-peaks, bandwidth, fabric, floors and capacity facts (`_restamp`). A view at
-another HBM fraction walks its own card alone and keeps no bundle.
+The walk does not depend on the GPU, only on its walk class
+(`framework_bindings.card_class`: what a framework's dispatch reads of the
+card and the dtypes it lists a peak for — what changes a walk's rows). A
+model has one CSE SOL law per layout and card class
+(`_layout_law`, the shared SOL pool); each card's entry substitutes that law
+at its peaks, bandwidth, fabric, floors and capacity facts (`_restamp`). A
+view at
+another HBM fraction walks its own card alone and keeps no class walk.
 
 The SOL half is cached under scope `none`. Kernel Bench's measured plan is an
 explicit later layer, never a reason to expand the canonical law into rows.
@@ -35,9 +34,9 @@ SOL drawing, labelled "unavailable": one drawing per view, kept under scope
 `none` (`_Stored.view_key`), so a lake that flaps reads it back rather than
 drawing again off the entry, and a lake that answers again folds its rates.
 
-The lake's answer reaches the projection, never the law. A kept law carries
+The lake's answer reaches the projection, never the law. A class law carries
 no measurement scope (`_Stored.walk_identity` under `none`), so a lake outage
-neither re-walks a bundle nor leaves a law under an outage's key.
+neither re-walks a class nor leaves a law under an outage's key.
 
 A model's frontier entry on one GPU is kept on disk and in the remote tier
 (`gallery_overview._FRONTIER`), keyed on its `result_version` and the
@@ -53,30 +52,27 @@ no entry; another view reads the points and their named records
 (`_frontier_read`).
 
 Each point's step is cached as a function of the two floors (`FloorForm`,
-the projection's own form of the law: `sol_law._FloorTerms`), at every K
-of `SPEC_DRAFT_TOKENS` too, counted two ways: the target's verify alone
-(`target`, every model) and, for a model with an MTP draft, the draft's K
-forwards with it (`draft`) — projected once when the entry is built (the
-warm builds it), one law per layout with every K and both counts read off
-it by substitution. So the entry is keyed on the walk alone (`entry_key`):
-a view's floors, K, count and acceptance are substituted when it is drawn
-(`_at_view`); none of them walks or projects. A K whose step failed to
-price is published with the views at that K (`draft_errors`).
+the projection's own form of the law: `sol_law._FloorTerms`), and for a
+model with an MTP draft at every K of `FRONTIER_DRAFT_TOKENS` too —
+projected once when the entry is built (the warm builds it), one
+speculative law per layout with every K read off it by substitution. So
+the entry is keyed on the walk alone (`entry_key`): a view's floors, K and
+acceptance are substituted when it is drawn (`_at_view`); none of them
+walks or projects. A K whose step failed to price is published with the
+views at that K (`draft_errors`).
 """
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import copy
-import hashlib
 import json
 import logging
 import statistics
 import functools
 import time
 from dataclasses import dataclass
-from typing import (Any, Callable, Dict, Iterator, List, Mapping, NamedTuple,
-                    Optional, Sequence, Set, Tuple)
+from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
+                    Sequence, Tuple)
 
 from backend.api._models import BatchPoint, InferenceEstimateSweepRequest
 from backend.api.estimate_env import resolve_estimate_environment
@@ -119,8 +115,8 @@ from backend.arch.eval.refusal import LayoutRefusal
 from backend.inference.parallel_sweep import (
     ALL_MODES,
     DEFAULT_SWEEP_GPUS,
-    environment_cards,
-    frontier_layouts_on,
+    class_cards,
+    class_frontier_layouts,
     frontier_layouts,
     layout_label,
     layout_verdict,
@@ -130,9 +126,9 @@ from backend.inference.parallel_sweep import (
 from backend.inference.frontier import (POINT_DIMS, frontier_view,
                                        pareto_front as _pareto_front)
 from backend.inference.sweep_grid import (
-    SPEC_ACCEPTANCE_DEFAULT,
+    FRONTIER_ACCEPTANCE_DEFAULT,
     FRONTIER_BATCH_GRID,
-    SPEC_DRAFT_TOKENS,
+    FRONTIER_DRAFT_TOKENS,
     FRONTIER_MAX_GPUS,
     GALLERY_OUTPUT_TOKENS,
     GALLERY_SEQ_LENS,
@@ -143,26 +139,18 @@ from backend.inference.sol_data import (
     StepLawKey,
     ServingWalkFacts,
     ServingWalkKey,
-    measureViewRecordName,
     walkManifestIsValid,
     walkRecordSchema,
 )
 from backend.inference.sol_data import sharedSolPool
 from backend.code_trace.provider import recording, run_recorded
 from backend.measure.timing import log_timing
-from backend.arch.eval.domain import Dependency
-from backend.arch.eval.transforms import Workload
 from backend.inference.sol_law import (
-    measureView,
-    servingMeasureMatrix,
-    joinMeasureViews,
-    lawDomain,
+    draftForwardsLaw,
     servingLawCapacity,
-    servingLawOnCards,
+    servingMeasureMatrix,
     servingLawPoints,
     servingLawRecord,
-    sheetCards,
-    splitMeasureViews,
 )
 from backend.inference.point_cloud import (CloudRecord, point_coordinates,
                                            produce_cloud)
@@ -183,7 +171,7 @@ pareto_front = _pareto_front
 # version): the entry, and what views read off it (the measured rates and a
 # drawn view). A drawing's fields change without the entry's, and an entry is
 # priced again only when its own do.
-_FRONTIER_SCHEMA = "gallery-frontier-v16"
+_FRONTIER_SCHEMA = "gallery-frontier-v15"
 _DRAWING_SCHEMA = "gallery-frontier-drawing-v6"
 _GALLERY_SELECTION = "envelope"
 #: The precision profile every frontier is priced under: as shipped.
@@ -203,13 +191,11 @@ class FrontierView(NamedTuple):
     gpu_memory_fraction: float = GPU_MEMORY_FRACTION_DEFAULT
     comm_latency_us: float = COMM_LATENCY_US_DEFAULT
     launch_floor_us: float = LAUNCH_FLOOR_US_DEFAULT
-    #: Speculative decoding: K drafted tokens per step (0 is plain decode;
-    #: one of `SPEC_DRAFT_TOKENS`) kept at `acceptance_rate`, the step the
-    #: target's verify alone or, with `count_draft`, the model's MTP draft's
-    #: K forwards with it. Read off the entry like the floors.
+    #: Speculative decoding with the model's MTP draft: K drafted tokens
+    #: per step (0 is plain decode; one of `FRONTIER_DRAFT_TOKENS`) kept at
+    #: `acceptance_rate`. Read off the entry like the floors.
     draft_tokens: int = 0
-    acceptance_rate: float = SPEC_ACCEPTANCE_DEFAULT
-    count_draft: bool = False
+    acceptance_rate: float = FRONTIER_ACCEPTANCE_DEFAULT
 
     def walk_parts(self) -> List[Any]:
         """What a model's cached entry is priced under: not the floors —
@@ -217,21 +203,13 @@ class FrontierView(NamedTuple):
         return [self.gpu_sku, _GALLERY_PRECISION.key,
                 float(self.gpu_memory_fraction)]
 
-    def walk_facts(self) -> ServingWalkFacts:
-        """The workload facts a walk for this view answers: the producer's,
-        at this view's HBM fraction (each card's ceiling batch is walked on
-        that card at that fraction, so a bundle's content depends on it:
-        its public points and the ones `outside` leaves out)."""
-        return dataclasses.replace(
-            ServingWalkFacts.producer(),
-            gpu_memory_fraction=float(self.gpu_memory_fraction))
-
     def keeps_walk(self) -> bool:
-        """Whether the view's walk is a kept one: its facts are the
-        producer's (`walk_facts`; `_Stored.serving_key` names no bundle for
-        any other). A view at another fraction walks its own card alone
-        (`walk_cards`), kept nowhere."""
-        return self.walk_facts() == ServingWalkFacts.producer()
+        """Whether the view reads the model's kept class walk
+        (`_Stored.walk_identity`): at the default HBM fraction. Each card's
+        ceiling batch is walked on that card at that fraction, so a view at
+        another walks its own card alone (`walk_cards`), kept nowhere."""
+        return (float(self.gpu_memory_fraction)
+                == ServingWalkFacts.producer().gpu_memory_fraction)
 
     def _servingLawEnvironment(self) -> dict[str, Any]:
         return {
@@ -254,26 +232,12 @@ class FrontierView(NamedTuple):
         }
 
     def servingLawRequest(self, walk: ServingWalkKey, layout: Any, *,
-                          draft_tokens: int = 0, count_draft: bool = False
-                          ) -> PublicServingLawRequest:
+                          draft_tokens: int = 0) -> PublicServingLawRequest:
         return PublicServingLawRequest(
             walk=walk, card=self.gpu_sku, layout=layout,
             environment=self._servingLawEnvironment(),
-            draft_tokens=draft_tokens, count_draft=count_draft,
+            draft_tokens=draft_tokens,
             **self._servingLawAxes(draft_tokens=draft_tokens))
-
-    def speculation(self) -> Speculation:
-        """The view's speculation: K, α and whether the draft is counted
-        (never at K = 0, where nothing is drafted)."""
-        k = int(self.draft_tokens)
-        return Speculation(k, float(self.acceptance_rate),
-                           bool(self.count_draft) and k > 0)
-
-    def step(self) -> Tuple[int, bool]:
-        """Which stored step the view reads, as a key: K and whether the
-        draft is counted."""
-        spec = self.speculation()
-        return spec.draft_tokens, spec.count_draft
 
     def entry_view(self) -> "FrontierView":
         """The view a model's entry is projected under: this one at the
@@ -285,19 +249,18 @@ class FrontierView(NamedTuple):
 
     def walk_cards(self) -> List[str]:
         """The cards one walk serves this view from, the walk card first:
-        the cards of the GPU's environment (`parallel_sweep.environment_cards`)
-        when the view keeps the walk, else the GPU alone. The kept walk is the
-        canonical bundle both consumers read — the Gallery and the Scaling
-        panel, whose series is every card of the sheet (`DEFAULT_SWEEP_GPUS`)
-        — so it carries every card of the environment the wider one prices: a
-        card missing
+        the GPU's walk class (`parallel_sweep.class_cards`) when the view
+        keeps the walk, else the GPU alone. The kept walk is the canonical
+        bundle both consumers read — the Gallery and the Scaling panel, whose
+        series is every card of the sheet (`DEFAULT_SWEEP_GPUS`) — so it
+        carries every card of the class the wider one prices: a card missing
         from it has no capacity fact and cannot be projected."""
-        return (environment_cards(self.gpu_sku, DEFAULT_SWEEP_GPUS)
+        return (class_cards(self.gpu_sku, DEFAULT_SWEEP_GPUS)
                 if self.keeps_walk() else [self.gpu_sku])
 
     def key_parts(self) -> List[Any]:
         return [*self.walk_parts(), float(self.comm_latency_us),
-                float(self.launch_floor_us), *self.step(),
+                float(self.launch_floor_us), int(self.draft_tokens),
                 float(self.acceptance_rate) if self.draft_tokens else None]
 
     def floors_s(self) -> Tuple[float, float]:
@@ -364,143 +327,54 @@ def _layout_law(item: Tuple[str, List[str], float, dict, dict]) -> dict:
                               cfg.to_dict())
     try:
         environment = resolve_estimate_environment(request)
-        # Plain decode at verify width 1, the number: what the pool's facts
-        # ask (`ServingWalkFacts.producer`), walked as they state it.
-        record = servingLawRecord(
-            environment,
-            gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
-            outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
-            capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
+        if draft_refusal(model_id) is None:
+            capacity = servingLawCapacity(
+                environment, gpu_sku=cards[0], parallel=cfg,
+                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
+            if all(int(fact["max_decode_batch"] or 0) <= 0
+                   and int(fact["max_prefill_batch"] or 0) <= 0
+                   for fact in capacity):
+                return {"refused": next(
+                    fact.get("infeasibility_reason")
+                    or "layout admits no request" for fact in capacity)}
+            spec = request.model_copy(update={
+                "speculative_draft_tokens": 1,
+                "speculative_draft": "recursive",
+                "acceptance_rate": FRONTIER_ACCEPTANCE_DEFAULT,
+                "selection_mode": "theoretical_only",
+            })
+            record = servingLawRecord(
+                resolve_estimate_environment(spec),
+                gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
+                outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
+                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS,
+                draft_forwards=draftForwardsLaw,
+                publicCapacity=capacity)
+            if "refused" in record:
+                return record
+        else:
+            record = servingLawRecord(
+                environment,
+                gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
+                outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
+                capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS)
         return record
     except Exception as e:
-        return _walkFailure(model_id, cfg, e)
-
-
-def _walkFailure(model_id: str, cfg: ParallelConfig, e: Exception) -> dict:
-    """A layout's walk that raised, said as the layout's answer: its
-    refusal (`layout_verdict`), a dtype the card lists no peak for, or the
-    error."""
-    try:
-        layout_verdict(_resolve_one(model_id)[1], cfg)
-    except LayoutRefusal as reason:
-        return {"refused": str(reason)}
-    except Exception as diagnostic:
-        logger.warning(
-            "gallery frontier: law for %s under %s failed (%s); layout "
-            "verdict also failed (%s)", model_id, layout_label(cfg), e,
-            diagnostic)
-        return {"error": str(e), "diagnostic": str(diagnostic)}
-    if isinstance(e, NoPeakForDtype):
-        return {"no_peak": [e.dtype, e.kind]}
-    logger.warning("gallery frontier: law for %s under %s failed: %s",
-                   model_id, layout_label(cfg), e)
-    return {"error": str(e)}
-
-
-def _layout_laws(item: Tuple[str, List[str], float, dict, dict]) -> dict:
-    """A Gallery layout's law: one walk at a speculative verify width (the
-    symbol), so plain decode and every K, both counts (the target's verify
-    alone, and with the model's MTP draft when it has one), read off it —
-    unless its domain leaves out a public plain-decode point that fixing the
-    width brings in (`_plainAsks`), or it serves nothing (its draft's
-    weights or graph refused): then plain decode is walked at width 1
-    (`_layout_law`), and the speculating walk's answer is kept beside it
-    (`speculating`). Plain decode never rests on the draft."""
-    model_id, cards, fraction, precision, parallel = item
-    cfg = (parallel if isinstance(parallel, ParallelConfig)
-           else ParallelConfig.from_dict(parallel))
-    request = _layout_request(model_id, cards[0], fraction, precision,
-                              cfg.to_dict())
-    try:
-        # The plain capacity on every sheet card (the law's public points,
-        # `servingLawRecord`), of which the bundle's cards' is the record's.
-        sheetCapacity = servingLawCapacity(
-            resolve_estimate_environment(request), gpu_sku=cards[0],
-            parallel=cfg, capacityCards=sheetCards(),
-            capacityContexts=ROUTINE_SEQ_LENS)
-        capacity = [fact for card in cards for fact in sheetCapacity
-                    if fact["gpu_sku"] == card]
-        spec = _speculatingRequest(request, model_id)
-        speculating = servingLawRecord(
-            resolve_estimate_environment(spec),
-            gpu_sku=cards[0], anchorContext=GALLERY_SEQ_LENS[0],
-            outputTokens=GALLERY_OUTPUT_TOKENS, parallel=cfg,
-            capacityCards=cards, capacityContexts=ROUTINE_SEQ_LENS,
-            publicCapacity=capacity, publicPointCapacity=sheetCapacity)
-    except Exception as e:
-        speculating = _walkFailure(model_id, cfg, e)
-    if _speculates(speculating) and not _plainAsks(speculating):
-        return speculating
-    plain = _layout_law(item)
-    if not _speculates(plain):
-        return plain
-    return {**plain, "speculating": speculating}
-
-
-def _speculatingRequest(request: Any, model_id: str) -> Any:
-    """A Gallery layout's request walked at a speculative verify width, with
-    the model's MTP draft when it has one (`_layout_laws`)."""
-    return request.model_copy(update={
-        "speculative_draft_tokens": 1,
-        "speculative_draft": ("recursive" if draft_refusal(model_id) is None
-                              else None),
-        "acceptance_rate": SPEC_ACCEPTANCE_DEFAULT,
-        "selection_mode": "theoretical_only",
-    })
-
-
-def _layoutLawsOff(item: Tuple[str, List[str], float, dict, dict],
-                   gallery: bool, walked: Mapping[str, Any]
-                   ) -> Optional[dict]:
-    """`item`'s laws (`_layout_laws` with `gallery`, else `_layout_law`) off
-    `walked` — the same producer's answer for the same layout on cards of
-    another environment — where every law of it is right on `item`'s cards
-    (`sol_law.servingLawOnCards`: its content, these cards' facts, no walk).
-    None where one is not, or `walked` serves nothing (walk it)."""
-    model_id, cards, fraction, precision, parallel = item
-    cfg = (parallel if isinstance(parallel, ParallelConfig)
-           else ParallelConfig.from_dict(parallel))
-    if not _served(walked):
-        return None
-    plain = {k: v for k, v in walked.items() if k != "speculating"}
-    nested = walked.get("speculating")
-    request = _layout_request(model_id, cards[0], fraction, precision,
-                              cfg.to_dict())
-    environment = resolve_estimate_environment(request)
-    onCards = functools.partial(
-        servingLawOnCards, gpu_sku=cards[0],
-        outputTokens=GALLERY_OUTPUT_TOKENS, capacityCards=cards,
-        capacityContexts=ROUTINE_SEQ_LENS)
-    if not gallery:
-        return onCards(plain, environment)
-    capacity = servingLawCapacity(
-        environment, gpu_sku=cards[0], parallel=cfg, capacityCards=cards,
-        capacityContexts=ROUTINE_SEQ_LENS)
-    speculating = resolve_estimate_environment(
-        _speculatingRequest(request, model_id))
-    if nested is None:
-        # Plain decode rests on the speculating walk (`_plainAsks`).
-        return onCards(plain, speculating, publicCapacity=capacity)
-    law = onCards(plain, environment)
-    drafted = onCards(nested, speculating, publicCapacity=capacity)
-    if law is None or drafted is None:
-        return None
-    return {**law, "speculating": drafted}
-
-
-def _plainAsks(law: Mapping[str, Any]) -> bool:
-    """Whether a speculating walk leaves out a public plain-decode point
-    (`outside`, as its producer found it) that fixing the verify width
-    brings in: every dependency that point takes otherwise reads the width
-    alone. A point a batch dependency leaves out is no plain-decode walk's
-    either (stage 1b)."""
-    width = {Workload.symbols()["s_verify"].name}
-    plain = measureView(0, False)
-    return any(view == plain and all(
-                   Dependency.from_json(d).variables() <= width
-                   for d in refused)
-               for view, _context, _batch, refused
-               in law["phases"]["decode"]["outside"])
+        try:
+            layout_verdict(_resolve_one(model_id)[1], cfg)
+        except LayoutRefusal as reason:
+            return {"refused": str(reason)}
+        except Exception as diagnostic:
+            logger.warning(
+                "gallery frontier: law for %s under %s failed (%s); layout "
+                "verdict also failed (%s)", model_id, layout_label(cfg), e,
+                diagnostic)
+            return {"error": str(e), "diagnostic": str(diagnostic)}
+        if isinstance(e, NoPeakForDtype):
+            return {"no_peak": [e.dtype, e.kind]}
+        logger.warning("gallery frontier: law for %s under %s failed: %s",
+                       model_id, layout_label(cfg), e)
+        return {"error": str(e)}
 
 
 def draft_refusal(model_id: str) -> Optional[str]:
@@ -515,14 +389,12 @@ def draft_refusal(model_id: str) -> Optional[str]:
 def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                     walk_key: Optional[ServingWalkKey] = None,
                     view: Optional[FrontierView] = None,
-                    recordDigest: str = "unverified-record",
-                    speculatingDigest: str = "unverified-record") -> dict:
-    """One layout's serving law on `gpu_sku`, one of the bundle's
+                    recordDigest: str = "unverified-record") -> dict:
+    """One layout's serving law on `gpu_sku`, one of the class's
     cards: `{"theory": [point…], "draft_errors": […]}` — each point served
-    on the card, its decode step as a function of the floors there, and its
-    step at every K: the verify alone (`target`) and, for a model with an
-    MTP draft, with the draft counted (`draft`) — or the walk's refusal or
-    error, said on this card."""
+    on the card, its decode step as a function of the floors there, and for
+    a model with an MTP draft its step at every K (`_draft_points`) — or
+    the walk's refusal or error, said on this card."""
     if walked.get("schema") == walkRecordSchema:
         card = Card.of(gpu_sku)
         view = (view if view is not None else FrontierView(gpu_sku)).entry_view()
@@ -532,12 +404,12 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
         draftErrors: List[dict] = []
         byPoint: Dict[Tuple[str, int], dict] = {}
         label = layout_label(cfg)
-        measureRecord = (StepLawKey.of_layout(walk_key, cfg).record_name
-                         if walk_key is not None else None)
+        measureRecord = (
+            StepLawKey.of_layout(walk_key, cfg).record_name
+            if walk_key is not None
+            and "measurePoints" in walked["phases"]["decode"] else None)
 
-        def rows(record: dict, *, draft_tokens: int = 0,
-                 count_draft: bool = False,
-                 digest: str = recordDigest) -> list[list[dict | None]]:
+        def rows(record: dict, *, draft_tokens: int = 0) -> list[list[dict | None]]:
             if walk_key is None:
                 return servingLawPoints(
                     record, card=card, contexts=list(GALLERY_SEQ_LENS),
@@ -545,17 +417,16 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                                    for point in FRONTIER_BATCH_GRID],
                     outputTokens=GALLERY_OUTPUT_TOKENS, prefillBatches=1,
                     prefixCached=0, verifyWidth=draft_tokens + 1,
-                    draftTokens=draft_tokens, countDraft=count_draft,
-                    acceptanceRate=SPEC_ACCEPTANCE_DEFAULT,
+                    draftTokens=draft_tokens,
+                    acceptanceRate=FRONTIER_ACCEPTANCE_DEFAULT,
                     comm_latency_us=view.comm_latency_us,
                     launch_floor_us=view.launch_floor_us,
                     servedOnly=True, floorForms=True)
             request = view.servingLawRequest(
-                walk_key, record["parallel"], draft_tokens=draft_tokens,
-                count_draft=count_draft)
+                walk_key, record["parallel"], draft_tokens=draft_tokens)
             return projectServingLawPoints(
                 record, request, floorForms=True, publicEnvelope=True,
-                recordDigest=digest)
+                recordDigest=recordDigest)
 
         def form(served: dict) -> dict:
             """The point's decode step as a function of the floors, moved
@@ -591,38 +462,17 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                 byPoint[(str(seq), served["phases"]["decode"]["batch"])] = item
         # A layout no card serves has no point a draft could extend; its K
         # projections are absent, not errors, and are not priced at all.
-        # Every K is read off the speculating walk (`_layout_law`) with the
-        # verify alone; a model with an MTP draft also with it counted.
-        # The law every K is read off: the speculating walk kept beside a
-        # plain decode walked at width 1, or the one law when it answers
-        # every K itself (`_layout_laws`); and the record its measures are
-        # read from (`_measureReader`).
-        separate = not _answersEveryK(walked)
-        speculating = ((walked.get("speculating") or {}) if separate
-                       else walked)
-        speculatingRecord = (
-            None if walk_key is None or not _speculates(speculating)
-            else StepLawKey.of_layout(walk_key, cfg).speculating_record_name
-            if separate else measureRecord)
-        stepViews = ([(k, False) for k in SPEC_DRAFT_TOKENS]
-                     + ([(k, True) for k in SPEC_DRAFT_TOKENS]
-                        if speculating.get("speculative") else [])
-                     if theory else [])
-        for k, countDraft in stepViews:
-            textK = str(k)
+        if walked.get("speculative") and theory:
+            draftRecords = {str(k): walked for k in FRONTIER_DRAFT_TOKENS}
+        else:
+            draftRecords = {}
+        for textK, draftRecord in draftRecords.items():
+            k = int(textK)
             try:
-                if "schema" not in speculating:
-                    raise ValueError(
-                        speculating.get("error") or speculating.get("refused")
-                        or "the layout has no speculating walk")
-                draftPoints = rows(speculating, draft_tokens=k,
-                                   count_draft=countDraft,
-                                   digest=(speculatingDigest if separate
-                                           else recordDigest))
+                draftPoints = rows(draftRecord, draft_tokens=k)
             except Exception as exc:
                 draftErrors.append({
-                    "layout": label, "draft_tokens": k,
-                    "count_draft": countDraft, "error": str(exc),
+                    "layout": label, "draft_tokens": k, "error": str(exc),
                 })
                 continue
             for seq, row in zip(GALLERY_SEQ_LENS, draftPoints, strict=True):
@@ -650,16 +500,14 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
                             None, None)
                         theory.append(item)
                         byPoint[(str(seq), batch)] = item
-                    item.setdefault(_stepForms(countDraft), {})[textK] = stepForm
-                    if speculatingRecord is not None:
-                        item["speculatingRecord"] = speculatingRecord
+                    item.setdefault("draft", {})[textK] = stepForm
         return {
             "theory": theory,
             "draft_errors": draftErrors,
             "timings": {"layout_s": time.perf_counter() - layoutStarted},
         }
     # The walk's own answer for a layout it does not deploy: a refusal, an
-    # error, or a dtype the card lists no peak for — said on this card.
+    # error, or a dtype the class lists no peak for — said on this card.
     if "refused" in walked or "error" in walked:
         return {k: walked[k] for k in ("refused", "error") if k in walked}
     if "no_peak" in walked:
@@ -671,35 +519,26 @@ def _restamp_layout(walked: dict, gpu_sku: str, cfg: ParallelConfig,
 
 def _restamp(model_id: str, walk: dict, gpu_sku: str,
              view: Optional[FrontierView] = None) -> dict:
-    """A model's frontier entry on `gpu_sku` off its environment's bundle
-    (one serving-law record per layout any card of the bundle prices): the
-    layouts a Gallery view of this card DRAWS (`viewLayoutsByCard`, the
-    plan's `drawLayouts`), each priced on it (`_restamp_layout`) and folded
-    (`_fold`). No walk.
-
-    Not `layoutsByCard`: that is what the bundle HOLDS, which for a warm's
-    walk is the environment's full set — the ladder's rungs past the
-    Gallery's frontier included. Pricing those into the entry gave the warm
-    and a cold request two different entries under one entry key."""
+    """A model's frontier entry on `gpu_sku` off its class walk
+    (one serving-law record per layout any card of the class prices): the
+    layouts a frontier on this card prices (`frontier_layouts`), each
+    priced on it (`_restamp_layout`) and folded (`_fold`). No walk."""
     walked: Dict[str, dict] = {}
     digests: Dict[str, str] = {}
     for w in walk["layouts"]:
         layout = json.dumps(w["parallel"], sort_keys=True)
         walked[layout] = w["walk"]
-        digests[layout] = (str(w.get("recordDigest", "unverified-record")),
-                           str(w.get("speculatingDigest",
-                                     "unverified-record")))
+        digests[layout] = str(w.get("recordDigest", "unverified-record"))
     layouts = [ParallelConfig.from_dict(p)
-               for p in walk["viewLayoutsByCard"][gpu_sku]]
-    walk_key = (None if view is None else
-                _Stored(model_id, _resolve_one(model_id)[2]).serving_key(view))
+               for p in walk["layoutsByCard"][gpu_sku]]
+    walk_key = (
+        _Stored(model_id, _resolve_one(model_id)[2]).serving_key(view)
+        if view is not None and view.keeps_walk() else None)
     results = [_restamp_layout(
                    walked[json.dumps(cfg.to_dict(), sort_keys=True)],
                    gpu_sku, cfg, walk_key, view,
                    recordDigest=digests[
-                       json.dumps(cfg.to_dict(), sort_keys=True)][0],
-                   speculatingDigest=digests[
-                       json.dumps(cfg.to_dict(), sort_keys=True)][1])
+                       json.dumps(cfg.to_dict(), sort_keys=True)])
               for cfg in layouts]
     entry = _fold(model_id, layouts, results)
     if walk_key is not None:
@@ -777,10 +616,10 @@ def _at_view(item: dict, view: FrontierView,
     K (`_measured_rates`): its measured total, which no floor moves, and the
     partial track (`auto_sweep.blend`) — the measured terms' SOL read off the
     form at the view's floors (`FloorForm.terms_at`)."""
-    k, countDraft = view.step()
+    k = int(view.draft_tokens)
     sol = item["sol"]
     dec = dict(sol["phases"]["decode"])
-    stepForm = _stepForm(item, k, countDraft)
+    stepForm = _stepForm(item, k)
     if stepForm is None:
         return None
     dec["t_sol_s"] = stepForm.at(*view.floors_s())
@@ -796,7 +635,7 @@ def _at_view(item: dict, view: FrontierView,
         binding = dict(dec["binding"])
         tokens, formula = step_tokens(
             "decode", int(dec["batch"]), binding["tokens_per_step"],
-            view.speculation())
+            Speculation(k, float(view.acceptance_rate)))
         binding.update(effective_tokens_per_step=tokens,
                        effective_tokens_formula=formula,
                        speculative_draft_tokens=k,
@@ -810,18 +649,10 @@ def _at_view(item: dict, view: FrontierView,
     return {**item, "sol": {**sol, "phases": {**sol["phases"], "decode": dec}}}
 
 
-def _stepForms(countDraft: bool) -> str:
-    """Where a point keeps its K steps: with the draft counted (`draft`) or
-    the target's verify alone (`target`) — the pages' two labels."""
-    return "draft" if countDraft else "target"
-
-
-def _stepForm(item: Mapping[str, Any], k: int,
-              countDraft: bool = False) -> Optional[FloorForm]:
+def _stepForm(item: Mapping[str, Any], k: int) -> Optional[FloorForm]:
     """The stored point's step at K = `k` as a function of the floors: the
-    plain step's form at 0, its K's otherwise — the verify alone, or with
-    the draft counted. None when the point has no such step (a K whose
-    projection failed, a model with no draft; under plain decode, a point
+    plain step's form at 0, its K's otherwise. None when the point has no
+    step at `k` (a K whose projection failed; under plain decode, a point
     stored from a K-step). A plain point stored without its form is not an
     entry of this schema."""
     if not k:
@@ -834,7 +665,7 @@ def _stepForm(item: Mapping[str, Any], k: int,
                 "carries no step form: not a "
                 f"{_FRONTIER_SCHEMA} entry")
         return FloorForm.from_json(form)
-    form = (item.get(_stepForms(countDraft)) or {}).get(str(k))
+    form = (item.get("draft") or {}).get(str(k))
     return None if form is None else FloorForm.from_json(form)
 
 
@@ -879,18 +710,6 @@ def _labelled(drawing: dict, state: str) -> dict:
     return {**drawing, "measured_track": {"state": state}}
 
 
-def _measureRecordOf(point: Mapping[str, Any],
-                     view: FrontierView) -> Optional[str]:
-    """The pool record a point's measures under `view` are read from: that
-    view's table (`walkRecords`) of the law that answers it — plain
-    decode's (`measureRecord`), or at K the speculating one
-    (`speculatingRecord`, the same law when it answers every K)."""
-    law = point.get("speculatingRecord" if view.step()[0]
-                    else "measureRecord")
-    return (None if law is None else
-            measureViewRecordName(law, measureView(*view.step())))
-
-
 def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
                    timings: Optional[Dict[str, Any]] = None) -> Callable[
                        [int, dict], Optional[dict]]:
@@ -903,9 +722,9 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
     """
     timings = {} if timings is None else timings
     bundle = core.get("_measurePool")
-    wanted: Dict[str, List[Tuple[int, int, int, bool]]] = {}
+    wanted: Dict[str, List[Tuple[int, int, int]]] = {}
     for point in core.get("_theory") or []:
-        name = _measureRecordOf(point, view)
+        name = point.get("measureRecord")
         at = _at_view(point, view)
         if at is None:
             continue
@@ -916,15 +735,15 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
                 f"{_stepDraftTokens(dec)}, not the requested K={view.draft_tokens}")
         if name is not None:
             wanted.setdefault(str(name), []).append(
-                (int(point["seq"]), int(dec["batch"]), *view.step()))
+                (int(point["seq"]), int(dec["batch"]), int(view.draft_tokens)))
     if not wanted:
         raise MeasurementFoldMismatch(
             f"the entry has no K={view.draft_tokens} point with a measure record")
     matrices: Dict[str, Any] = {}
-    points: Dict[Tuple[str, str, int, int, int, bool], tuple[Any, int]] = {}
+    points: Dict[Tuple[str, str, int, int, int], tuple[Any, int]] = {}
 
     def read(_i: int, point: dict) -> Optional[dict]:
-        name = _measureRecordOf(point, view)
+        name = point.get("measureRecord")
         if bundle is None or name is None:
             raise MeasurementFoldMismatch(
                 "a frontier point that can be drawn carries no measure record")
@@ -935,7 +754,7 @@ def _measureReader(core: dict, gpu_sku: str, view: FrontierView,
                 f"frontier point {point.get('label')} binds K="
                 f"{_stepDraftTokens(dec)}, not the requested K={view.draft_tokens}")
         at = (name, gpu_sku, int(point["seq"]), int(dec["batch"]),
-              *view.step())
+              int(view.draft_tokens))
         if at not in points:
             if name not in matrices:
                 started = time.perf_counter()
@@ -1020,7 +839,7 @@ def _measured_rates(core: dict,
         # term past the formula's is another step — refused here, where a
         # mismatch is an engine error the drawing survives, not at draw.
         terms = int(dec["total_rows"])
-        stepForm = _stepForm(core["_theory"][i], *view.step())
+        stepForm = _stepForm(core["_theory"][i], int(view.draft_tokens))
         if (stepForm is None or stepForm.width < terms
                 or any(k >= terms for k in stepForm.index)):
             raise MeasurementFoldMismatch(
@@ -1115,8 +934,7 @@ def _draw(core: dict, view: FrontierView, state: str,
     out = _public_entry(core)
     out["draft_errors"] = [e for e in core.get("_draft_errors") or []
                            if view.draft_tokens
-                           and (e["draft_tokens"], e["count_draft"])
-                           == view.step()]
+                           and e["draft_tokens"] == int(view.draft_tokens)]
     out["measured_track"] = {"state": state}
     records: list[CloudRecord] = []
     # The entry index each drawn point was read off, for its coverage.
@@ -1228,49 +1046,39 @@ class _Stored(NamedTuple):
         return of_render(kind, self.version, [schema, self.model_id,
                                               *parts], scope).key
 
-    def serving_key(self, view: FrontierView) -> Optional[ServingWalkKey]:
+    def serving_key(self, view: FrontierView) -> ServingWalkKey:
         """The key of this model's serving-walk bundle for the view's card's
-        environment, built of the view's own facts (`FrontierView.
-        walk_facts`; `ServingWalkKey.of_card` — the one place a card enters
-        a projection key) — None for a view whose facts are not the
-        producer's: only those bundles are kept, so such a view names none
-        and no caller has to remember to ask (`keeps_walk`)."""
-        if not view.keeps_walk():
-            return None
+        walk class (`ServingWalkKey.of_card` — the one place a card enters
+        a projection key)."""
         return ServingWalkKey.of_card(
             self.version, model=self.model_id,
-            card=Card.of(view.gpu_sku), facts=view.walk_facts())
+            card=Card.of(view.gpu_sku),
+            facts=ServingWalkFacts.producer())
 
     def walk_identity(self, view: FrontierView):
         """The shared identity of this model's serving-walk bundle for the
-        view's card's environment (`serving_key`), or None where the view
-        names none."""
-        key = self.serving_key(view)
-        return None if key is None else key.identity
+        walk class of the view's card (`ServingWalkKey`): one bundle per
+        class, never another class's."""
+        return self.serving_key(view).identity
 
     def keep_walk(self, view: FrontierView, walk: dict,
                   traces: Optional[List[Any]] = None) -> bool:
-        """Keep a model's bundle, when the view's is the kept one; each
+        """Keep a model's class walk, when the view's is the kept one; each
         layout's record with the trace of the job that walked it (`traces`,
         in layout order)."""
-        walk_key = self.serving_key(view)
-        if not self.version or walk_key is None:
+        if not (self.version and view.keeps_walk()):
             return False
-        perLayout = [walkRecords(walk_key, item["parallel"], item["walk"])
-                     for item in walk["layouts"]]
-        # The manifest states the bundle's cards and what a Gallery view
-        # draws; which layouts it HOLDS is the records' own answer.
-        drawnByCard = walk["viewLayoutsByCard"]
-        records = [record for layout in perLayout for record in layout]
+        walk_key = self.serving_key(view)
+        names = [StepLawKey.of_layout(walk_key, item["parallel"]).record_name
+                 for item in walk["layouts"]]
         wrote = sharedSolPool.write(
-            walk_key.identity, records,
-            traces=({name: trace
-                     for layout, trace in zip(perLayout, traces, strict=True)
-                     for name, _record in layout}
+            walk_key.identity,
+            zip(names, walk["layouts"], strict=True),
+            traces=(dict(zip(names, traces, strict=True))
                     if traces is not None else None),
             metadata={
                 "cards": list(walk["cards"]),
-                "viewLayoutsByCard": drawnByCard,
+                "layoutsByCard": walk["layoutsByCard"],
                 "contexts": list(GALLERY_SEQ_LENS),
                 "facts": ServingWalkFacts.producer().to_json(),
                 "recordSchema": walkRecordSchema,
@@ -1280,57 +1088,46 @@ class _Stored(NamedTuple):
         # The fresh walk and a later pool reader must name the same projected
         # rows. Attach the digests the pool just wrote before the entry is
         # priced from the in-memory records.
-        for item in walk["layouts"]:
-            step = StepLawKey.of_layout(walk_key, item["parallel"])
-            for field, name in (("recordDigest", step.record_name),
-                                ("speculatingDigest",
-                                 step.speculating_record_name)):
-                digest = sharedSolPool.record_digest(
-                    walk_key.identity.key, name)
-                if digest is not None:
-                    item[field] = digest
+        for item, name in zip(walk["layouts"], names, strict=True):
+            digest = sharedSolPool.record_digest(
+                walk_key.identity.key, name)
+            if digest is not None:
+                item["recordDigest"] = digest
         return True
 
     def shared_walk(self, view: FrontierView) -> Optional[dict]:
-        """The kept bundle from the local SOL pool, or None on any miss.
+        """The class walk from the local SOL pool, or None on any miss.
 
         The pool's manifest carries the non-record walk plan. Records are
         read one layout at a time; only the model's walk being drawn enters
         objects, not every model in the pool.
         """
         walk_key = self.serving_key(view)
-        if walk_key is None:
-            return None
         bundle_key = walk_key.identity.key
         manifest = sharedSolPool.manifest(bundle_key)
         if not walkManifestIsValid(manifest):
             return None
         metadata = manifest.get("metadata") or {}
         # A canonical bundle holds every public layout (Gallery's frontier ∪
-        # Scaling's ladder). The Gallery draws its own subset, which every
-        # producer states (`viewLayoutsByCard`, part of a valid manifest).
-        galleryLayouts = metadata["viewLayoutsByCard"]
+        # Scaling's ladder). The Gallery draws only its own subset of them.
+        galleryLayouts = metadata.get("galleryLayoutsByCard",
+                                      metadata.get("layoutsByCard", {}))
         if view.gpu_sku not in galleryLayouts:
             return None
-        wanted = {(step := StepLawKey.of_layout(walk_key, layout)).record_name:
-                  step for layout in galleryLayouts[view.gpu_sku]}
+        wantedNames = {StepLawKey.of_layout(walk_key, layout).record_name
+                       for layout in galleryLayouts[view.gpu_sku]}
         recordIds = sharedSolPool.recordIds(bundle_key)
         if recordIds is None:
             return None
         layouts = []
         for record_name in recordIds:
-            if record_name not in wanted:
+            if record_name not in wantedNames:
                 continue
-            record = _readWalkRecord(bundle_key, wanted[record_name],
-                                     speculating=True)
+            record = sharedSolPool.record_with_digest(bundle_key, record_name)
             if record is None:
                 return None
-            layouts.append(record)
-        if len(layouts) != len(wanted):
-            return None                       # a Gallery layout not kept
-        # Both facts come off the manifest as they are: what the bundle
-        # holds (`layoutsByCard`) and what a view draws
-        # (`viewLayoutsByCard`, which `_restamp` prices).
+            value, digest = record
+            layouts.append({**value, "recordDigest": digest})
         return {**metadata, "layouts": layouts}
 
     def entry_key(self, view: FrontierView) -> str:
@@ -1341,22 +1138,6 @@ class _Stored(NamedTuple):
         return self._key("gallery-frontier", view.walk_parts(),
                          NO_MEASUREMENTS)
 
-    def steps_key(self, view: FrontierView) -> str:
-        """The entry's part a speculative view reads beside it: every
-        point's step at the view's K and count (`_splitSteps`), so a view
-        parses its own K's forms and no other's."""
-        return self._key("gallery-frontier-steps",
-                         [*view.walk_parts(), *view.step()], NO_MEASUREMENTS)
-
-    def entry(self, view: FrontierView) -> Optional[dict]:
-        """The kept entry as `view` reads it: plain decode's points, and at
-        K the part with their step there (`_withSteps`); None on a miss."""
-        core = _FRONTIER.get(self.entry_key(view), remote_ok=True)
-        if core is None or not view.step()[0]:
-            return core
-        steps = _FRONTIER.get(self.steps_key(view), remote_ok=True)
-        return None if steps is None else _withSteps(core, view, steps)
-
     def rates_key(self, view: FrontierView, scope: Any) -> str:
         """The measured rates': the selection that picks each key's row
         (`_GALLERY_SELECTION`) is the fold's, and K selects a different
@@ -1364,7 +1145,7 @@ class _Stored(NamedTuple):
         rates keep (step times and measured terms); a view's enter where it
         draws (`_at_view`)."""
         return self._key("gallery-frontier-measured",
-                         [*view.walk_parts(), *view.step(),
+                         [*view.walk_parts(), int(view.draft_tokens),
                           _GALLERY_SELECTION], scope,
                          _DRAWING_SCHEMA)
 
@@ -1435,78 +1216,15 @@ class _Stored(NamedTuple):
         return _labelled(out, state)
 
     def store(self, view: FrontierView, entry: dict) -> dict:
-        """Keep a built entry, and return what `view` reads of it — its
-        plain points and its own K's steps, not every K's (`_splitSteps`):
-        the job draws with no more of the entry than a reader holds."""
-        plain, parts = _splitSteps(entry)
+        """Keep a built entry, and return what every view reads."""
+        core = entry
         if self.version:
             # Shareable (no user calibration rows) unless the entry is an
             # error: one box's transient failure must not fan out globally.
             shared = not entry.get("error")
-            _FRONTIER.put(self.entry_key(view), plain, remote_ok=True,
+            _FRONTIER.put(self.entry_key(view), core, remote_ok=True,
                           remote_if=lambda _part: shared)
-            for step, steps in parts.items():
-                _FRONTIER.put(
-                    self.steps_key(view._replace(
-                        draft_tokens=step[0], count_draft=step[1])),
-                    steps, remote_ok=True, remote_if=lambda _part: shared)
-        if not view.step()[0]:
-            return plain
-        return _withSteps(plain, view,
-                          parts.get(view.step()) or _stepsPart(plain, {}))
-
-
-def _pointsDigest(theory: Sequence[Mapping[str, Any]]) -> str:
-    """Which plain points a K part was split off (`_splitSteps`): their
-    identities in order, so a part is never put back on another build's
-    points (a part and its entry are written apart, `_FRONTIER`)."""
-    return hashlib.sha256(json.dumps(
-        [[p.get("seq"), p.get("parallel"), p.get("batch_key"),
-          ((p.get("sol") or {}).get("phases") or {}).get("decode", {})
-          .get("batch")] for p in theory],
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def _stepsPart(plain: Mapping[str, Any], steps: dict) -> dict:
-    """A K part as it is kept: its points' steps by index, and the plain
-    points they belong to (`_pointsDigest`)."""
-    return {"plain": _pointsDigest(plain.get("_theory") or []),
-            "steps": steps}
-
-
-def _splitSteps(entry: dict) -> Tuple[dict, Dict[Tuple[int, bool], dict]]:
-    """An entry as it is kept: plain decode's points (`_theory`, no K step
-    on them), and one part per K and count — each point's step there by
-    its index (`_stepForms`). A view reads the first and its own part
-    (`_Stored.entry`)."""
-    stepForms = {countDraft: _stepForms(countDraft)
-                 for countDraft in (False, True)}
-    plain = dict(entry)
-    plain["_theory"] = []
-    steps: Dict[Tuple[int, bool], dict] = {}
-    for i, item in enumerate(entry.get("_theory") or []):
-        plain["_theory"].append({k: v for k, v in item.items()
-                                 if k not in stepForms.values()})
-        for countDraft, where in stepForms.items():
-            for textK, form in (item.get(where) or {}).items():
-                steps.setdefault((int(textK), countDraft), {})[str(i)] = form
-    return plain, {step: _stepsPart(plain, forms)
-                   for step, forms in steps.items()}
-
-
-def _withSteps(core: dict, view: FrontierView, part: dict) -> Optional[dict]:
-    """A kept entry's plain points with each one's step at the view's K and
-    count put back (`_splitSteps` read back), as `_at_view` reads it; None
-    when the part was split off other points (a miss)."""
-    if part.get("plain") != _pointsDigest(core.get("_theory") or []):
-        return None
-    k, countDraft = view.step()
-    where = _stepForms(countDraft)
-    steps = part["steps"]
-    theory = [
-        {**item, where: {str(k): steps[str(i)]}} if str(i) in steps else item
-        for i, item in enumerate(core.get("_theory") or [])]
-    return {**core, "_theory": theory}
+        return core
 
 
 def _read_entry(entry: dict, view: FrontierView) -> dict:
@@ -1571,10 +1289,10 @@ def _frontier_read(model_id: str, view: FrontierView,
     here when not given), as far as the caches answer it: `{"drawn":
     …}` — the view's drawing kept (`_kept_drawing`), else drawn off the
     kept entry (its named measure records read only when the view's
-    measured rates are not kept) — else priced off the model's bundle
+    measured rates are not kept) — else priced off the model's class walk
     kept for the view's card (`_restamp`) — or `{"walk": plan}`: the cards
-    and layouts a bundle walks (`FrontierView.walk_cards`,
-    `frontier_layouts_on`, and per card the layouts its frontier
+    and layouts a class walk walks (`FrontierView.walk_cards`,
+    `class_frontier_layouts`, and per card the layouts its frontier
     prices). A whole entry is never read for a view already drawn, and its
     measure records never for floors, K or acceptance.
 
@@ -1588,15 +1306,16 @@ def _frontier_read(model_id: str, view: FrontierView,
     if hit is not None:
         return {"drawn": hit}
     if version is not None:
-        core = stored.entry(view)
+        core = _FRONTIER.get(stored.entry_key(view), remote_ok=True)
         if core is not None:
             drawn = stored.drawn(view, core, track)
             return {"drawn": drawn}
-        walk = stored.shared_walk(view)
-        if walk is not None and view.gpu_sku in walk["viewLayoutsByCard"]:
-            return {"drawn": _keep_and_draw(
-                stored, view, _restamp(model_id, walk, view.gpu_sku, view),
-                track)}
+        if view.keeps_walk():
+            walk = stored.shared_walk(view)
+            if walk is not None and view.gpu_sku in walk["layoutsByCard"]:
+                return {"drawn": _keep_and_draw(
+                    stored, view, _restamp(model_id, walk, view.gpu_sku, view),
+                    track)}
     try:
         plan = _walk_plan(resolved, view)
     except Exception as e:
@@ -1609,56 +1328,38 @@ def _scalingLayouts(caps: Any, cards: List[str]) -> List[ParallelConfig]:
     """Every layout Scaling's public ladder prices, each once.
 
     The Gallery's frontier ends at 64 GPUs; the Scaling ladder continues to
-    the product bound (`sweep_grid.SWEEP_MAX_GPUS`) in its four canonical
-    modes. Every model's bundle holds them — the panel answers for every
-    model and every card of the sheet (`_walk_plan`), so there is no bundle
-    these rungs are no reader of.
+    the engine bound in its four canonical modes. Those higher rungs belong to
+    a Scaling warm's bundle. They are not produced for every Gallery model:
+    only the panel's featured cohort reaches past the frontier's 64-GPU bound.
     """
-    out = list(frontier_layouts_on(caps, cards))
+    out = list(class_frontier_layouts(caps, cards))
     for mode in ALL_MODES:
         out += [cfg for _x, cfg in parallel_configs_for_mode(
             mode, caps, x_max=SWEEP_MAX_GPUS) if cfg not in out]
     return out
 
 
-def _walk_plan(resolved: Any, view: FrontierView) -> dict:
-    """What a model's canonical walk for `view` covers.
-
-    `cards` is the view card's environment (`FrontierView.walk_cards`, the
-    walk card first): a bundle states facts for one environment's cards, and
-    another environment reads its content only where the walk's recorded
-    decisions are right there (`sol_data.contentDigest`).
-
-    `layouts` is every layout a READER OF THIS ENVIRONMENT asks for: the
-    Gallery frontier's (`frontier_layouts_on`) and the public ladder's
-    (`_scalingLayouts`). Both, always — the Scaling panel's series is every
-    card of the sheet (`parallel_sweep.DEFAULT_SWEEP_GPUS`) and the
-    Gallery's cards are a subset of it, so the panel reads every
-    environment there is and no bundle exists that the ladder is no reader
-    of. This used to be a caller's flag: the warm asked for the Gallery's
-    set in its first stage and the ladder's in its second, and the first
-    writer's narrower answer stood — the ladder's layouts were walked and
-    dropped every warm, and the panel's top rungs were computed per request
-    for want of them.
-
-    `viewLayoutsByCard` is the narrower set a GALLERY VIEW draws, which is
-    also what a cold Gallery request walks: a request pays for the page it
-    answers, never for the ladder, and the bundle it writes is grown by the
-    warm (`sol_pool.SolPool.write`)."""
+def _walk_plan(resolved: Any, view: FrontierView, *,
+               scaling: bool = False) -> dict:
+    """What a model's canonical walk for `view` covers: its cards — the view
+    card's walk class (`FrontierView.walk_cards`, the walk card first): a
+    law's rows are one class's, so a bundle never spans two —, per card the
+    layouts a Gallery frontier on it renders (`frontier_layouts`), and every
+    layout any producer reads — with `scaling`, the public ladder's extra
+    layouts (`_scalingLayouts`)."""
     cards = view.walk_cards()
     caps = sweep_caps({}, resolved=resolved)
     frontierByCard = {
         sku: [cfg.to_dict() for cfg in frontier_layouts(caps, sku)]
         for sku in cards
     }
-    drawn = [cfg.to_dict() for cfg in frontier_layouts_on(caps, cards)]
-    layouts = [cfg.to_dict() for cfg in _scalingLayouts(caps, cards)]
+    layouts = (_scalingLayouts(caps, cards) if scaling
+               else class_frontier_layouts(caps, cards))
     return {"cards": cards,
-            "layoutsByCard": {sku: layouts for sku in cards},
-            "viewLayoutsByCard": {sku: drawn for sku in cards},
+            "layoutsByCard": {sku: [cfg.to_dict() for cfg in layouts]
+                              for sku in cards},
             "galleryLayoutsByCard": frontierByCard,
-            "layouts": layouts,
-            "drawLayouts": drawn}
+            "layouts": [cfg.to_dict() for cfg in layouts]}
 
 
 def _keep_and_draw(stored: _Stored, view: FrontierView, entry: dict,
@@ -1670,11 +1371,11 @@ def _keep_and_draw(stored: _Stored, view: FrontierView, entry: dict,
 
 
 def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
-                     results: List[dict], layouts: List[dict],
+                     results: List[dict],
                      track: Optional[Track] = None,
                      traces: Optional[List[Any]] = None) -> dict:
     """A model's layout laws (`_layout_law`, one per layout of `plan`) as its
-    environment's bundle, kept (`_Stored.keep_walk`), projected on the view's card
+    class bundle, kept (`_Stored.keep_walk`), projected on the view's card
     (`_restamp`), kept and drawn under `view` and `track`. One job, so the
     entry is built, kept and drawn in one process and only the drawing
     crosses back.
@@ -1682,380 +1383,100 @@ def _finish_frontier(model_id: str, view: FrontierView, plan: dict,
     The walk is kept before the card's entry is priced, and per model: a
     build no request waits on any more is cancelled (`offload.UNWATCHED_S`)
     and what it had kept stays kept, so the models it got through are a
-    walk every card of the environment reads — including the card the user
-    switched to, which is the request that cancelled this one.
-
-    It takes `results` over: once kept and priced, the walks are released,
-    so the job draws holding the entry alone."""
-    # `layouts` answers ONE question: which layouts this caller walked, so
-    # its `results` pair up and the bundle holds those records. What a view
-    # DRAWS is the plan's to say (`drawLayouts` / `viewLayoutsByCard`) —
-    # with both read off the walked set, the warm (which walks the
-    # environment's full set) and a cold request (which walks what the page
-    # shows) built two different entries under one entry key, the warm's
-    # carrying the ladder's rungs past the Gallery's 64-GPU frontier.
-    walked = list(layouts)
-    walk = {**plan,
-            "layoutsByCard": {sku: walked for sku in plan["cards"]},
-            "viewLayoutsByCard": plan["viewLayoutsByCard"],
-            "layouts": [{"parallel": p, "walk": r} for p, r in
-                        zip(walked, results, strict=True)]}
+    walk every card of the class reads — including the card the user
+    switched to, which is the request that cancelled this one."""
+    walk = {**plan, "layouts": [{"parallel": p, "walk": r} for p, r in
+                                zip(plan["layouts"], results, strict=True)]}
     stored = _Stored(model_id, _resolve_one(model_id)[2])
     stored.keep_walk(view, walk, traces)
-    entry = _restamp(model_id, walk, view.gpu_sku, view)
-    # The walks are kept; the job draws holding the entry alone.
-    walk.clear()
-    results.clear()
-    return _keep_and_draw(stored, view, entry, track)
+    return _keep_and_draw(
+        stored, view, _restamp(model_id, walk, view.gpu_sku, view), track)
 
 
-def walkRecords(walk_key: ServingWalkKey, layout: Any,
-                result: dict) -> List[Tuple[str, dict]]:
-    """The shared pool's records of one layout's walks (`_layout_law`,
-    `_layout_laws`), by name: the law that answers plain decode, the
-    speculating walk beside it when plain decode is another walk
-    (`StepLawKey.speculating_record_name`), and each law's measure tables,
-    one record per view (`splitMeasureViews`, `measureViewRecordName`) — a
-    fold reads one view's table alone. Each is the shape every reader of an
-    environment's bundle opens (`record["walk"]`). Every producer of a bundle record
-    builds them here; `_readWalkRecord` is their one reader."""
-    step = StepLawKey.of_layout(walk_key, layout)
-
-    def law(name: str, walk: dict) -> List[Tuple[str, dict]]:
-        if not _speculates(walk):
-            # A refusal or an error, kept as the walk's answer.
-            return [(name, walkRecord(layout, walk))]
-        kept, views = splitMeasureViews(walk)
-        return [(name, walkRecord(layout, kept)),
-                *((measureViewRecordName(name, view), walkRecord(layout, table))
-                  for view, table in views.items())]
-
-    plain = {k: v for k, v in result.items() if k != "speculating"}
-    records = law(step.record_name, plain)
-    if "speculating" in result:
-        records += law(step.speculating_record_name, result["speculating"])
-    return records
-
-
-def walkRecord(layout: Any, walk: dict) -> dict:
-    """One pool record of one walk: the shape every reader of an
-    environment's bundle opens (`record["walk"]`)."""
-    parallel = (layout.to_dict() if hasattr(layout, "to_dict")
-                else dict(layout))
-    return {"parallel": parallel, "walk": walk}
-
-
-def _speculates(walk: Mapping[str, Any]) -> bool:
-    """Whether a layout's walk serves (a law, not a refusal or an error)."""
-    return walk.get("schema") == walkRecordSchema
-
-
-def _answersEveryK(walk: Mapping[str, Any]) -> bool:
-    """Whether a served law answers the speculative views itself — walked
-    at a speculative verify width — or plain decode alone (width 1, the
-    number), its speculating walk kept beside it (`_layout_laws`)."""
-    return not Workload.walked_as_number("s_verify", int(walk["verifyWidth"]))
-
-
-def _readWalkRecord(bundle_key: str, step: StepLawKey,
-                    speculating: bool) -> Optional[dict]:
-    """One layout's walk as `walkRecords` kept it, its speculating walk
-    nested back under `speculating` when asked for and plain decode is
-    another walk, each record's digest beside it (`recordDigest`,
-    `speculatingDigest`); None on any miss. A layout whose law serves
-    nothing (a refusal), or answers every K itself, has no speculating walk
-    to miss."""
-    plain = sharedSolPool.record_with_digest(bundle_key, step.record_name)
-    if plain is None:
-        return None
-    value, digest = plain
-    out = {**value, "recordDigest": digest}
-    if (speculating and _speculates(value["walk"])
-            and not _answersEveryK(value["walk"])):
-        spec = sharedSolPool.record_with_digest(
-            bundle_key, step.speculating_record_name)
-        if spec is None:
-            return None
-        specValue, specDigest = spec
-        out["walk"] = {**value["walk"], "speculating": specValue["walk"]}
-        out["speculatingDigest"] = specDigest
-    return out
+def walkRecord(layout: ParallelConfig, result: dict) -> dict:
+    """The shared pool's record of one layout's walk (`_layout_law`): the
+    shape every reader of a class bundle opens (`record["walk"]`). Every
+    producer of a bundle record builds it here."""
+    return {"parallel": layout.to_dict(), "walk": result}
 
 
 async def keepSharedWalk(model_id: str, gpu_sku: str) -> bool:
-    """`keepSharedWalks` for the environment of one card."""
-    return bool(await keepSharedWalks(model_id, [gpu_sku]))
-
-
-async def keepSharedWalks(model_id: str, gpu_skus: List[str]) -> int:
-    """`_keptSharedWalks` as one recorded computation
-    (`code_trace.provider.recording`): the bundles of the environments of
-    `gpu_skus` kept, how many of them are."""
+    """`_keptSharedWalk` as one recorded computation
+    (`code_trace.provider.recording`)."""
     with recording():
-        return await _keptSharedWalks(model_id, gpu_skus)
+        return await _keptSharedWalk(model_id, gpu_sku)
 
 
-class _CardBundle:
-    """One card environment's canonical bundle of a model, as a producer
-    fills it: its key, its plan (every layout any reader of the bundle asks), the
-    records it already holds and the ones each layout needs."""
+async def _keptSharedWalk(model_id: str, gpu_sku: str) -> bool:
+    """Ensure one card class's serving-walk records exist in the shared pool.
 
-    def __init__(self, model_id: str, gpu_sku: str, resolved: Any,
-                 version: str) -> None:
-        self.view = FrontierView(gpu_sku)
-        self.walk_key = _Stored(model_id, version).serving_key(self.view)
-        self.bundle_key = self.walk_key.identity.key
-        recordIds = sharedSolPool.recordIds(self.bundle_key)
-        # Every layout a reader of the bundle asks: the Gallery's, and with
-        # `scaling` the public ladder's past it (`_scalingLayouts`, the
-        # featured cohort's).
-        self.plan = _walk_plan(resolved, self.view)
-        # The layouts a Gallery view of each card draws (`shared_walk`).
-        self.viewLayoutsByCard = self.plan["viewLayoutsByCard"]
-        self.stepKeys = [StepLawKey.of_layout(self.walk_key, layout)
-                         for layout in self.plan["layouts"]]
-        # A Gallery layout keeps its speculating walk beside plain decode's
-        # (`_layout_laws`); a layout only Scaling's ladder reads has plain
-        # decode alone (Scaling reads no speculating walk).
-        self.galleryNames = {
-            StepLawKey.of_layout(self.walk_key, layout).record_name
-            for layouts in self.plan["galleryLayoutsByCard"].values()
-            for layout in layouts}
-        self.existing: Dict[str, Any] = {}
-        self.traces: Dict[str, Any] = {}
-        self.valid = (recordIds is not None and walkManifestIsValid(
-            sharedSolPool.manifest(self.bundle_key)))
-        self.namesOf: Dict[str, List[str]] = {}
-        for key in self.stepKeys:
-            plain = self._kept(key.record_name)
-            names = self._lawNames(key.record_name)
-            # A Gallery layout whose plain decode is its own walk keeps its
-            # speculating walk beside it (`_layout_laws`); one not yet kept
-            # is walked whole below.
-            if key.record_name in self.galleryNames and (
-                    plain is None or (_speculates(plain["walk"])
-                                      and not _answersEveryK(plain["walk"]))):
-                names += self._lawNames(key.speculating_record_name)
-            self.namesOf[key.record_name] = names
-        wanted = {name for names in self.namesOf.values() for name in names}
-        if self.valid:
-            for name in wanted:
-                record = self._kept(name)
-                if record is not None:
-                    self.existing[name] = record
-                    self.traces[name] = sharedSolPool.recordTrace(
-                        self.bundle_key, name)
-        # Which layouts a bundle holds is the RECORDS' answer (`_kept` read
-        # every one this plan names), not a second table beside them: the
-        # manifest used to publish a layout list that a narrower writer
-        # could shrink while `SolPool.write` kept the records themselves.
-        self.complete = (self.valid and len(self.existing) == len(wanted))
-        self.computed: Dict[str, List[Tuple[str, Any]]] = {}
-
-    def _kept(self, name: str) -> Optional[dict]:
-        # A record whose code changed reads as a miss (`SolPool.record`):
-        # only it is walked again. A refusal is an answer too: the manifest
-        # is the current record schema, so a stored refusal is this code's
-        # refusal. Walking it again every warm cannot change it, and the
-        # complete bundle would not take the result anyway.
-        record = (sharedSolPool.record(self.bundle_key, name)
-                  if self.valid else None)
-        walked = (record or {}).get("walk") or {}
-        return (record if walked.get("schema") == walkRecordSchema
-                or "refused" in walked else None)
-
-    def _lawNames(self, name: str) -> List[str]:
-        # A law and its measure tables, one record per view (`walkRecords`).
-        law = ((self._kept(name) or {}).get("walk") or {})
-        return [name, *(measureViewRecordName(name, view)
-                        for view in law.get("measureViews") or ())]
-
-    def missing(self) -> List[Tuple[dict, bool]]:
-        """Each layout one of whose records is missing — walked again,
-        whole — with whether it is a Gallery layout (its speculating walk
-        beside it, `_layout_laws`) or Scaling's alone (`_layout_law`)."""
-        out = []
-        for layout in self.plan["layouts"]:
-            name = StepLawKey.of_layout(self.walk_key, layout).record_name
-            if any(n not in self.existing for n in self.namesOf[name]):
-                out.append((layout, name in self.galleryNames))
-        return out
-
-    def take(self, layout: dict, result: Any, trace: Any) -> None:
-        records = walkRecords(self.walk_key, ParallelConfig.from_dict(layout),
-                              result)
-        self.computed[records[0][0]] = records
-        for name, _record in records:
-            self.traces[name] = trace
-
-    def write(self) -> bool:
-        return sharedSolPool.write(
-            self.walk_key.identity,
-            (record
-             for key in self.stepKeys
-             for record in (self.computed.get(key.record_name)
-                            or [(name, self.existing[name])
-                                for name in self.namesOf[key.record_name]])),
-            traces=self.traces,
-            metadata={
-                "cards": list(self.plan["cards"]),
-                "viewLayoutsByCard": self.viewLayoutsByCard,
-                "contexts": list(GALLERY_SEQ_LENS),
-                "facts": ServingWalkFacts.producer().to_json(),
-                "recordSchema": walkRecordSchema,
-            })
-
-
-def _layoutLawsOnCards(item: Tuple[str, List[Tuple[List[str], bool]],
-                                     float, dict, dict, List[Any]]
-                         ) -> List[Any]:
-    """One layout's laws on each bundle's cards `item` names (`(cards,
-    gallery)`: the cards of one environment, and whether its Gallery's
-    speculating walk is kept, `_layout_laws`, or Scaling's plain decode
-    alone, `_layout_law`), in one job: the walk is taken once and every
-    bundle whose cards answer its recorded decisions alike reads its serving
-    build (`step_eval.Cell.serving`), so a model's environments cost one
-    walk where those decisions agree, not one each. Every bundle's records
-    carry the job's one trace — the union of the code the bundles ran: it
-    can only invalidate a record too often, never too rarely, where a trace
-    per bundle would miss the build a later bundle read off an earlier
-    one's."""
-    model_id, groups, fraction, precision, parallel, siblings = item
-    out: List[Any] = []
-    kept: Dict[bool, List[Any]] = {}
-    for cards, gallery in groups:
-        one = (model_id, cards, fraction, precision, parallel)
-        # A bundle whose cards answer an earlier bundle's walk alike — this
-        # job's, or one a sibling bundle kept — takes its laws with its own
-        # cards' facts and walks nothing (`_layoutLawsOff`): of several,
-        # the first in the one order of kept walks (`lawDomain`), whichever
-        # bundle walked first.
-        earlier = sorted(
-            (law for law in [*kept.get(gallery, ()),
-                             *_siblingLaws(siblings, parallel, gallery)]
-             if _served(law)),
-            key=lambda law: lawDomain(law).canonical_key())
-        result = next((law for walked in earlier
-                       if (law := _layoutLawsOff(one, gallery, walked))
-                       is not None), None)
-        if result is None:
-            result = (_layout_laws if gallery else _layout_law)(one)
-            if _speculates({k: v for k, v in result.items()
-                            if k != "speculating"}):
-                kept.setdefault(gallery, []).append(result)
-        out.append(result)
-    return out
-
-
-def _served(law: Mapping[str, Any]) -> bool:
-    """Whether a kept layout's laws all serve — plain decode's and, kept
-    beside it, the speculating walk's (`_layout_laws`): only those have a
-    content another environment may read (`_layoutLawsOff`)."""
-    nested = law.get("speculating")
-    return (_speculates({k: v for k, v in law.items() if k != "speculating"})
-            and (nested is None or _speculates(nested)))
-
-
-def _siblingBundles(model_id: str, version: str, own: Set[str]
-                    ) -> List[ServingWalkKey]:
-    """The bundle keys of every card environment of the sheet for a model
-    but `own` (bundle keys): the bundles whose kept walks a layout's job may
-    read where its cards answer them alike (`_siblingLaws`)."""
-    stored = _Stored(model_id, version)
-    bundleKeys = {key.identity.key: key for key in (
-        stored.serving_key(FrontierView(sku)) for sku in sheetCards())}
-    return [key for bundleKey, key in bundleKeys.items()
-            if bundleKey not in own]
-
-
-def _siblingLaws(siblings: List[ServingWalkKey], parallel: Any,
-                 gallery: bool) -> Iterator[dict]:
-    """The laws a layout's record holds in each of `siblings` (other card
-    environments' bundle keys of the model), with their measure tables put
-    back — the answer that bundle's producer kept (`_readWalkRecord`), whose
-    content another environment's cards may read (`_layoutLawsOff`)."""
-    cfg = (parallel if isinstance(parallel, ParallelConfig)
-           else ParallelConfig.from_dict(parallel))
-    for walkKey in siblings:
-        step = StepLawKey.of_layout(walkKey, cfg)
-        bundle = walkKey.identity.key
-        name = step.record_name
-        record = _readWalkRecord(bundle, step, speculating=gallery)
-        if record is None or "walk" not in record:
-            continue
-        walk = record["walk"]
-        law = _withViews(bundle, name, {k: v for k, v in walk.items()
-                                         if k != "speculating"})
-        if law is None:
-            continue
-        if "speculating" in walk:
-            nested = _withViews(bundle, step.speculating_record_name,
-                                walk["speculating"])
-            if nested is None:
-                continue
-            law = {**law, "speculating": nested}
-        yield law
-
-
-def _withViews(bundle: str, name: str, law: Mapping[str, Any]
-               ) -> Optional[dict]:
-    """A kept law with its measure tables, one record per view
-    (`walkRecords`), put back (`joinMeasureViews`); None on a miss."""
-    if not _speculates(law):
-        return dict(law)
-    views = {}
-    for view in law.get("measureViews") or ():
-        table = sharedSolPool.record(bundle, measureViewRecordName(name, view))
-        if table is None:
-            return None
-        views[view] = table["walk"]
-    return joinMeasureViews(law, views)
-
-
-async def _keptSharedWalks(model_id: str, gpu_skus: List[str]) -> int:
-    """The canonical bundles of the environments of `gpu_skus` for a model,
-    kept.
-
-    A page need not be rendered for a card to contribute canonical facts:
+    A page need not be rendered for a class to contribute canonical facts:
     the Scaling series includes RTX-4090 while the Gallery picker does not.
     Existing complete bundles are left alone; immutable records are never
-    rewritten or migrated. A layout missing from several bundles is walked
-    for all of them in one job (`_layoutLawsOnCards`). Returns how many
-    bundles are kept."""
+    rewritten or migrated.
+    """
     _config, resolved, version = _resolve_one(model_id)
     if resolved is None or version is None:
-        return 0
-    bundles: Dict[str, _CardBundle] = {}
-    for sku in gpu_skus:
-        bundle = _CardBundle(model_id, sku, resolved, version)
-        bundles.setdefault(bundle.bundle_key, bundle)
-    pending = [bundle for bundle in bundles.values() if not bundle.complete]
-    byLayout: Dict[str, List[Tuple[_CardBundle, bool]]] = {}
-    layouts: Dict[str, dict] = {}
-    for bundle in pending:
-        for layout, gallery in bundle.missing():
-            key = json.dumps(layout, sort_keys=True)
-            layouts[key] = layout
-            byLayout.setdefault(key, []).append((bundle, gallery))
-    order = list(byLayout)
-    fraction = float(GPU_MEMORY_FRACTION_DEFAULT)
+        return False
+    view = FrontierView(gpu_sku)
+    stored = _Stored(model_id, version)
+    walk_key = stored.serving_key(view)
+    bundle_key = walk_key.identity.key
+    recordIds = sharedSolPool.recordIds(bundle_key)
+    plan = _walk_plan(resolved, view, scaling=True)
+    stepKeys = [StepLawKey.of_layout(walk_key, layout)
+                for layout in plan["layouts"]]
+    wanted = {key.record_name for key in stepKeys}
+    existing = {}
+    traces: Dict[str, Any] = {}
+    if recordIds is not None:
+        if walkManifestIsValid(sharedSolPool.manifest(bundle_key)):
+            for name in wanted:
+                # A record whose code changed reads as a miss
+                # (`SolPool.record`): only it is walked again.
+                # A refusal is an answer too: the manifest is the current
+                # record schema, so a stored refusal is this code's refusal.
+                # Walking it again every warm cannot change it, and the
+                # complete bundle would not take the result anyway.
+                record = sharedSolPool.record(bundle_key, name)
+                walked = (record or {}).get("walk") or {}
+                if (walked.get("schema") == walkRecordSchema
+                        or "refused" in walked):
+                    existing[name] = record
+                    traces[name] = sharedSolPool.recordTrace(bundle_key, name)
+        published = {
+            StepLawKey.of_layout(walk_key, layout).record_name
+            for layouts in ((sharedSolPool.manifest(bundle_key).get(
+                "metadata") or {}).get("layoutsByCard") or {}).values()
+            for layout in layouts
+        }
+        if len(existing) == len(wanted) and wanted <= published:
+            return True
+    layouts = [ParallelConfig.from_dict(layout) for layout in plan["layouts"]
+               if StepLawKey.of_layout(walk_key, layout).record_name
+               not in existing]
     results = await map_off_loop(
-        functools.partial(run_recorded, _layoutLawsOnCards),
-        [(model_id, [(list(bundle.plan["cards"]), gallery)
-                     for bundle, gallery in byLayout[key]],
-          fraction, _GALLERY_PRECISION.canonical(),
-          ParallelConfig.from_dict(layouts[key]),
-          _siblingBundles(model_id, version,
-                          {bundle.bundle_key for bundle, _g in byLayout[key]}))
-         for key in order])
-    for key, (laws, trace) in zip(order, results, strict=True):
-        for (bundle, _gallery), result in zip(byLayout[key], laws,
-                                              strict=True):
-            bundle.take(layouts[key], result, trace)
-    kept = len(bundles) - len(pending)
-    for bundle in pending:
-        kept += int(bool(bundle.write()))
-    return kept
+        functools.partial(run_recorded, None, _layout_law),
+        [(model_id, plan["cards"], float(view.gpu_memory_fraction),
+          _GALLERY_PRECISION.canonical(), layout)
+         for layout in layouts])
+    computed = {}
+    for layout, (result, trace) in zip(layouts, results, strict=True):
+        name = StepLawKey.of_layout(walk_key, layout).record_name
+        computed[name] = walkRecord(layout, result)
+        traces[name] = trace
+    return sharedSolPool.write(
+        walk_key.identity,
+        ((name, existing.get(name) or computed[name])
+         for name in (key.record_name for key in stepKeys)),
+        traces=traces,
+        metadata={
+            "cards": list(plan["cards"]),
+            "layoutsByCard": plan["layoutsByCard"],
+            "contexts": list(GALLERY_SEQ_LENS),
+            "facts": ServingWalkFacts.producer().to_json(),
+            "recordSchema": walkRecordSchema,
+        })
 
 
 async def frontier_model(model_id: str, view: FrontierView,
@@ -2073,8 +1494,8 @@ async def _frontier_model(model_id: str, view: FrontierView,
                           track: Optional[Track] = None, *,
                           compute: Optional[PrioritySlots] = None) -> dict:
     """One model's frontier under `view` and `track`: read off the caches —
-    the view's drawing, its entry, or its environment's bundle priced on its
-    card — or each layout of the bundle its own compute job and the fold
+    the view's drawing, its entry, or its class walk priced on its card —
+    or each layout of the class walk its own compute job and the fold
     (`_finish_frontier`). Kernel Bench rows fold on after the SOL entry is
     in hand, so the lake's answer reaches the pricing and never the walk.
 
@@ -2102,29 +1523,16 @@ async def _compute_frontier(model_id: str, view: FrontierView,
     then the fold."""
     plan = got["walk"]
     # Each layout is its own recorded job, so the record it becomes names
-    # only the code that walked it (`SolPool.write`): the warm's producer
-    # (`_layoutLawsOnCards`) for the view's one bundle, reading what
-    # another bundle kept where its cards answer it alike — kept bundles are
-    # walked at the producer's HBM fraction, so only a view there reads them
-    # (`FrontierView.keeps_walk`).
-    _config, _resolved, version = _resolve_one(model_id)
-    # A view that names no kept bundle (`_Stored.serving_key`: another HBM
-    # fraction) reads none.
-    own = _Stored(model_id, version).serving_key(view) if version else None
-    siblings = ([] if own is None else
-                _siblingBundles(model_id, version, {own.identity.key}))
-    # What the page draws; the ladder's rungs are the warm's to keep
-    # (`_walk_plan`), and this bundle is grown rather than replaced.
-    drawn = plan["drawLayouts"]
+    # only the code that walked it (`SolPool.write`).
     recorded = await map_off_loop(
-        functools.partial(run_recorded, _layoutLawsOnCards),
-        [(model_id, [(plan["cards"], True)], float(view.gpu_memory_fraction),
-          _GALLERY_PRECISION.canonical(), p, siblings)
-         for p in drawn], name=model_id)
-    results = [value for (value,), _trace in recorded]
+        functools.partial(run_recorded, None, _layout_law),
+        [(model_id, plan["cards"], float(view.gpu_memory_fraction),
+          _GALLERY_PRECISION.canonical(), p)
+                      for p in plan["layouts"]], name=model_id)
+    results = [value for value, _trace in recorded]
     traces = [trace for _value, trace in recorded]
     return await run_ranked(_finish_frontier, model_id, view, plan, results,
-                            drawn, track, traces, name=model_id)
+                            track, traces, name=model_id)
 
 
 async def build_frontier(view: FrontierView,
@@ -2235,7 +1643,7 @@ def _layout_job(work: _WarmLayoutWork) -> tuple[dict, Any]:
     """One offline layout walk, isolated to that layout's own answer."""
     started = time.perf_counter()
     try:
-        return run_recorded(_layout_law, work.item)
+        return run_recorded(None, _layout_law, work.item)
     except Exception as exc:
         return ({"error": str(exc)}, None)
     finally:
@@ -2347,10 +1755,8 @@ async def warm_frontier(view: FrontierView,
         try:
             finish_started = time.perf_counter()
             out = await run_ranked(
-                # The warm walks the environment's full set, the queue
-                # above included (`_warm_layout_works`).
                 _finish_frontier, model_id, view, plan, answers,
-                plan["layouts"], track, traces, name=model_id)
+                track, traces, name=model_id)
             finish_elapsed = time.perf_counter() - finish_started
             nonlocal models_done
             models_done += 1
@@ -2447,7 +1853,6 @@ def _frontier_head(view: FrontierView) -> dict:
             "draft_tokens": view.draft_tokens,
             "acceptance_rate": (view.acceptance_rate if view.draft_tokens
                                 else None),
-            "count_draft": view.step()[1],
             "max_gpus": FRONTIER_MAX_GPUS,
             "output_tokens": GALLERY_OUTPUT_TOKENS,
             "precision": _GALLERY_PRECISION.to_json(),

@@ -87,7 +87,7 @@ def _rows(resolved, *, pp: int, stage, phase: str = "decode", knobs=None):
         batch_size=BATCH,
         avg_input_tokens=SEQ, avg_output_tokens=0,
         phase=phase,
-        stage=stage, include_aux_timing=True, breakdown=False, gpu=None)
+        stage=stage, include_aux_timing=True, breakdown=False)
     return result
 
 
@@ -544,14 +544,7 @@ class TestWithoutAPipelineNothingChanges(unittest.TestCase):
     It therefore also moves for a legitimate reason: a change to what the
     plan exports a numerator FROM, or to this model's spec, re-pins it.
     Re-pin with `python <this file> --repin` and say in the commit what moved
-    and why. It was last re-pinned for two fields that had been ADDED to a
-    job without it: `numerator` (6dacf3cac, how the access figure was
-    arrived at) and `operand_ports` (0c2123579, which port of its plan each
-    operand of a fused launch fills). All 13 jobs gained both; no shape,
-    numerator, dtype environment, count or dropped entry moved, and the
-    pinned values of every field that existed before are unchanged — the pin
-    had simply not been told about two new ones, and said so on 11-16 and
-    every night since. Before that, a fusion began to match across the
+    and why. It was last re-pinned when a fusion began to match across the
     seam between two layers (`fusion.Seams`): the closing `add` job and the
     final `norm` job left (every layer's add now runs inside the launch into
     the next layer's input norm, the last one inside the launch into the
@@ -629,100 +622,6 @@ class TestWithoutAPipelineNothingChanges(unittest.TestCase):
                 int(row["count_per_step"]), 1,
                 f"{row['aggregation_id']} runs 0 times without a pipeline, "
                 f"so the plan would now skip a row it used to export")
-
-
-class TestTheDeclaredPerRankFieldsAreTheOnesThatMove(unittest.TestCase):
-    """What a stage may differ on, re-derived from a walked pipeline.
-
-    `plan.PER_RANK_FIELDS` declares which of a job's fields are the rank's
-    own, and `_one_job_per_launch` folds on that declaration. A declaration
-    and its consumer are one route: if the declaration is wrong, the fold is
-    wrong with it and agrees with itself. So this asks the walk instead —
-    every stage of a real pipeline is walked, the jobs are compared field by
-    field BEFORE the fold sees them, and a field that moves between stages
-    without being declared fails here.
-
-    That is the check 6dacf3cac needed: it added `numerator`, a per-rank
-    quantity, and the fold went on believing three fields were. The symptom
-    was a hard raise on every pp>1 plan, which no routine mode produces
-    (`sweep.ALL_MODES` has no pp), so what caught it was this file going red
-    in the nightly pins lane — three weeks later. This test names the field.
-    """
-
-    def _per_stage(self, *, pp: int):
-        """The per-stage jobs the fold is handed, before it folds them.
-
-        The fold is stood in for rather than called: it REFUSES a plan whose
-        stages differ on a field it was not told about, so calling it here
-        would make this test fail with its verdict instead of with the field
-        name — the reading the diagnosis of 6dacf3cac had to be done by hand
-        from. The stand-in returns one stage's jobs, which is enough for the
-        plan to finish building; what this test reads is the input.
-        """
-        from kernel_bench import plan
-
-        captured = []
-        original = plan._one_job_per_launch
-
-        def capture(per_rank):
-            captured.append(per_rank)
-            return [job for _launch, job in per_rank[0]]
-
-        plan._one_job_per_launch = capture
-        try:
-            _jobs(_resolved(), pp=pp)
-        finally:
-            plan._one_job_per_launch = original
-        self.assertTrue(captured, "the plan folded nothing at pp>1")
-        return captured[0]
-
-    def test_no_undeclared_field_moves_between_stages(self):
-        from kernel_bench.plan import PER_RANK_FIELDS
-
-        per_stage = self._per_stage(pp=8)
-        self.assertGreater(len(per_stage), 1, "fewer than two stages walked")
-        seen: dict = {}
-        for stage in per_stage:
-            for launch, job in stage:
-                first = seen.setdefault(launch, job)
-                if first is job:
-                    continue
-                for field in sorted(set(first) | set(job)):
-                    if first.get(field) == job.get(field):
-                        continue
-                    self.assertIn(
-                        field, PER_RANK_FIELDS,
-                        f"{job.get('op')} [{job.get('node_spec_id')}]: "
-                        f"{field} differs between the stages that run one "
-                        f"launch ({first.get(field)!r} vs "
-                        f"{job.get(field)!r}) but is not declared a "
-                        f"per-rank field, so the fold would refuse this "
-                        f"plan — declare it in plan.PER_RANK_FIELDS if a "
-                        f"stage may hold its own value, or state it per "
-                        f"launch and not per rank")
-
-    def test_the_walk_does_move_the_declared_ones(self):
-        """The control: a pipeline where nothing differed would pass the test
-        above while saying nothing. pp has to be a degree whose split is
-        UNEVEN for anything to move: at pp=4 the 28 layers are held 7/7/7/7
-        and every stage bills a per-layer kernel alike, so this test ran on
-        pp=4 and judged nothing until it said so. At pp=8 they are held
-        3/3/3/4/4/4/4/3, so the counts and the numerators over them differ
-        between stages."""
-        from kernel_bench.plan import PER_RANK_FIELDS
-
-        moved = set()
-        seen: dict = {}
-        for stage in self._per_stage(pp=8):
-            for launch, job in stage:
-                first = seen.setdefault(launch, job)
-                if first is job:
-                    continue
-                moved.update(field for field in set(first) | set(job)
-                             if first.get(field) != job.get(field))
-        self.assertTrue(moved & PER_RANK_FIELDS,
-                        "no declared per-rank field moved between stages, so "
-                        "the test above had nothing to judge")
 
 
 def _repin() -> None:

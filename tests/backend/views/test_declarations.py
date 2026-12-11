@@ -29,7 +29,7 @@ from tests.snapshots import resolve_snapshot, snapshot_config
 def _serve(resolved):
     return analyze(resolved, parallel=ParallelConfig.from_dict({}),
                    framework_binding=get_binding("vllm"),
-                   batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=False, gpu=None)
+                   batch_size=1, avg_input_tokens=4, avg_output_tokens=0, breakdown=False)
 
 
 def _graph(resolved, result):

@@ -43,11 +43,13 @@ uv run python scripts/release.py
 
 It is deliberately a program, not a checklist:
 
-1. loads the release machine's credentials;
+1. reads `HA_CODE_TRACE` from `fly.toml`, the single source every producer
+   shares, and sets it before warm, publish and verification import backend;
 2. runs `backend.warm_caches` for one model-level Scaling answer per model
    (see [`scaling_model_level.md`](scaling_model_level.md));
 3. publishes the SOL pool, Gallery cache and Scaling cache artifacts;
-4. verifies that all three engine-version indexes are readable;
+4. verifies that all three engine-version indexes are readable for that same
+   trace mode;
 5. refuses an unclean or diverged checkout;
 6. pushes `HEAD` to `main`;
 7. waits for the repository's `tests -> deploy` workflow, whose post-deploy
@@ -62,32 +64,11 @@ uv run python scripts/release.py promote
 uv run python scripts/release.py smoke
 ```
 
-### What a release's warm costs, and what moved
-
-A bundle's key carries the engine's code hash, so **every** release warms
-cold: an edit anywhere makes each stored record unreachable, whether or not
-the law it holds changed. Nothing shortens that — a law is known unchanged
-only once it has been walked again — so the warm is budgeted for in full
-(2026-12-05: 4h14m for the corpus at 12 workers).
-
-What is worth knowing afterwards is which laws the release actually moved.
-Keep the previous generation's pool directory and ask:
-
-```bash
-uv run python tools/sol_formula_diff.py \
-  --old-pool /path/to/previous-sol-pool \
-  --new-pool ~/.cache/huggingarch/sol-pool --list
-```
-
-It compares the stored bytes of each record — the canonical JSON the pool
-writes — under the deployment its bundle states, with the engine version and
-the content digest left out, and prints per model how many are unchanged,
-moved, new or gone. The laws of a layout are compared where they are written
-once (a content bundle); a record an environment holds itself (a refusal, a
-pipelined layout, a measure table) is reported apart, and the links are
-counted rather than compared, their bytes naming the engine. Seconds for a
-whole pool, and the answer a release note wants: an engine change that was
-meant to touch one phase and moved four thousand laws is a finding.
+Do not warm, publish or deploy with an `HA_CODE_TRACE` override that differs
+from `fly.toml`: a functions-mode deployment reads an index version derived
+from data and code traces, while a global-mode deployment reads the engine
+hash. Both are valid, but mixing them publishes an index the machine will
+never read and starts the site cold.
 
 The Fly app reads runtime config from `fly.toml` + secrets injected
 via `flyctl secrets set`. Deploys are zero-downtime rolling deploys. Schema
@@ -102,9 +83,7 @@ The `Dockerfile` builds in stages: the web app (`npm ci && npm run build` →
 (`python -m backend.warm_caches`, skippable with `--build-arg HA_SKIP_WARM=1`)
 that bakes the shared SOL record pool plus the Gallery and Scaling theory
 results into the image, outside the volume-mounted cache. The shared pool's
-canonical serving walks are produced once per model and card environment
-(and their content shared across environments where a walk's recorded
-decisions are right on both); Gallery
+canonical serving walks are produced once per model and card class; Gallery
 and Scaling project them rather than republishing parallel walk caches. The
 runtime fill joins Kernel Bench measurements but does not re-derive those
 theory halves.

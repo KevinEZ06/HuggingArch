@@ -27,7 +27,7 @@ def _analysis(model_id, **parallel):
     from backend.inference.pipeline import analyze
     return analyze(resolve_snapshot(model_id, shared_loader()),
                    parallel=ParallelConfig(**parallel), batch_size=1,
-                   avg_input_tokens=1024, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
+                   avg_input_tokens=1024, avg_output_tokens=0, phase="prefill", breakdown=False)
 
 
 def _encode(model_id, stack, media, **parallel):

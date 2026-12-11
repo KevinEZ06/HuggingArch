@@ -244,24 +244,6 @@ class StagePlacement:
         """The stage an occurrence runs on."""
         return self._stages[self.unit(occurrence)]
 
-    def stack_stage(self, stack: str) -> int:
-        """The stage a whole aux stack runs on — the unit it is placed as
-        (`unit`): placed after its latest computed input, which is the last
-        stage only when that is where its input is computed.
-
-        A reader that must build or draw something that runs in one aux
-        stack alone — a speculative draft forward, whose graph is the
-        model's MTP stack (`SpeculativeDraft.walk`) — asks here. Reading
-        `pp - 1` off the mesh instead answers the same for every draft
-        graph that reads the backbone's last hidden state, and silently
-        wrongly for one that reads an earlier one."""
-        if stack not in self._aux:
-            raise ValueError(
-                f"stack {stack!r} is no aux stack, so it is not placed "
-                f"whole: the model layers are partitioned and their "
-                f"iterations run on different stages (`iteration_stage`)")
-        return self._stages[("stack", stack)]
-
     def stage_running(self, stage: Stage, iteration: Optional[int]) -> int:
         """The pipeline stage the walk's `stage` runs `iteration` on — the
         unit it places, read off the stage itself: an iteration of a

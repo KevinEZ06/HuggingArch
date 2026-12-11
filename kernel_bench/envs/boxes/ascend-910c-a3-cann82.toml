@@ -28,11 +28,8 @@ python = "3.11"
 #       --library vllm_ascend
 
 [env]
-# One die per process for non-collective kernels. The four HCCL collectives
-# (hccl_all_reduce/all_gather/all_to_all/reduce_scatter) are measured with
-# the external group harness (`kernel_bench bench run --comm-domain scaleup`),
-# which overrides visible devices per rank via ASCEND_RT_VISIBLE_DEVICES in
-# the child environment and does not use this setting.
+# One die per process; the collectives that would span more are registered
+# and disabled (`providers/ascend.py`), so nothing here starts a group.
 ASCEND_RT_VISIBLE_DEVICES = "0"
 # The plugin's own custom operator package. The hyper-connection kernels
 # (`npu_hc_pre_v2` / `npu_hc_post`, the `mhc_pre` / `mhc_post` providers)

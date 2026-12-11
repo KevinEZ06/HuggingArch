@@ -955,7 +955,7 @@ def test_an_fp8_module_runs_the_launches_its_serving_graph_runs(loader, phase):
         batch_size=1, phase=phase, breakdown=False,
         step_eval=evaluate_step(base, parallel, phase=phase, batch=1,
                                 input_tokens=L, output_tokens=0,
-                                precision=AS_SHIPPED), gpu=None)
+                                precision=AS_SHIPPED))
     template = whole.analysis.program.blocks[site.invocation].meta.template_name
     served = [
         row for row in whole.per_op_timing
@@ -2227,7 +2227,7 @@ def test_moe_decode_reads_only_the_routed_experts(loader):
         rows = analyze(
             base, parallel=ParallelConfig(), batch_size=1,
             avg_input_tokens=2048, avg_output_tokens=0,
-            phase=phase, breakdown=True, gpu=None).per_op_timing
+            phase=phase, breakdown=True).per_op_timing
         serving = sum(int(x["weight_read_bytes_per_rank"])
                       + int(x["metadata_bytes_per_rank"])
                       for x in rows

@@ -14,12 +14,12 @@ What is where:
 | | |
 |---|---|
 | Image | `Dockerfile` (shared with Fly) |
-| Machine-independent runtime config (release cache identity and locations, artifact source, rate limits) | `runtime.env` — also what `scripts/release.py` publishes under |
+| Machine-independent runtime config (release cache identity and locations, artifact source, rate limits) | `runtime.env` — also what `scripts/release_warm.py` publishes under |
 | This host's volume, sizing, edge, machine id | `docker-compose.yml` |
 | Secrets | the `huggingarch-secrets` volume in the VM (template `env.example`) |
 | Build + restart + content smoke | `deploy.sh` |
 | Pull, gate check, deploy; container egress rules | `deployer/` (`deployer.compose.yml`) |
-| The route out every container, the build and the deployer use | `deployer/` (`egress` service) |
+| Proxy for a host that needs one (only with `HTTP(S)_PROXY` set) | `proxy.compose.yml` |
 | Release gate | `.github/workflows/deploy.yml`, check run `release-gate` |
 
 ## How a commit ships
@@ -30,28 +30,10 @@ What is where:
    for the head's `release-gate` check run, and waits while it is pending
    (asking again every 2 minutes).
 3. Passed: it checks the commit out in its own clone and runs `deploy.sh`
-   (build, check that this engine's release artifacts are published, roll,
-   smoke on the loopback port and on `HA_PUBLIC_URL`). Failed:
+   (build, roll, smoke on the loopback port and on `HA_PUBLIC_URL`). Failed:
    the commit is never deployed; the next head is.
-   The artifact check (`python -m backend.release_layers check`) is why the
-   release is published before the push (`scripts/release.py`): a release
-   whose SOL / Gallery / Scaling artifacts are missing boots cold and
-   computes every view on request, which is hours of 503 on the public site.
-   To roll one anyway, set `HA_ALLOW_COLD=1` in the deployer's environment
-   (`deployer.compose.yml`) and run `autodeploy deploy` — `deploy.sh` by hand
-   also needs the route the deployer passes (`HA_EGRESS_HOST`,
-   `HA_EGRESS_PORT`), and an unreadable artifact index is never waived: it
-   says nothing about the release.
-4. Any failure once the stack is rolled — the roll itself, the smoke on
-   either URL — puts the image that was serving back (`deploy.sh`, `rolled
-   back to <image>` in the log) and smokes it, so the log says whether what
-   serves now answers. It restores the IMAGE, not state the failed release
-   may have written. On the very first deploy there is nothing to put back
-   and the log says so. What runs before the roll (the artifact check, the
-   engine hash) fails without touching what serves. A failed deploy is not
-   retried on its own; a host that cannot say what serves, or has no bridge
-   address for the route, rolls nothing and is retried.
-   Logs: `docker logs -f huggingarch-deployer-deployer-1`.
+4. A failed deploy is not retried on its own; the previous release keeps
+   serving if it still runs. Logs: `docker logs -f huggingarch-deployer-deployer-1`.
 
 ## One-time setup
 
@@ -114,39 +96,16 @@ start (a VM restart empties iptables and restarts the deployer with it) and
 again before every deploy; `EGRESS NOT APPLIED` in its log means they are
 missing. IPv4 only.
 
-**The route out.** How the VM reaches the internet is decided in one place.
-The `egress` service (`autodeploy egress`, in the deployer's project so it
-outlives every roll of the app) is an HTTP proxy on the VM's own network,
-port `HA_EGRESS_PORT`, listening on loopback and the VM's bridge address
-only. The app and its image build (that bridge address, `HA_EGRESS_HOST`,
-read off the VM by the deployer and passed to the app's stack — never a name
-the engine resolves, which under a Linux VM on another OS points outside the
-VM) and the deployer (loopback) are
-pointed at it, with loopback and the compose services' names in `NO_PROXY`
-(plus the secrets' `NO_PROXY` names). Where the host has a proxy, set the
-standard `HTTP_PROXY` / `HTTPS_PROXY` (`http://<host>:<port>`) in the
-secrets: the route sends each connection through it, and direct when it is
-unreachable, silent or misnamed (then direct for 30 s before trying again),
-so a dead proxy takes down only what the internet does not serve without it.
-A route change is logged once: `docker logs -f huggingarch-deployer-egress-1`.
-
-The route carries traffic to the internet only: it runs past the egress
-rules, so it refuses any destination that resolves to a non-global address
-itself (403). Containers never reach the host's proxy directly.
-
-Not through the route: the tunnel's edge connection (cloudflared takes no
-HTTP proxy), clients that ignore the proxy variables (they go direct; the
-egress rules still keep them off the LAN), and base-image pulls, which
-follow the Docker daemon's own proxy settings.
-
-**Updating the route or the deployer.** The app stack needs the route's
-port from the deployer, so update the deployer project first:
-```bash
-docker compose -f deploy/self-hosted/deployer.compose.yml up -d --build egress
-curl -sx http://127.0.0.1:3128 https://api.github.com/zen   # inside the VM
-docker compose -f deploy/self-hosted/deployer.compose.yml up -d deployer
-docker exec huggingarch-deployer-deployer-1 autodeploy deploy
-```
+**Behind a proxy.** Where the containers reach the internet only through a
+proxy, set the standard `HTTP_PROXY` / `HTTPS_PROXY` (`http://<ipv4>:<port>`)
+in the secrets, and `NO_PROXY` for extra names on the compose network.
+`deploy.sh` then loads `proxy.compose.yml`, which hands them to the image
+build and to the app and tunnel, with loopback and the compose services'
+names added to `NO_PROXY`; the deployer lets the proxy's address and port
+through ahead of the drops. The deployer's own GitHub calls (`ls-remote`,
+the gate query, clone and fetch) take the proxy too, and go direct when it
+fails, so a dead proxy does not hide new commits. Base-image pulls are the Docker daemon's own and
+follow its proxy settings, not these.
 
 ## Running beside Fly
 

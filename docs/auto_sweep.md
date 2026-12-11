@@ -22,13 +22,12 @@ Two facts make a sweep cheap.
 - **One walk per cell.** A *cell* is everything that changes the program the
   engine walks: the model, the parallel layout, the phase, the precision
   profile and, under pipeline parallelism, the pipeline stage whose capacity
-  binds. The card enters only through the decisions the walk recorded of
-  its *environment* (§4). Walking a cell
+  binds. The card enters only through its *walk class* (§4). Walking a cell
   is the expensive part: seconds per walk.
 - **Substitution per point.** Inside a cell, a *point* differs only in the
   workload's counts — the batch `B`, the prompt `s_input`, the cached prefix
-  `s_prefix`, the output length, the verify width `s_verify` — and any card
-  the walk's recorded decisions are right on. Every per-op row the walk emits already carries its
+  `s_prefix`, the output length, the verify width `s_verify` — and the card
+  within the walk class. Every per-op row the walk emits already carries its
   roofline as a sympy law over those counts and the card's peaks, and its
   shape as an exact law over the counts. A point is priced by substituting
   into those laws: milliseconds per point, and no new walk.
@@ -173,9 +172,9 @@ deployment the requested modes' ladders reach (`dp_ep`, `cp_ep`, `tp_ep`,
 same config in every mode, so it is one cell every mode reads
 (`LayoutCell.modes`). The card series (`DEFAULT_SWEEP_GPUS`), the request's
 `contexts` and the cards' batches are points. `_estimate_layout` walks once per
-(card environment, bound pipeline stage) at the first context that needs it
-(`capacity.ContextAnchors`, the rule §3.2 states), restamps each card that
-walk is right on off it (§4), substitutes every other context, re-reads the rows
+(card class, bound pipeline stage) at the first context that needs it
+(`capacity.ContextAnchors`, the rule §3.2 states), restamps each card of the
+class off that walk (§4), substitutes every other context, re-reads the rows
 at the card's batch (`_point_batches`: the card's ceiling, or a pinned batch
 clamped to it) and returns `{gpu_sku: [{"context", "sol", "measures",
 "ladder"} per context]}`. A card that lists no peak for a dtype the step
@@ -246,15 +245,11 @@ only the phase totals (§4.3).
 `inference/card.Card` is the one way to name a card, and it has two views of
 distinct types:
 
-- `Card.environment` → `framework_bindings.CardEnvironment`: the
-  **structural** facts — what a framework's dispatch reads of the card
-  (platform, compute capability) and which peak columns the sheet lists, as
-  the variables a build asks (`cc`, `device_<d>`, `peak_<f>`). These change a
-  walk's rows (which fused kernels apply, which launches run in a quantized
-  format), so a walk records the decisions it took of them
-  (`arch.eval.domain.WalkDomain`) and a store of walks is partitioned by
-  them (`CardEnvironment.key`). (Card classes — `Card.klass`,
-  `framework_bindings.CardClass` — were retired in favour of this.)
+- `Card.klass` → `framework_bindings.CardClass`: the **structural** facts — what
+  a framework's dispatch reads of the card (platform, compute capability) and
+  which peak columns the sheet lists. These change a walk's rows (which fused
+  kernels apply, which launches run in a quantized format), so they are what a
+  walk is keyed by.
 - `Card.price(gpu_memory_fraction)` → `CardPrice`: HBM budget, peaks, fabric.
   These change only numbers and are substituted into an already-walked row.
 
@@ -264,36 +259,31 @@ column fails the load.
 
 ### 4.2 The rule
 
-**A walk may be re-priced on another card exactly where no card decision it
-recorded is one that card answers otherwise.** Such a card is refused, never
-re-priced: it is the one way this reuse can be wrong while the numbers still
-look plausible. The rule has one statement, the gate `capacity.walks_on`
-(`WalkDomain.contradicts`; for a kept law, `sol_law._lawOn` / `recordOn`),
-and every road by which a walk reaches another card passes it:
+**A walk may be re-priced on another card of its own walk class, and on no
+other card.** A card of another class is refused, never re-priced: it is the
+one way this reuse can be wrong while the numbers still look plausible. The
+rule has one statement, `Card.refuse_unless_one_class`, and every road by
+which a walk reaches another card asks it:
 
 | Road | What moves | Where |
 |---|---|---|
 | Preparation | The card's HBM, peaks and fabric under the same walk and weights | `capacity._restamp_gpu` |
 | Rows | Every row's law read at the other card's peaks and fabric | `capacity._point_rows`, `_stamp_gpu_on_result` |
-| Kept bundle | A step's priced form (`CardForm`) read on another card | `the serving-law pool.of` / `sol_law._lawOn` |
+| Kept class sweep | A step's priced form (`CardForm`) read on another card | `the serving-law pool.of` / `on_card` |
 
 A walk also names the card it was taken on (`PendingEstimate.walked_on`), so
-`PendingEstimate.priced_on` can check, in one call, both the recorded
-decisions and the
+`PendingEstimate.priced_on` can check, in one call, both the class and the
 pipeline stage the destination card's HBM binds
 (`CapacityCeilings.refuse_unless_one_stage`): a card with less HBM can run out
 on a different stage, and one stage's rows under another stage's batch are no
 rank's answer.
 
-### 4.3 The walk card of an environment
+### 4.3 The walk card of a class
 
-`parallel_sweep.environment_cards(gpu_sku, series)` names the cards of
-`series` that share `gpu_sku`'s environment, roomiest first — the cards one
-bundle states facts for. The roomiest is the bundle's walk card: a
-deployment that fits no card of them fits none of them, so its walk can
-price the rest. Cards of another environment read the same walk's content
-where its recorded decisions are right on them (`sol_data.contentDigest`,
-`domain.first_right`). The Gallery uses its own card series, the Scaling
+`parallel_sweep.class_cards(gpu_sku, series)` names the cards of `series` that
+share `gpu_sku`'s walk class, roomiest first. The roomiest is the class's walk
+card: a deployment that fits no card of the class fits none of them, so its
+walk can price the rest. The Gallery uses its own card series, the Scaling
 sweep the sweep series; a card a series omits answers for itself alone.
 
 This class of error does not crash, empty a response or change row counts
@@ -503,9 +493,11 @@ head, router and grouped-GEMM shapes: at context 4096 and batch 8, 18 of its
 
 #### Ownership and the serving-law record
 
-- `SpeculativeDraft` owns the step composition (stacks, forwards, tokens per
-  forward). The draft has one form, EAGLE's: K forwards of one token each, so
-  its row keys are the same at every K.
+- `SpeculativeDraft` owns the step composition (stacks, style, forwards,
+  tokens per forward). A parallel draft changes `tokens_per_forward` and
+  therefore its row keys; it goes through the same `point_keys` boundary. The
+  first implementation only publishes the recursive MTP style the Gallery
+  currently requests.
 - `point_keys` remains the only key producer for verify rows, draft rows and
   the Kernel Bench plan. There is no “speculative key” helper and no consumer
   that rewrites a plain shape for K.
@@ -515,31 +507,14 @@ head, router and grouped-GEMM shapes: at context 4096 and batch 8, 18 of its
   where their key sets intersect.
 - The existing record-level measure table remains one table. Its schema moves
   from `measure-points-v6` to a K-aware v7 by adding `draftTokens` (default
-  0) to each point selector: `(gpu, context, batch, K)`; v9 adds
-  `countDraft`, the selector `(gpu, context, batch, K, countDraft)`. Strings, shapes,
+  0) to each point selector: `(gpu, context, batch, K)`. Strings, shapes,
   dtype environments and physical keys stay globally deduplicated; a K only
   adds a `PointMeasure` variant when its formula or launch weights differ.
   Recursive draft keys are shared across K, so the table does not copy the key
   table once per K.
-- The producer walks each layout once, at a speculative verify width (the
-  symbol): plain decode and every `SPEC_DRAFT_TOKENS` view, counted two ways
-  — the verify alone (`countDraft` false, every model) and with the draft
-  (`countDraft` true, a model with an MTP stack) — are read off it: backbone
-  rows at `s_verify=K+1`, recursive draft rows at `s_query=1`, and
-  `point_measures` writes the formula with the draft's forwards weighted K
-  or 0. A fusion whose dispatch lists values of a count the walk left a law
-  (`dims: {n_verify: [1]}`, vLLM's `fused_kda_decode`) is undecided there:
-  the walk records that decision taken false in its domain (`WalkDomain`),
-  skips the points the domain leaves out, and the producer walks plain
-  decode at width 1 beside it when the domain leaves out a plain-decode
-  point (`gallery_frontier._layout_laws`). No reader reads a walk outside
-  its domain (`batch_sweep.rows_at`, `sol_law._checkPoint`);
-  `docs/dispatch_dependencies.md`.
-- Plan gap: `FRONTIER_TRACKS` plans plain decode only, so the Gallery's K
-  views (both counts) have no planned keys and their coverage stays
-  `missing`. Planning them is one line (`draft_tokens=(0,
-  *SPEC_DRAFT_TOKENS)` on the frontier track) at roughly five times the
-  frontier campaign; scheduling it is a product decision.
+- The producer derives K=0 and every `FRONTIER_DRAFT_TOKENS` view from the
+  same live walks: backbone rows are read at `s_verify=K+1`, recursive draft
+  rows at `s_query=1`, and `point_measures` writes the K-weighted formula.
   Acceptance rate and the two floors do not change keys and do not create
   another table variant.
 - Capacity continues to own serving, not the measured fold. K points are
@@ -575,8 +550,7 @@ formula, but the plan emits one forward's launch.
 H100 and RTX-4090 receive ordinary Kernel Bench plan files from that union.
 The existing queues run them, and the authoritative uploader uploads and
 promotes them as shared rows. The card is stamped by the measurement driver;
-the plan itself stays cardless where the walk's recorded decisions allow
-it.
+the plan itself stays cardless where its class allows it.
 
 #### Frontend behavior
 
@@ -760,7 +734,7 @@ Each tier has the invalidation its data needs.
    payload. The decode phase also carries the public measured grid's concrete
    `PointMeasure`s: at production time each card/context/batch enters the one
    `point_keys` owner (the same road a Kernel Bench plan uses). Physical keys,
-   shape axes and term launches are record-level tables; a bundle's cards are
+   shape axes and term launches are record-level tables; a class's cards are
    stored once when their `PointMeasure`s differ only by the key's GPU field,
    and the reader binds the requested GPU. Per-point anomaly numerators are
    not stored: they do not select a kernel. Production uses the same
@@ -779,24 +753,19 @@ Each tier has the invalidation its data needs.
    cannot load its weights; estimate and canonical-law consumers therefore walk
    no phase rows, and no caller divides checkpoint bytes by a parallel world.
    A law's terms are the rows of one walk, and which rows exist
-   depends on the decisions the walk recorded of the card (§4), so a
-   record's facts belong to one environment's cards: it names the card it
-   was walked on (`walked_on`), and records live in the SOL pool (§8.2)
-   under one identity per model **and card environment**
-   (`sol_data.ServingWalkKey`: result version, model, `card` — the
-   environment's key,
+   depends on the card's walk class (§4), so a record belongs to one class:
+   it names the card it was walked on (`walked_on`), and records live in the
+   SOL pool (§8.2) under one identity per model **and walk class**
+   (`sol_data.servingWalkIdentity`: result version, model, card class,
    as-shipped precision, and the producer's workload facts,
    `producerWalkFacts`), one record per layout (`sol_data.layoutRecordName`).
-   A layout's record is walked on its environment's walk card (§4.3); its
-   capacity facts have one producer, `sol_law.servingLawCapacity`: every
-   card of the environment is restamped there, and a speculative record
-   receives those facts once (`publicCapacity`). A layout's laws are stored
-   once by content (`sol_data.contentDigest`, `ServingLawPool`), so cards
-   of different environments share a walk where it is right on both. A
-   card enters a law only through `sol_law.cardBinding`, which asks
-   `sol_law.recordOn` / `_lawOn`, and a point is read off the record by
-   `sol_law.servingLawPoint`. A card of another environment names a
-   different bundle and reads that one.
+   A layout's record is walked on its class's walk card (§4.3); its capacity
+   facts have one producer, `sol_law.servingLawCapacity`: every card of the
+   class is restamped there, and a speculative record receives those facts
+   once (`publicCapacity`). A card enters a law only through
+   `sol_law.cardBinding`, which asks `Card.refuse_unless_one_class`, and a
+   point is read off the record by `sol_law.servingLawPoint`. A card of
+   another class names a different bundle and reads that one.
    The bundle's layout axis is the union every public consumer can ask for
    (`layoutsByCard`); `galleryLayoutsByCard` names the Gallery's frontier
    subset, so widening a bundle for Scaling never adds Gallery points.
@@ -850,7 +819,7 @@ reads:
 
 A cell is projected from a canonical record only when `PublicServingLawRequest`
 says the record owns the question: the producer's `ServingWalkFacts`, the
-request's card environment and layout, and contexts on the serving grid
+request's card class and layout, and contexts on the serving grid
 (`sol_data.servingContexts`), with no measurement scope. Floors, decode and
 prefill batches, cached prefix and verify width are law inputs, not cache
 axes. A different HBM budget changes `ServingWalkFacts` and walks its own
@@ -907,11 +876,10 @@ The image build runs where no Kernel Bench service does, so it bakes only
 theory that never reads the lake (`Dockerfile`):
 `python -m backend.warm_caches --gallery --sweeps` with `HA_SOL_POOL_ONLY=1`.
 
-- The Gallery warm walks every Gallery model's layouts once per public card
-  environment (fewer where one walk's recorded decisions are right on
-  several) into that environment's canonical law bundle and stores the
-  Gallery's SOL drawings.
-- The Scaling warm first ensures a bundle for any card environment the Gallery does
+- The Gallery warm walks every Gallery model's layouts once per public walk
+  class into that class's canonical law bundle and stores the Gallery's SOL
+  drawings.
+- The Scaling warm first ensures a bundle for any card class the Gallery does
   not publish (`warm.ensureSharedWalks`), then reuses every complete bundle.
   Under `HA_SOL_POOL_ONLY=1` it writes no request-shaped Scaling answers: a
   Scaling answer is request-shaped and belongs to the runtime cache.
@@ -1018,8 +986,8 @@ sweep pool.
 | `backend/measure/cache.py` | `KeyedCache` and its backends, single-flight, remote tier |
 | `backend/measure/pool.py` | The persistent process pool (`submit`, `map_cells`) |
 | `backend/inference/capacity.py` | `CapacitySweepPlan`, `_sweep_cell`, `_point_rows`, `_restamp_gpu`, `_stamp_gpu_on_result`, `PendingEstimate` (`priced_on`, `keyed_at`, `measures`), `finish_estimates` |
-| `backend/inference/card.py` | `Card`, its environment and price views |
-| `backend/inference/parallel_sweep.py` | `ParallelSweepPlan`, `LayoutCell`, `_estimate_layout`, `environment_cards`, `PER_POINT_FIELDS`, the decode ladder and frontier views |
+| `backend/inference/card.py` | `Card`, its class and price views, `refuse_unless_one_class` |
+| `backend/inference/parallel_sweep.py` | `ParallelSweepPlan`, `LayoutCell`, `_estimate_layout`, `class_cards`, `PER_POINT_FIELDS`, the decode ladder and frontier views |
 | `backend/inference/batch_sweep.py` | `rows_at`, `phase_at`, `point_measures`, `step_measure`, `measured_selector`, `measure_points`, `apply_measured` |
 | `backend/inference/calibration_overlay.py` | `point_keys`, `PointRow`, `zero_cost`, `looks_up` |
 | `backend/inference/row_roofline.py` | Row laws, `LawBook`, `StepSum` (SOL and measured laws), `FloorForm` / `CardForm` |
@@ -1027,7 +995,7 @@ sweep pool.
 | `backend/inference/point_cloud.py` | The one producer of decode point-cloud records |
 | `backend/inference/sweep_grid.py` | The product grids (contexts, batch grids, decode ladder, card series) |
 | `backend/api/sweep_runtime.py` | Sweep keying, canonical-law projection, step resumption, compute and store |
-| `backend/api/gallery_frontier.py` | The Gallery decode frontier: law bundles, environment bundles, measured rates |
+| `backend/api/gallery_frontier.py` | The Gallery decode frontier: law bundles, class walks, measured rates |
 | `backend/api/warm.py`, `backend/warm_caches.py` | The out-of-process cache warm |
 | `backend/sol_pool_artifact.py`, `gallery_cache_artifact.py`, `release_artifacts.py` | Indexed, digest-verified pool and Gallery-cache bootstrap |
 | `scripts/publish_sol_pool.py`, `scripts/publish_gallery_cache.py` | Immutable release-artifact publishers and their engine-version indexes |

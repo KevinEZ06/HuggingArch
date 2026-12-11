@@ -26,7 +26,7 @@ def _sent(model_id, pp, tp, stage, phase="prefill", timed=None):
         resolve_snapshot(model_id, shared_loader()), parallel=parallel,
         batch_size=1 if phase == "prefill" else 64,
         avg_input_tokens=S, avg_output_tokens=0,
-        phase=phase, stage=stage, timed_stacks=timed, breakdown=False, gpu=None).per_op_timing
+        phase=phase, stage=stage, timed_stacks=timed, breakdown=False).per_op_timing
     return round(sum(float(r.get("comm_bytes_per_rank") or 0)
                      for r in rows if r.get("comm_op") == "send_recv"))
 
@@ -103,7 +103,7 @@ def _hops(model_id, pp, stage, phase):
         batch_size=1 if phase == "prefill" else 64,
         avg_input_tokens=S, avg_output_tokens=0,
         parallel=ParallelConfig(pp=pp), phase=phase, stage=stage,
-        breakdown=False, gpu=None,
+        breakdown=False,
         ).per_op_timing
     return [(r["source_occurrence"]["node"], r["comm_payload_shape"],
              r["comm_payload_dtype_bytes"], int(r["comm_bytes_per_rank"]))

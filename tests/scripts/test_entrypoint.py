@@ -119,19 +119,3 @@ def test_a_failed_pool_bootstrap_starts_nothing(tmp_path):
     assert rc == 7 and took < 15
     assert not (tmp_path / "backend.api").exists()
     assert not (tmp_path / "backend.service.bench.server").exists()
-
-
-def test_the_entrypoint_pulls_exactly_the_declared_release_layers():
-    """The layers a deployment pulls are declared once
-    (`backend.release_layers`): this entrypoint, `scripts/release.py verify`
-    and the self-hosted deploy's pre-roll check all read that declaration,
-    so a fourth layer cannot be published but never pulled (or pulled but
-    never required)."""
-    import sys
-    sys.path.insert(0, str(ROOT))
-    from backend.release_layers import LAYERS
-
-    script = (ROOT / "scripts" / "entrypoint.sh").read_text()
-    pulled = [line.split("-m ")[1].split()[0] for line in script.splitlines()
-              if line.startswith("python -m ") and " pull" in line]
-    assert pulled == [layer.module for layer in LAYERS], pulled

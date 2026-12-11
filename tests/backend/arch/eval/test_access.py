@@ -37,8 +37,6 @@ class TestBorrowedTermsAddOnce(unittest.TestCase):
         precision = SimpleNamespace(
             edge_bytes=lambda role, stack: 2.0,
             compute_dtype=lambda role, stack, formats, operand=None: "BF16",
-            runs_at=lambda role, stack, formats, operand=None: (
-                "BF16", True, True),
             required_format=lambda role, stack, formats: None,
             # A BF16 leaf needs the one column it computes in: nothing here
             # quantises an activation operand, so there is no narrower

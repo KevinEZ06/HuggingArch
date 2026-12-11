@@ -470,7 +470,7 @@ def test_pipeline_rewrites_complete_physical_access_layers(snapshot):
         parallel=step.analysis.rule.parallel,
         framework_binding=binding,
         step_eval=step,
-        breakdown=False, gpu=None,
+        breakdown=False,
     )
 
     assert result.access.program is result.program

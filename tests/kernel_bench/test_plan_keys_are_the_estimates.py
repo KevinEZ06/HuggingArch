@@ -34,8 +34,7 @@ from backend.inference.calibration_overlay import (
     build_deployment_context,
     point_keys,
 )
-from backend.inference.framework_bindings import (DEFAULT_FRAMEWORK,
-                                                 UNKNOWN_CARD, get_binding)
+from backend.inference.framework_bindings import DEFAULT_FRAMEWORK, get_binding
 from backend.inference.parallel_config import ParallelConfig
 from backend.inference.phases import phase_binding
 from backend.arch.eval.analysis import Point
@@ -66,14 +65,13 @@ def _estimate_keys(model: str, phase: str) -> dict:
         batch_size=BATCH,
         avg_input_tokens=SEQ, avg_output_tokens=0,
         phase=phase,
-        include_aux_timing=True, breakdown=False, gpu=None)
+        include_aux_timing=True, breakdown=False)
     points = point_keys(
         walk, walk.per_op_timing,
         WorkloadShape.of_walk(walk, seq_len=max(1, int(bind["s_query"]))),
         build_deployment_context(framework=binding.framework,
                                  framework_binding=binding,
-                                 parallel=ParallelConfig(), gpu_sku="",
-                                 card=UNKNOWN_CARD, phase=phase),
+                                 parallel=ParallelConfig(), gpu_sku="", phase=phase),
         model_id=model, spec_hash="x")
     return {p.aggregation_id: p for p in points if p.key is not None}
 
@@ -161,8 +159,7 @@ class TestTheTwoSidesAskOneKey(unittest.TestCase):
                     walk.analysis, rows, walk.workload,
                     build_deployment_context(
                         framework=binding.framework, framework_binding=binding,
-                        parallel=ParallelConfig(), gpu_sku="",
-                        card=UNKNOWN_CARD, phase="decode"),
+                        parallel=ParallelConfig(), gpu_sku="", phase="decode"),
                     model_id=model, spec_hash=resolved.identity_hash()):
                 if point.key is not None:
                     expected.add((point.key.signature, point.key.shape_json,

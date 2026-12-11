@@ -8,8 +8,7 @@ GPUs and where the compute-bound plateau lands per GPU.
 Each deployment is one cell: `parallel` is part of the seq-invariant
 `_capacity_preparation`, so there is no prelude reuse across parallel configs
 (a parallel sweep is contractually one cell per config). Inside a cell, one
-walk serves every card it is right on (the decisions it recorded, `capacity.
-walks_on`) and every context by substitution
+walk per card class serves every card and every context by substitution
 (`capacity.ContextAnchors`). The `backend.measure.pool` gives real multi-core
 over the cells.
 
@@ -52,7 +51,9 @@ from backend.arch.loader import get_default_loader
 
 from .parallel_config import ParallelConfig
 from .module_rows import served
+from .gpu_specs import NoFabricBandwidth
 from .pipeline import NoPeakForDtype
+from backend.arch.eval.analysis import Point
 from backend.measure.pool import map_cells
 from .card import Card
 from .frontier import (POINT_DIMS, PointDim, frontier_view, line_view)
@@ -61,6 +62,7 @@ from .frontier import (POINT_DIMS, PointDim, frontier_view, line_view)
 from .frontier import layout_label as layout_label
 from .point_cloud import parallel_cloud, point_coordinates
 from .gpu_specs import get_gpu, gpus_per_node, hbm_bytes, load_gpu_specs
+from .framework_bindings import DEFAULT_FRAMEWORK, get_binding
 from .prefill_geometry import PrefillEndpointGeometry, PrefillChunkSchedule
 from .serving_view import servingLawPointView
 from .sweep_grid import (FRONTIER_MAX_GPUS, GALLERY_GPUS,
@@ -71,13 +73,13 @@ from .batch_sweep import measure_points
 from .capacity import (
     max_batch_rung,
     CapacityKnobs,
-    ContextAnchor,
     ContextAnchors,
     _capacity_walk,
     _capacity_preparation,
     _fold_chunked_prefill_sol,
     _point_measures_with_chunks,
     _point_batches,
+    _point_rows,
     _restamp_gpu,
     _stamp_gpu_on_result,
     without_step,
@@ -91,9 +93,7 @@ logger = logging.getLogger(__name__)
 # is on every Scaling chart, throughput cloud included. All SKUs are peers —
 # consumer and datacenter parts get identical treatment; each card's VRAM +
 # interconnect (from gpu_specs.csv) decide what's feasible, not a category.
-# The cost is one walk per card environment (`environment_cards`) at most —
-# fewer where a walk is right on several (`domain.first_right`) — the rest
-# restamped.
+# The cost is one walk per card CLASS (`class_cards`), the rest restamped.
 # The Gallery publishes a NARROWER series (`sweep_grid.GALLERY_GPUS`) — it
 # shows serving frontiers for a curated set — so the picker,
 # `/gallery/frontier` and the gallery warm read that one; it is resolved
@@ -110,9 +110,32 @@ def _series(*skus: str) -> List[str]:
 
 
 DEFAULT_SWEEP_GPUS = [spec.sku for spec in load_gpu_specs()]
+
+
+def default_sweep_gpus(framework: Optional[str] = None) -> List[str]:
+    """The sweep's series when the caller named no cards: every card of the
+    sheet the framework runs on at all.
+
+    `DEFAULT_SWEEP_GPUS` is the whole sheet, and the sheet now spans two
+    devices — asking vLLM to walk an Ascend card is not a narrower sweep,
+    it is `FrameworkNotOnDevice` (`FrameworkBinding.devices`). A caller who
+    names that card anyway still gets the error: this filters the DEFAULT,
+    it does not forgive an explicit ask.
+
+    An absent framework is `DEFAULT_FRAMEWORK`, the same reading the rest
+    of the estimate takes (`calibration_overlay`) — defaulting the series
+    by one rule and pricing it by another is how this diverged in the first
+    place. A framework with no binding, or a binding naming no devices,
+    walks the whole sheet: `THEORY` is off no device."""
+    binding = get_binding(framework or DEFAULT_FRAMEWORK)
+    devices = getattr(binding, "devices", ()) if binding else ()
+    if not devices:
+        return list(DEFAULT_SWEEP_GPUS)
+    return [sku for sku in DEFAULT_SWEEP_GPUS
+            if (spec := get_gpu(sku)) is not None and spec.device in devices]
 # The Gallery's cards live beside the other `GALLERY_*` grid constants, which
 # cannot import this module; they are resolved here, by the same rule, because
-# this is where the rule is stated and `environment_cards` defaults to them.
+# this is where the rule is stated and `class_cards` defaults to them.
 _series(*GALLERY_GPUS)
 
 #: The request / environment fields every sweep point sets for itself: its
@@ -280,18 +303,16 @@ def frontier_layouts(caps: SweepCaps, gpu_sku: str, *,
     return [cfg for cfg in out if not cfg.validate()]
 
 
-def environment_cards(gpu_sku: str,
-                      series: Sequence[str] = GALLERY_GPUS) -> List[str]:
-    """The cards of `series` of `gpu_sku`'s environment (`card.Card.
-    environment`: every build asks them alike), `gpu_sku` always among them
-    — the one with the most HBM first: the card their bundle is walked on,
-    and the card the others are priced off without walking again
-    (`capacity._restamp_gpu`, `the serving-law pool`). Cards of another
-    environment may read the same walk where its recorded decisions answer
-    alike (`sol_data.contentDigest`, `domain.first_right`); this names the
-    cards one bundle states facts for.
+def class_cards(gpu_sku: str,
+                series: Sequence[str] = GALLERY_GPUS) -> List[str]:
+    """The cards of `series` that walk a model as `gpu_sku` does — its walk
+    class (`card.Card.klass`), `gpu_sku` always among them —
+    the one with the most HBM first: the card the class walks on, and the
+    card the others are priced off without walking again
+    (`capacity._restamp_gpu`, `the serving-law pool`).
 
-    Asked by both views that price a series per card. `series` is the one the view publishes: the
+    The one rule for which cards may share a walk, asked by both views that
+    price a series per card. `series` is the one the view publishes: the
     Gallery's own cards by default (`sweep_grid.GALLERY_GPUS` — the cards
     that walk together are the cards one view shows side by side, and a
     card it does not offer would be walked for nobody), the Scaling sweep's
@@ -299,20 +320,17 @@ def environment_cards(gpu_sku: str,
     (`DEFAULT_SWEEP_GPUS`, passed in by `_estimate_layout`). A card the
     series omits answers for itself alone.
 
-    Most HBM first because a deployment that fits no card of them fits
+    Most HBM first because a deployment that fits no card of the class fits
     none of them, so the roomiest card is the one whose walk can price the
     rest."""
-    # The environment's key, the one statement of "these cards ask every
-    # build alike": the bundle key (`sol_data.ServingWalkKey.of_card`) and
-    # every grouping of a series (warm, Scaling) read the same.
-    own = Card.of(gpu_sku).environment.key()
-    cards = [s for s in series if Card.of(s).environment.key() == own]
+    own = Card.of(gpu_sku)
+    cards = [s for s in series if own.walks_alike(Card.of(s))]
     if gpu_sku not in cards:
         cards.append(gpu_sku)
     return sorted(cards, key=lambda s: (-hbm_bytes(get_gpu(s)), cards.index(s)))
 
 
-def frontier_layouts_on(caps: SweepCaps, cards: Sequence[str]
+def class_frontier_layouts(caps: SweepCaps, cards: Sequence[str]
                            ) -> List[ParallelConfig]:
     """Every deployment a frontier on any of `cards` prices
     (`frontier_layouts` on each, in order, each once)."""
@@ -452,16 +470,17 @@ def _estimate_layout(payload: Dict[str, Any]) -> Dict[str, List[dict]]:
     """One ParallelConfig, every GPU in `gpu_skus`, every context in
     `contexts`.
 
-    One preparation for the series, restamped onto each card; walk +
-    prefill/decode evaluation once per answer to the card decisions a walk
-    records and per pipeline stage the cards bind, at the first context
-    that needs it; every other context and every card a walk is right on is
-    read off it by substitution — the rule `capacity.ContextAnchors` states
-    for every sweep that prices several contexts off one walk (the direct
-    row cell reads the same). Each card is a point: the bound stage's rows
-    re-read on its HBM / peaks and at its batch, read through the one gate
-    (`capacity.walks_on`) — a card that answers a recorded decision
-    otherwise walks its own.
+    Walk + prefill/decode evaluation once per CARD CLASS and per pipeline
+    stage the class's cards bind (so once per class, without pp), at the
+    first context that needs it; every other context and every card is read
+    off that walk by substitution — the rule `capacity.ContextAnchors`
+    states for every sweep that prices several contexts off one walk (the
+    direct row cell reads the same). Each card is a point: the bound
+    stage's rows restamped on its HBM / peaks and re-read at its batch. The
+    graph does not mention the SKU, but it does mention the card's class
+    (`framework_bindings.CardClass`), so the walk a card is priced off is
+    its own class's — the rule `capacity._restamp_gpu` enforces and
+    `class_cards` names, and the one the Gallery's frontier already follows.
 
     Returns `{gpu_sku: [per context, in `contexts` order]}`, each entry
     `{"context", "sol", "measures", "ladder"}`: the point's estimate before
@@ -491,51 +510,51 @@ def _estimate_layout(payload: Dict[str, Any]) -> Dict[str, List[dict]]:
     schedules = [PrefillChunkSchedule.materialize(
         PrefillEndpointGeometry(length, knobs.s_prefix_cached, 1, 1),
         prefill_chunk_size=chunk) for length in contexts]
-    # One walk set for the series (`ContextAnchors`: per bound stage, per
-    # the card decisions each walk recorded).
+    # One walk set per card class (`ContextAnchors`: per bound stage).
     #
-    # The card decisions, because a walk's rows depend on the card exactly
-    # through the decisions its build recorded (`WalkDomain`): a card that
-    # answers one otherwise walks its own, and no card reads a walk taken
-    # where it would dispatch differently. Anchoring the whole series on
-    # `gpu_skus[0]` regardless published one card's fused graph as every
-    # card's: with RTX-4090 (compute capability 8.9) leading the default
-    # series, Kimi-K3's Hopper and Blackwell decode steps were priced off a
-    # walk missing every kernel vLLM gates at 9.0.
+    # The class, because a walk's rows depend on the card through its class
+    # and nothing else (`framework_bindings.CardClass`), so cards of one
+    # class share a walk and no card reads another class's. Anchoring the
+    # whole series on `gpu_skus[0]` instead published one card's fused graph
+    # as every card's: with RTX-4090 (compute capability 8.9) leading the
+    # default series, Kimi-K3's Hopper and Blackwell decode steps were
+    # priced off a walk missing every kernel vLLM gates at 9.0.
     #
-    # The stage, because without pp — or when every card runs out on the
-    # same stage — that is one walk; a card with less HBM can run out on a
-    # different stage (MiMo-V2-Flash at pp=4: stage 0 on an H200, stage 1 on
-    # an H100), and its rows are then that stage's own. The walks read no
-    # measurements: every point's are looked up below, together.
+    # The stage, because without pp — or when every card of a class runs out
+    # on the same stage — that is one walk for the class; a card with less
+    # HBM can run out on a different stage (MiMo-V2-Flash at pp=4: stage 0
+    # on an H200, stage 1 on an H100), and its rows are then that stage's
+    # own, not the walk card's. The walks read no measurements: every
+    # point's are looked up below, together.
     #
-    # One preparation, restamped onto each card (`_restamp_gpu`: its price
-    # and the framework deployed on it), and one set of anchors for the
-    # series: a card reads a walk taken on another wherever it answers every
-    # card decision that walk recorded alike, and walks its own elsewhere
-    # (`ContextAnchors`, `walks_on`).
-    prepared: List[Any] = []
-    anchors = ContextAnchors(avg_output_tokens=avg_out)
+    # The walk card of each class is its roomiest (`class_cards`); the
+    # others restamp off it. A class whose walk cannot be prepared or walked
+    # fails only its own cards.
+    classes: Dict[Any, Tuple[str, Any, ContextAnchors]] = {}
     out: Dict[str, List[dict]] = {}
     for sku in gpu_skus:
         card = Card.of(sku)
+        klass = card.klass
         # A card that lists no peak for the format a step computes in cannot
         # time this layout; that is this card's answer at every context, not
-        # the layout's — the other cards of the series still price it. The
-        # series' preparation is made here, inside that same isolation.
+        # the layout's — the other cards of the series still price it. Its
+        # class's walk is prepared here, inside that same isolation.
         try:
-            if not prepared:
-                prepared.append(_capacity_preparation(
-                    config=payload["config"], gpu_sku=sku, knobs=knobs))
-            prep = prepared[0]
-            p = prep if sku == prep.gpu_sku else _restamp_gpu(prep, card)
+            if klass not in classes:
+                walk_card = class_cards(sku, gpu_skus)[0]
+                classes[klass] = (walk_card, _capacity_preparation(
+                    config=payload["config"], gpu_sku=walk_card, knobs=knobs),
+                    ContextAnchors(avg_output_tokens=avg_out))
+            walk_card, prep, anchors = classes[klass]
+            p = prep if sku == walk_card else _restamp_gpu(prep, card)
             out[sku] = [_price_context(payload, p, anchors, length=length,
                                        schedule=schedule)
                         for length, schedule in zip(contexts, schedules,
                                                     strict=True)]
-        except NoPeakForDtype as exc:
+        except (NoPeakForDtype, NoFabricBandwidth) as exc:
             # The card's answer at every context: a format it lists no peak
-            # for is not a fact of the context.
+            # for, or a fabric this layout crosses that it states no
+            # bandwidth for, is not a fact of the context.
             out[sku] = [_absent("card", exc) for _ in contexts]
     return {sku: out[sku] for sku in gpu_skus}
 
@@ -551,7 +570,7 @@ def _absent(refusal: str, reason: Any) -> dict:
 
 def _price_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
                    *, length: int, schedule: PrefillChunkSchedule) -> dict:
-    """One card (`p`, its bundle's walk card or restamped onto it) at one
+    """One card (`p`, its class's walk card or restamped onto it) at one
     context: `{"context", "sol", "measures", "ladder"}` — the point at the
     request's batch (each card's ceiling, or a pinned batch clamped to it),
     its measures and its decode ladder — or the context's absence
@@ -560,7 +579,7 @@ def _price_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
     try:
         return {"context": length, **_priced_context(
             payload, p, anchors, length=length, schedule=schedule)}
-    except (NoPeakForDtype, MeasurementsUnavailable):
+    except (NoPeakForDtype, NoFabricBandwidth, MeasurementsUnavailable):
         raise  # the card's answer at every context / the whole sweep's
     except ValueError as exc:
         return _absent("layout", exc)
@@ -576,8 +595,9 @@ def _priced_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
                     schedule=schedule)
     if at.refused:
         return {"sol": at.anchor, "measures": {}, "ladder": []}
-    ceilings = at.ceilings
-    shared = {k: v for k, v in at.base().items() if k != "vs_naive_delta"}
+    ceilings, pending, base, point = (at.ceilings, at.pending, at.base(),
+                                      at.point)
+    shared = {k: v for k, v in base.items() if k != "vs_naive_delta"}
     batches = _point_batches(
         ceilings,
         # None when the request said batch="max" (payload omits the key) →
@@ -585,29 +605,27 @@ def _priced_context(payload: Dict[str, Any], p: Any, anchors: ContextAnchors,
         # request; paired prefill is a measurement axis.
         prefill_batch_override=payload.get("prefill_batch_size") or 1,
         decode_batch_override=payload.get("decode_batch_size"))
-    # The point's own walk where the context's does not dispatch as it
-    # (`ContextAnchor.read`): `p_walk` is `p` — the card the point is priced
-    # on — with the counts that walk pinned, and every reading below is its.
-    p_walk, pending, base, point, rows = at.read(batches)
+    rows = _point_rows(base, p, batches, pending, point, breakdown=False)
     rows, keys = pending.keyed_at(rows, gpu_sku=p.gpu_sku)
     sol = without_step(
         {**shared, **_stamp_gpu_on_result(
-            base, p_walk, ceilings, batches=batches,
-            rows=rows, walks=pending.walk_of_rows, point=point,
-            breakdown=False)},
+            base, p, ceilings, pending.walked_on, batches=batches, rows=rows,
+            walks=pending.walk_of_rows, point=point, breakdown=False)},
         pending.walk_of_rows)
     endpoint_schedule = schedule.with_endpoint_batch(batches["per_op_timing"])
     if not sol.get("infeasibility_reason"):
-        sol = _fold_chunked_prefill_sol(sol, p_walk, pending,
-                                        endpoint_schedule)
+        sol = _fold_chunked_prefill_sol(sol, p, pending, endpoint_schedule)
+    # `p`, not the walk's preparation: this point's chunks are priced on the
+    # card the point is priced on.
     measures = ({} if keys is None or sol.get("infeasibility_reason")
                 else _point_measures_with_chunks(
-                    rows, keys, p_walk, pending, sol["phases"],
+                    rows, keys, p, pending, sol["phases"],
                     schedule=endpoint_schedule))
     return {"sol": sol, "measures": measures,
             "ladder": _decode_ladder(
-                payload.get("decode_ladder") or (), sol, ceilings=ceilings, batches=batches, rows=rows,
-                anchor=at)}
+                payload.get("decode_ladder") or (), sol, base=base, p=p,
+                ceilings=ceilings, batches=batches, rows=rows,
+                pending=pending, point=point)}
 
 
 def decode_rungs(ladder: Sequence[int], *, ceiling: Any) -> Dict[str, int]:
@@ -637,13 +655,13 @@ def decode_rungs(ladder: Sequence[int], *, ceiling: Any) -> Dict[str, int]:
     return out
 
 
-def _decode_ladder(ladder: Sequence[int], sol: dict, *, ceilings: Any, batches: Dict[str, int], rows: Dict[str, list],
-                  anchor: ContextAnchor) -> List[dict]:
+def _decode_ladder(ladder: Sequence[int], sol: dict, *, base: dict, p: Any,
+                  ceilings: Any, batches: Dict[str, int], rows: Dict[str, list],
+                  pending: Any, point: Point) -> List[dict]:
     """A card's decode phase at every per-GPU batch `decode_rungs` names at
     this context: the rungs the sweep's throughput cloud is drawn through. Each
-    is read off the layout's one walk by substitution (`ContextAnchor.read`,
-    at the context's counts; a rung that walk does not dispatch as, off its
-    own) — only the decode row lists move; the
+    is read off the layout's one walk by substitution (`capacity._point_rows`,
+    at `point`, the context's counts) — only the decode row lists move; the
     point the sweep already priced (`sol`) is reused at its own batch.
     Prefill is NOT re-priced per rung: it runs one request whatever the
     decode batch beside it, so the cloud reads the card's own prefill onto
@@ -663,14 +681,13 @@ def _decode_ladder(ladder: Sequence[int], sol: dict, *, ceilings: Any, batches: 
             at = _point_batches(ceilings,
                                 prefill_batch_override=batches["per_op_timing"],
                                 decode_batch_override=b)
-            # A rung the context's walk does not dispatch as is read off
-            # its own walk (`ContextAnchor.read`).
-            read = anchor.read({k: v for k, v in at.items()
-                                if k != "per_op_timing"})
+            moved = _point_rows(base, p, {k: v for k, v in at.items()
+                                          if k != "per_op_timing"},
+                                pending, point, breakdown=False)
             dec = _stamp_gpu_on_result(
-                read.base, read.preparation, ceilings, batches=at,
-                rows={**read.rows, "per_op_timing": rows["per_op_timing"]},
-                walks=read.pending.walk_of_rows, point=read.point,
+                base, p, ceilings, pending.walked_on, batches=at,
+                rows={**moved, "per_op_timing": rows["per_op_timing"]},
+                walks=pending.walk_of_rows, point=point,
                 breakdown=False)["phases"]["decode"]
         phase = served({"phases": {"decode": dec}})["phases"]["decode"]
         out.append({"phases": {"decode": {
@@ -824,8 +841,7 @@ class ParallelSweepPlan:
         """`base_env` is the `_resolve_estimate_environment` dict; its
         `parallel` / `gpu_sku` / `num_gpus` are ignored (overridden per
         point). `contexts` are the prompt lengths every layout is priced at
-        (one walk per set of cards it is right on, the rest by
-        substitution). `batch` is the
+        (one walk per card class, the rest by substitution). `batch` is the
         per-GPU batch for BOTH phases, or "max" (each config's own capacity
         max). `ep_load_factor` (max/mean expert load) is the batch's routing
         skew, a workload input carried into every point's estimate: the
@@ -836,7 +852,7 @@ class ParallelSweepPlan:
         wanted = _resolve_modes(mode, modes)
         if not contexts:
             raise ValueError("contexts must be non-empty")
-        series = list(gpu_skus or DEFAULT_SWEEP_GPUS)
+        series = list(gpu_skus or default_sweep_gpus(base_env.get("framework")))
         resolved = get_default_loader().match(base_env["config"],
                                               model_id=base_env["model_id"])
         caps = sweep_caps(base_env["config"], resolved=resolved)

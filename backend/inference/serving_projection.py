@@ -17,7 +17,7 @@ from backend.inference.sol_data import (
     ServingWalkKey,
     StepLawKey,
 )
-from backend.inference.sol_law import servedCapacity, servingLawPoints
+from backend.inference.sol_law import servingLawPoints
 from backend.inference.sweep_grid import (
     FRONTIER_BATCH_GRID,
     GALLERY_SEQ_LENS,
@@ -92,13 +92,16 @@ def _recordCovers(record: Mapping[str, Any], request: PublicServingLawRequest,
 
     A canonical public record carries every shared context. A narrower test
     or hand-built record may not; widening it would turn a Gallery request the
-    record can answer into an error, so that record keeps its exact axes.
-    Every served record states its cards' facts (`cards`): one without them
-    is no record, and no answer of what it covers.
+    record can answer into an error, so that record keeps its exact axes. A
+    record with no capacity block is a projection test double — the law owner
+    decides what it covers.
     """
-    cards = record["cards"]
-    capacity = servedCapacity(cards["capacity"], cards.get("draft_capacity"),
-                              request.count_draft)
+    capacity = (
+        record.get("draft_capacity")
+        if request.draft_tokens and "draft_capacity" in record
+        else record.get("capacity"))
+    if capacity is None:
+        return True
     available = {
         int(item["context"]) for item in capacity
         if item.get("gpu_sku") == request.card
@@ -110,7 +113,7 @@ def _recordCovers(record: Mapping[str, Any], request: PublicServingLawRequest,
 class PublicServingLawRequest:
     """One request a canonical serving law can answer by substitution.
 
-    The pool owns model/version, card environment, precision and producer workload
+    The pool owns model/version, card class, precision and producer workload
     facts. A request may choose any positive law point — including non-default
     floors and batch — as long as the record carries capacity facts for its
     contexts. Measurement folding is not a SOL projection and remains the
@@ -127,9 +130,6 @@ class PublicServingLawRequest:
     verify_widths: tuple[int, ...]
     measurement_scope: Any = NONE
     draft_tokens: int = 0
-    #: Count the draft's K forwards in the step (draft + target); off, the
-    #: step is the target's verify alone (`sol_law.servingLawPoints`).
-    count_draft: bool = False
 
     def __post_init__(self) -> None:
         layout = (
@@ -138,6 +138,10 @@ class PublicServingLawRequest:
         if layout.get("pp", 1) != 1:
             raise ValueError(
                 "a serving request does not price pipeline stages")
+        if Card.of(self.card).klass.key() != self.walk.card_class:
+            raise ValueError(
+                f"card {self.card} is not in serving law's walk class "
+                f"{self.walk.card_class}")
         if len(self.prefill_batches) != len(self.decode_batches):
             raise ValueError(
                 "a serving request needs one prefill batch per decode batch")
@@ -187,7 +191,7 @@ class PublicServingLawRequest:
     def projection_identity(self, *, recordDigest: str) -> ResultIdentity:
         """The identity of this request's projected rows.
 
-        The record half comes from ``law_key`` (model, version, card environment,
+        The record half comes from ``law_key`` (model, version, card class,
         layout and producer facts) and the pool slot digest the caller read.
         The content half is exactly what
         ``projectServingLawPoints`` substitutes: the card, contexts, paired
@@ -202,13 +206,12 @@ class PublicServingLawRequest:
             kind="serving-projection",
             version={"record": self.law_key.identity.key,
                      "recordDigest": recordDigest,
-                     "schema": "serving-projection-v3"},
+                     "schema": "serving-projection-v2"},
             content={
                 "card": self.card,
                 "contexts": contexts,
                 "batches": batches,
                 "draft_tokens": int(self.draft_tokens),
-                "count_draft": bool(self.count_draft),
                 "output_tokens": int(self.environment["avg_output_tokens"]),
                 "acceptance_rate": float(
                     self.environment.get("acceptance_rate") or 1.0),
@@ -274,7 +277,6 @@ def projectServingLawPoints(
             prefixCached=canonical.prefix_tokens,
             verifyWidth=canonical.verify_widths,
             draftTokens=canonical.draft_tokens,
-            countDraft=canonical.count_draft,
             acceptanceRate=float(
                 canonical.environment.get("acceptance_rate") or 1.0),
             comm_latency_us=float(

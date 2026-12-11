@@ -830,7 +830,7 @@ class TestMoeIdentityExpertCount:
         resolved = resolve_snapshot("Qwen__Qwen3-30B-A3B")
         result = analyze(resolved, parallel=parallel,
                          framework_binding=get_binding(DEFAULT_FRAMEWORK),
-                         batch_size=8, avg_input_tokens=1024, avg_output_tokens=0, breakdown=True, gpu=None)
+                         batch_size=8, avg_input_tokens=1024, avg_output_tokens=0, breakdown=True)
         identity = RowIdentity(result)
         found = {}
         for row in result.per_op_timing:

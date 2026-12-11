@@ -143,7 +143,7 @@ class TestKernelBenchReadsSpecDtype(unittest.TestCase):
             with self.subTest(model=name):
                 ar = analyze(resolved, parallel=ParallelConfig(),
                              framework_binding=binding,
-                             batch_size=1, avg_input_tokens=8, avg_output_tokens=0, breakdown=False, gpu=None)
+                             batch_size=1, avg_input_tokens=8, avg_output_tokens=0, breakdown=False)
                 named = [row for row in ar.per_op_timing
                          if is_gemm_op(str(row.get("op") or ""))
                          and row.get("weight_dtype")]

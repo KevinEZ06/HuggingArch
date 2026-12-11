@@ -33,7 +33,7 @@ def _analyze(sp: bool):
     pc = ParallelConfig(tp_attention=8, tp_dense_ffn=8, tp_moe_expert=8,
                         sequence_parallel=sp)
     return analyze(resolved_spec=resolved, parallel=pc,
-                   batch_size=1, avg_input_tokens=4096, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
+                   batch_size=1, avg_input_tokens=4096, avg_output_tokens=0, phase="prefill", breakdown=False)
 
 
 class TestSequenceParallel(unittest.TestCase):

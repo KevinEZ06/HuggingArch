@@ -38,30 +38,3 @@ def test_each_precision_names_its_cache_dtypes():
         "meta-llama/Llama-3.2-1B", config, resolved)["kv_dtypes"]
     assert dtypes["as_shipped"] == ["BF16"]
     assert set(dtypes) == set(g.KV_PRECISIONS)
-
-
-def test_the_facts_name_the_architecture_the_model_is():
-    """`arch_identity` is the digest the page folds its default selection
-    on (`web/src/galleryPick.ts`): equal digests draw one curve. Served
-    from `arch_dims_fingerprint`, not restated here — and present, because
-    a facts entry without it folds nothing and nobody notices."""
-    from backend.arch.loader import arch_dims_fingerprint
-
-    def facts(model_id: str) -> dict:
-        config, resolved, _ = g._resolve_one(model_id)
-        return g._model_facts_sync(model_id, config, resolved)
-
-    v3 = facts("deepseek-ai/DeepSeek-V3")
-    assert v3["arch_identity"] == arch_dims_fingerprint(
-        g._resolve_one("deepseek-ai/DeepSeek-V3")[1])
-    # One architecture at one set of sizes under two names: one digest.
-    assert facts("deepseek-ai/DeepSeek-R1")["arch_identity"] == v3["arch_identity"]
-    # Another model is another digest.
-    assert facts("meta-llama/Llama-3.2-1B")["arch_identity"] != v3["arch_identity"]
-
-
-def test_a_model_with_no_spec_states_no_architecture():
-    """The field is there and empty, rather than missing: the page reads
-    `arch_identity` off every row, and a model that stands alone because
-    its spec did not resolve must not fold onto another one that did."""
-    assert g._empty_facts("nobody/unresolved")["arch_identity"] is None

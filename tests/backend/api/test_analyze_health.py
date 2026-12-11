@@ -84,62 +84,6 @@ def test_jobs_for_dense_vs_moe():
     assert any(j["kind"] == "analyze" and j["json"]["seq_len"] == 2048 for j in dense)
 
 
-def test_every_get_job_names_what_its_endpoint_requires():
-    """A GET job's params must carry every query parameter its route has no
-    default for.
-
-    These jobs are a third copy of a request the page builds (the probe is a
-    Python transcription of `computeGraphQuery`), and a GET has no pydantic
-    model, so the estimate jobs' `InferenceEstimateRequest(**json)` check
-    above has no counterpart here: the card went missing from this probe for
-    exactly as long as it was missing from the page. The required set is read
-    off the route signature rather than listed here, so the next parameter
-    that becomes required turns this red instead of turning every probe into
-    a 422.
-    """
-    import inspect
-
-    from fastapi import params
-    from pydantic_core import PydanticUndefined
-
-    from backend.api import app
-
-    def is_required(parameter) -> bool:
-        """Whether the route gives this query parameter no default. A
-        FastAPI `Query(...)` IS the default object, so the question is what
-        IT defaults to — reading `parameter.default` alone would call every
-        declared parameter optional, which is how this check first went
-        blind to the card it was written for."""
-        if parameter.default is inspect.Parameter.empty:
-            return True
-        return (isinstance(parameter.default, params.Param)
-                and parameter.default.default is PydanticUndefined)
-
-    routes = {route.path: route.endpoint        # type: ignore[attr-defined]
-              for route in app.routes
-              if getattr(route, "endpoint", None) is not None}
-    jobs = [job for rec in ({"model_id": "Qwen/Qwen3-8B", "moe": False,
-                             "fp8": False, "int4": False,
-                             "has_attention": True},
-                            {"model_id": "deepseek-ai/DeepSeek-V3",
-                             "moe": True, "fp8": True, "int4": False,
-                             "has_attention": True})
-            for job in jobs_for_model(rec)
-            if job.get("method") == "GET"]
-    assert jobs, "no GET job to check"
-    for job in jobs:
-        endpoint = routes.get(job["path"])
-        assert endpoint is not None, job["path"]
-        required = {
-            name for name, parameter
-            in inspect.signature(endpoint).parameters.items()
-            if is_required(parameter)}
-        missing = required - set(job.get("params") or {})
-        assert not missing, (
-            f"{job['path']} ({job['config']}) names no "
-            f"{sorted(missing)}; the endpoint has no default for it")
-
-
 def test_collect_models_sees_shared_tree():
     models = collect_models()
     ids = {m["model_id"] for m in models}

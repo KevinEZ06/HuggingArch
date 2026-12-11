@@ -88,8 +88,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # Consumed by backend/spec_worker/overlay.py.
     HA_SPEC_RUNS_ROOT=/app/.cache/ha_spec_runs \
     HA_USER_SPECS_ROOT=/app/.cache/ha_user_specs \
-    # The release caches' locations (the SOL / Gallery / sweep /
-    # code-trace directories on the volume, the artifact
+    # The release caches' identity and locations (HA_CODE_TRACE, the SOL /
+    # Gallery / sweep / code-trace directories on the volume, the artifact
     # bucket) are the host's runtime configuration, not the image's:
     # deploy/self-hosted/runtime.env (fly.toml [env] on the retired Fly
     # host), which scripts/release_warm.py reproduces when it publishes.
@@ -177,10 +177,6 @@ RUN useradd --create-home --home-dir /home/specagent --shell /usr/sbin/nologin s
 # empty and the service reports `unknown`.
 ARG HA_GIT_SHA=""
 ENV HA_GIT_SHA=$HA_GIT_SHA
-# Its commit time, shown in the top bar as when the site was last updated
-# (`/health` detail.build).
-ARG HA_GIT_COMMITTED_AT=""
-ENV HA_GIT_COMMITTED_AT=$HA_GIT_COMMITTED_AT
 
 EXPOSE 8000
 

@@ -159,32 +159,6 @@ def _rounded_axes(row: Dict[str, Any]) -> List[str]:
             if extent > 1 and extent.denominator != 1]
 
 
-#: The job fields that are THE RANK'S OWN: a pipeline stage running the same
-#: launch as its neighbour may hold a different value of each, and the fold
-#: takes the busiest stage's (`_one_job_per_launch`). Every other field of a
-#: job states something about the launch itself and must agree across the
-#: stages, which is what the fold refuses on.
-#:
-#: This is the one declaration of which quantities scale with the rank — the
-#: fold asks it rather than keeping its own list of names. It had no owner
-#: until 2026-12-07: `count_per_step` and the two numerators were named
-#: inside the fold, so `numerator` (6dacf3cac) and `operand_ports`
-#: (0c2123579) were added to a job without the fold learning what they were,
-#: and the first of them made every pp>1 plan raise. `operand_ports` is the
-#: launch's own (which port of its plan each operand fills) and so is NOT
-#: here; `numerator` is the rank's, by the same reasoning as the figure it
-#: closes against (`_numerator`: the terms are the rank's totals, `billed`
-#: is the rank's launch count).
-#:
-#: A field added to a job is covered either way: name it here if a stage may
-#: differ on it, and `tests/kernel_bench/test_kernel_bench_plan_pp.py`
-#: re-derives this set from a walked pipeline, so one that moves without
-#: being named goes red there instead of waiting for a pp>1 plan to raise.
-PER_RANK_FIELDS = frozenset({
-    "count_per_step", "flops_per_rank", "access_bytes_per_rank", "numerator",
-})
-
-
 #: How far the carried terms may miss the numerator and still be called the
 #: same number. Floats divided by a launch count and added back do not land
 #: bit for bit; anything past this is a term that is not in the sum.
@@ -332,7 +306,7 @@ class _Forward:
     forward over K + 1 positions and, when the deployment drafts with the
     model's own graph, the draft's forwards — and a recursive draft forward
     is one token per sequence whatever K the step verifies
-    (`SpeculativeDraft.tokens_per_forward`). So a cell's forwards are not all
+    (`SpeculativeDraft.forward_width`). So a cell's forwards are not all
     read at the step's point: each is read at its own, which is why a
     forward carries where to ask for it rather than leaving its reader to
     assume the step's point answers every walk in the step. (The estimate
@@ -351,12 +325,13 @@ class _Forward:
 
     def point(self, step: PlanPoint) -> PlanPoint:
         """The point this forward runs at when the step runs at `step`: the
-        step's own, except that a draft forward runs over the tokens the
-        draft runs per forward and not the step's verify width (the step
-        verifies K + 1 positions)."""
+        step's own, except that a draft forward runs over the tokens its
+        style drafts per forward and not the step's verify width (the step
+        verifies K + 1 positions; K is `s_verify - 1`)."""
         if self.draft is None:
             return step
-        return replace(step, s_verify=self.draft.tokens_per_forward)
+        return replace(step, s_verify=self.draft.forward_width(
+            step.s_verify - 1))
 
 
 def _prefill_chunk_provenance(endpoint_index: int, chunk: Any) -> Dict[str, Any]:
@@ -490,8 +465,7 @@ def _build_jobs_over_points(
     from backend.arch.precision_profile import AS_SHIPPED, PrecisionProfile
     from backend.arch.eval.precision import ResolvedPrecision
     from backend.arch.eval.program import Program
-    from backend.inference.framework_bindings import (CardEnvironment,
-                                                      ServingDeployment,
+    from backend.inference.framework_bindings import (ServingDeployment,
                                                       get_binding)
     from backend.inference.gpu_specs import get_gpu
     from backend.inference.parallel_config import ParallelConfig
@@ -512,20 +486,38 @@ def _build_jobs_over_points(
         resolved = SpecLoader().match(config, model_id=model_id)
     if resolved is None:
         raise RuntimeError(f"no spec matches {model_id!r}; run the spec generator first.")
-    fetched = binding is None
-    if fetched:
+    if binding is None:
         binding = get_binding(framework)
     if binding is None:
         raise RuntimeError(
             f"no framework binding for {framework!r}."
         )
     card = get_gpu(gpu) if gpu else None
-    if fetched and card is not None:
-        # The binding this plan fetched itself, deployed as a sweep deploys
-        # it (`sweep._deployed_binding`); a caller's binding is the caller's.
-        # The card (`gpu=`, never the binding) answers its dispatches,
-        # including the mixed-precision launch table.
+    described = binding.deployment
+    if (described.device is not None
+            or described.compute_capability is not None) and not gpu:
+        raise ValueError(
+            "a deployed binding is card-aware, so its plan names that card "
+            "(`gpu=`); an undeployed, card-free plan is shape inspection "
+            "only and every job it emits says `plan_scope=cardless-shapes`")
+    # A card states "no compute capability" as an empty cell and a
+    # deployment states it as None (`ServingDeployment.at` maps one to the
+    # other), so the two spellings are compared through the deployment's.
+    # Compared raw, every non-CUDA card failed its own binding's identity
+    # check: `None != ''`, and the plan refused the pairing it was given.
+    card_capability = (card.compute_capability or None) if card else None
+    if (card is not None and described.device is not None
+            and (described.device != card.device
+                 or described.compute_capability != card_capability)):
+        raise ValueError(
+            f"the deployed binding describes {described.device or 'its card'} "
+            f"at capability {described.compute_capability or '?'}, not "
+            f"{card.sku}; pass the card that binding was deployed for")
+    if gpu and described.device is None:
+        # The same deployment the sweep plans with: card facts answer the
+        # binding's dispatches, including the mixed-precision launch table.
         binding = binding.deployed(ServingDeployment.at(
+            gpu_sku=gpu,
             activation_dtype=ResolvedPrecision(
                 precision if precision is not None else AS_SHIPPED,
                 Program.of(resolved)).model_dtype))
@@ -535,8 +527,8 @@ def _build_jobs_over_points(
     # so a different cell (`pipeline.leaf_peak`, `phases.compute_per_op_timing`).
     # Without it the plan emitted the key of a launch the box cannot perform
     # and the estimate on that box looked up the weight-only one, so the two
-    # sides of the corpus asked for different rows. It is the card the sweep
-    # deploys the binding for, which is why a sweep has it in hand.
+    # sides of the corpus asked for different rows. It is the same card the
+    # deployed binding already carries, which is why a sweep has it in hand.
     # Only launch selection and its dtype consequences are read from it: the
     # plan still asks for no times, so a card keeps every other number out of
     # the key (`PhysicalKey` stamps the card a row was measured on). With no
@@ -626,9 +618,11 @@ def _build_jobs_over_points(
         # draft's own statement, not a reading of the width: a step verifies
         # K + 1 positions against whatever proposed them, and a model with no
         # draft graph proposes with none of its own (`drafted_by` answers
-        # None — K = 0 included).
+        # None — K = 0 included). The style is the default serving path's,
+        # vLLM's MTP proposer, which is recursive; a request that names
+        # another one is the estimate's to refuse, not a condition key here.
         draft = SpeculativeDraft.drafted_by(
-            program, draft_tokens=point.s_verify - 1)
+            program, style="recursive", draft_tokens=point.s_verify - 1)
 
         def at_stage(stage: Optional[int]) -> _Forward:
             return _Forward(analyze(
@@ -669,21 +663,19 @@ def _build_jobs_over_points(
             return _Forward(analyze(
                 resolved, parallel=parallel, framework_binding=binding,
                 batch_size=point.batch,
-                phase="decode",
-                # What that walk IS — its width, the stacks it times, the
-                # stage its draft graph is placed on — is the draft's own
-                # statement (`SpeculativeDraft.walk`), the same one the
-                # estimate prices `per_op_timing_draft` on. This harness
-                # measures the forward the estimate priced, so it must be
-                # the same walk, and the way to keep it the same is not to
-                # describe it again here.
-                **draft.walk(
+                step_eval=draft.step(
                     resolved, parallel,
                     batch=point.batch,
                     avg_input_tokens=point.seq_len,
                     avg_output_tokens=avg_output_tokens,
                     ep_load_factor=point.ep_load_factor,
                     precision=precision, cells=cells),
+                phase="decode",
+                # The MTP stack runs after its latest computed input: the
+                # last pipeline stage, not whichever stage the memory
+                # account happened to bind.
+                stage=(parallel.pp - 1) if parallel.pp > 1 else None,
+                timed_stacks=draft.stacks,
                 precision=precision,
                 gpu=card,
                 breakdown=False,
@@ -757,13 +749,12 @@ def _build_jobs_over_points(
     from backend.inference.calibration_overlay import parallel_signature
     parallel_str = parallel_signature(parallel)
     # The deployment the rows are keyed under. The physical point keys still
-    # name no GPU (`gpu_sku=""`; the run's card is stamped later,
-    # `driver.physical_key_for`); their kernels dispatch on this plan's card
-    # (`card`), as the walk does (`analyze(gpu=card)`) — the estimate's rows
-    # on that card name the same providers.
+    # name no GPU; the run's card is stamped later
+    # (`driver.physical_key_for`). The dtype environment nevertheless follows
+    # this plan's card, because framework launch dispatch can change it.
     deployment = build_deployment_context(
         framework=framework, framework_binding=binding, parallel=parallel,
-        gpu_sku="", card=CardEnvironment.of(card), phase=phase)
+        gpu_sku="", phase=phase)
     def _step_seq(point: PlanPoint) -> int:
         """The query block a point's workload is stated at, as the estimate
         states it (`overlay_walk`): one request's media for an encoder."""
@@ -876,6 +867,14 @@ def _build_jobs_over_points(
                                and "ssm_chunk_size" in _signature.cell_dims
                                and ar.analysis.program.scan_chunk_size(
                                    binding.ssm_chunk_size_from) is None) else
+                           f"{sig!r} rounds its Sinkhorn projection and the "
+                           f"checkpoint config states none of the fields "
+                           f"{binding.framework} reads the round count from "
+                           f"{list(binding.hc_sinkhorn_iters_from)}"
+                           if (_signature is not None
+                               and "sinkhorn_repeat" in _signature.cell_dims
+                               and ar.analysis.program.sinkhorn_iters(
+                                   binding.hc_sinkhorn_iters_from) is None) else
                            f"no shape projection for signature {sig!r} "
                            f"(shape_in={shp_in}) — would fabricate model-wide dims")
                     note = f"{op} [{point.aggregation_id or op}]: {why}"
@@ -1161,12 +1160,6 @@ def _build_jobs_over_points(
                         # Provenance: the measurement key carries no count,
                         # and `launches x flops_per_rank` is what it has to
                         # multiply back to.
-                        # A field here that is the RANK'S OWN — one a
-                        # pipeline stage may hold a different value of for
-                        # the same launch — has to be named in
-                        # `PER_RANK_FIELDS` above, which is what the fold
-                        # reads. Everything else must agree across the
-                        # stages that run the launch.
                         "count_per_step": cnt,
                         "moe_block_member": bool(row.get("moe_block_member")),
                     }))
@@ -1381,24 +1374,19 @@ def _one_job_per_launch(
     not averaged: a row's FLOPs are rounded once, after scaling by its count
     (`phases.compute_per_op_timing`), so `flops_per_rank / count` differs
     between stages by up to half a FLOP and the longest stage states it most
-    precisely. The parts the access numerator is a sum of (`numerator`) come
-    from that stage too, so the carried terms still close against the figure
-    beside them. Everything else a job carries must be equal across the
-    stages it folds, and the fold says which field is not rather than
-    picking one — it reads which is which from `PER_RANK_FIELDS` instead of
-    naming them here, so a new field of either kind is declared where the
-    job is built and not inferred by a consumer.
+    precisely. Everything else a job carries must be equal across the stages
+    it folds, and the fold says which field is not rather than picking one.
 
     A deployment with one rank (no pipeline, or an encode step) comes back as
     walked: nothing is folded that was not walked twice.
     """
     if len(per_rank) == 1:
         return [job for _launch, job in per_rank[0]]
-    # What the fold is allowed to choose between is declared once, where the
-    # job's fields are built (`PER_RANK_FIELDS`): the rank's own quantities.
-    # Every OTHER field — the geometry a provider builds its inputs from
-    # included — has to agree.
-    chosen = PER_RANK_FIELDS
+    # The three fields the fold is allowed to choose between: how often the
+    # rank runs the launch, and the two numerators which are the walk's
+    # total over exactly that count. Every OTHER field — the geometry a
+    # provider builds its inputs from included — has to agree.
+    chosen = ("count_per_step", "flops_per_rank", "access_bytes_per_rank")
     busiest: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     for launches in per_rank:
         for launch, job in launches:
@@ -1508,15 +1496,6 @@ def write_plan(jobs: Sequence[Dict[str, Any]], path: str, box: Any = None,
     Returns `(queued, gaps)`."""
     import os
 
-    # A box's queue measures on its card: a card-free plan (shape
-    # inspection, `plan_scope=cardless-shapes`) names keys no box asks with,
-    # so it never becomes one — the one place a plan turns into a queue.
-    cardless = sorted({job.get("node_spec_id", "?") for job in jobs
-                       if job.get("plan_scope") == "cardless-shapes"})
-    if box is not None and cardless:
-        raise ValueError(
-            f"a box plan names its card (`gpu=`): {len(cardless)} job(s) "
-            f"were planned on no card (e.g. {cardless[0]})")
     if box is None:
         queued, gaps = list(jobs), []
     else:

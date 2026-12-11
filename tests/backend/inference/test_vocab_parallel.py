@@ -35,7 +35,7 @@ def _run(snap, tp, seq=512):
                                      model_id=Path(snap).stem.replace("__", "/", 1))
     pc = ParallelConfig(tp_attention=tp, tp_dense_ffn=tp, tp_moe_expert=tp)
     return resolved, pc, analyze(resolved_spec=resolved, parallel=pc,
-                                 batch_size=1, avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False, gpu=None)
+                                 batch_size=1, avg_input_tokens=seq, avg_output_tokens=0, phase="prefill", breakdown=False)
 
 
 def _lm_head_row(r):
@@ -131,7 +131,7 @@ class TestVocabParallel(unittest.TestCase):
             json.loads((SNAP_DIR / _UNTIED).read_text())["config"],
             model_id=Path(_UNTIED).stem.replace("__", "/", 1))
         r = analyze(resolved_spec=resolved, parallel=ParallelConfig(tp_attention=1),
-                    batch_size=1, avg_input_tokens=512, avg_output_tokens=0, phase="decode", s_verify=4, breakdown=False, gpu=None)
+                    batch_size=1, avg_input_tokens=512, avg_output_tokens=0, phase="decode", s_verify=4, breakdown=False)
         # The per-rank forward-transform tree sizes lm_head over the verified
         # window (`s_verify=4`), the SAME as the global engine run — both ask
         # `step_eval.sampled_logit_positions` rather than deciding for themselves.

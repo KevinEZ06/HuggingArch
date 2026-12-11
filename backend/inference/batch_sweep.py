@@ -45,6 +45,7 @@ import time
 
 from backend.arch.eval.analysis import Point
 from backend.arch.eval.dim import as_extent, as_number
+from backend.arch.eval.transforms import Workload
 from backend.arch.layout.materialize_comm import payload_substituted
 from backend.arch.law_text import read_walk_law
 
@@ -366,18 +367,23 @@ def rows_at(rows: List[Dict[str, Any]], point: Point, *, cell: Any,
     (`pipeline.AnalysisResult`), whose book holds their laws compiled."""
     book = cell.laws.book
     # The row's laws are in every workload count; another point is the
-    # row's own with the point's counts moved — where the walk is right
-    # (`WalkDomain`): a count it took as a number (`Workload.pins`) moved,
-    # or a point it dispatches otherwise, is another walk (`AnotherWalk`).
-    domain = cell.domain
-    admitted: set = set()
+    # row's own with the point's counts moved — except a count its walk took
+    # as a number (`Workload.walked_as_number`: a verify width of 1), which
+    # no law reads, so moving it would read the row at a point it was not
+    # walked for. That is another walk, refused here.
+    count_of = {symbol.name: what
+                for what, symbol in Workload.symbols().items()}
     for r in rows:
         own = r["point_law"]["point"]
-        key = tuple(sorted({**own, **point.counts}.items(),
-                           key=lambda kv: kv[0]))
-        if key not in admitted:
-            point.admit_in(domain, own)
-            admitted.add(key)
+        moved = sorted(
+            name for name, value in point.counts.items()
+            if name in own and own[name] != value
+            and Workload.walked_as_number(count_of.get(name, name), own[name]))
+        if moved:
+            raise ValueError(
+                f"rows walked with {moved} as numbers cannot be read at "
+                f"{ {n: point.counts[n] for n in moved} }: a step there is "
+                f"another walk")
     at_of = [{**r["point_law"]["point"], **point.counts} for r in rows]
     asks = [at != r["point_law"]["point"]
             or (breakdown and r["point_law"]["comm"] is not None)

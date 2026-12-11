@@ -7,7 +7,6 @@ from backend.api.gallery_frontier import (
     FrontierView,
     _GALLERY_PRECISION,
     _layout_law,
-    _layout_laws,
     _resolve_one,
     _walk_plan,
     layout_label,
@@ -64,7 +63,7 @@ def test_kimi_weight_refusals_keep_their_old_reasons(monkeypatch):
     snapshot_config(MODEL)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     resolved = _resolve_one(MODEL)[1]
-    plan = _walk_plan(resolved, FrontierView("H100-SXM"))
+    plan = _walk_plan(resolved, FrontierView("H100-SXM"), scaling=False)
     layouts = [ParallelConfig.from_dict(value) for value in plan["layouts"]]
     labels = [layout_label(layout) for layout in layouts]
 
@@ -143,21 +142,17 @@ def test_a_weight_refusal_finishes_without_phase_walks(monkeypatch):
 
 def test_a_draft_weight_refusal_is_not_read_as_capacity_data(monkeypatch):
     """A drafted record that cannot load says `refused`; it has no capacity
-    table for the caller to move onto a plain record. Plain decode does not
-    rest on the draft (`_layout_laws`): it is walked on its own and stands,
-    the refused drafted record kept beside it."""
+    table for the caller to move onto a plain record."""
     model = "inclusionAI/Ling-2.6-1T"
     snapshot_config(model)
     monkeypatch.delenv("SUPABASE_URL", raising=False)
     plan = _walk_plan(
-        _resolve_one(model)[1], FrontierView("H100-SXM"))
+        _resolve_one(model)[1], FrontierView("H100-SXM"), scaling=False)
     layout = next(
         ParallelConfig.from_dict(value) for value in plan["layouts"]
         if layout_label(ParallelConfig.from_dict(value)) == "TP4·EP8·DP2")
-    laws = _layout_laws((
+    record = _layout_law((
         model, plan["cards"], .9, _GALLERY_PRECISION.canonical(), layout))
-    assert "refused" not in laws and laws["cards"]["capacity"]
-    record = laws["speculating"]
     assert set(record) == {"refused"}
     assert record["refused"].startswith("weights (")
     assert " + recurrent state (" in record["refused"]

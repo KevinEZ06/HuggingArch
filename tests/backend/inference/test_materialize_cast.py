@@ -268,7 +268,7 @@ def test_cast_rows_in_the_priced_tables():
         resolved, parallel=ParallelConfig(),
         framework_binding=get_binding("vllm"),
         batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-        breakdown=True, gpu=None)
+        breakdown=True)
     for rows in (result.pre_per_op_timing, result.per_op_timing):
         casts = [r for r in rows if r["op"] == "quantise_activation"]
         assert casts
@@ -330,7 +330,7 @@ def test_cast_rows_are_keyed_by_the_format_they_write():
         resolved, parallel=ParallelConfig(),
         framework_binding=get_binding("vllm"),
         batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-        breakdown=True, gpu=None)
+        breakdown=True)
     identity = RowIdentity(result)
     walk = result.analysis
     program = walk.program
@@ -382,7 +382,7 @@ def test_a_launch_that_takes_a_cast_in_writes_its_format():
         resolve_snapshot(_FP8_MODEL), parallel=ParallelConfig(),
         framework_binding=get_binding("vllm"),
         batch_size=1, avg_input_tokens=128, avg_output_tokens=0,
-        breakdown=True, gpu=None)
+        breakdown=True)
     pre_casts = [r for r in result.pre_per_op_timing
                  if r["op"] == "quantise_activation"]
     post_casts = [r for r in result.per_op_timing
@@ -437,7 +437,7 @@ def test_a_cast_behind_views_joins_the_launch_that_writes_its_tensor():
         resolve_snapshot(_FP8_MODEL), parallel=ParallelConfig(),
         phase="decode", framework_binding=get_binding("vllm"),
         batch_size=1, avg_input_tokens=128, avg_output_tokens=2,
-        breakdown=True, gpu=None)
+        breakdown=True)
 
     def named(rows, suffix):
         return [r for r in rows if r["aggregation_id"].endswith(suffix)]
@@ -663,7 +663,7 @@ def test_a_shared_copy_runs_once_per_tensor_it_copies():
         framework_binding=binding("vllm"), batch_size=8,
         avg_input_tokens=64, avg_output_tokens=1, phase="decode",
         precision=PrecisionProfile.from_request({"preset": "w_fp8_kv_fp8"}),
-        breakdown=True, gpu=None)
+        breakdown=True)
     shared = [row for row in result.per_op_timing
               if row.get("op") == "quantise_activation"
               and "moe_ffn" in str(row["aggregation_id"])
@@ -697,7 +697,7 @@ def test_a_weight_split_out_at_load_takes_no_activation_cast(model_id, preset):
         avg_input_tokens=64, avg_output_tokens=1, phase="decode",
         precision=(None if preset is None
                    else PrecisionProfile.from_request({"preset": preset})),
-        breakdown=True, gpu=None)
+        breakdown=True)
     program = result.analysis.program
     split = {reader for reader, ties in program.read_aliases.items()
              if any(tie.split for tie in ties.values())}
@@ -781,7 +781,7 @@ def test_the_priced_tables_carry_the_narrow_exchange():
         parallel=ParallelConfig(ep_moe=8, dp_attention=8),
         framework_binding=get_binding("vllm"), phase="decode",
         batch_size=8, avg_input_tokens=128, avg_output_tokens=2,
-        breakdown=True, gpu=None)
+        breakdown=True)
     rows = [r for r in result.per_op_timing
             if r["op"] == "all_to_all"
             and str(r["aggregation_id"]).endswith("__on__experts")]
@@ -1095,20 +1095,11 @@ _ROTATION = "hadamard_transform"
 
 
 def _deployed(framework: str):
-    """The binding deployed at BF16 activations, to be read on an H100
-    (`_on_h100`), where the `device: cuda` fusions are in."""
+    """The binding as an H100 deployment answers it: the `device: cuda`
+    fusions are in."""
     from backend.inference.framework_bindings import ServingDeployment
     return get_binding(framework).deployed(ServingDeployment.at(
-        activation_dtype="BF16"))
-
-
-def _on_h100():
-    """The recording answerer over an H100: the card a rewrite of
-    `_deployed`'s binding runs on."""
-    from backend.arch.eval.domain import Answers
-    from backend.inference.framework_bindings import CardEnvironment
-    from backend.inference.gpu_specs import get_gpu
-    return Answers(CardEnvironment.of(get_gpu("H100-SXM")))
+        gpu_sku="H100-SXM", activation_dtype="BF16"))
 
 
 def _rotations(serving):
@@ -1187,8 +1178,7 @@ def test_the_rotations_facts_are_their_consumers_operands():
 def test_each_framework_absorbs_the_rotations_it_runs_fused(framework,
                                                            query_launch):
     serving = rewrite_serving_graph(_analysis(_TRANSFORM_MODEL),
-                                    framework_binding=_deployed(framework),
-                                    answers=_on_h100())
+                                    framework_binding=_deployed(framework))
     origins = serving.rewrite.origins or {}
     launch_of = {member: serving.program.by_uid(fused).op
                  for fused, members in origins.items()

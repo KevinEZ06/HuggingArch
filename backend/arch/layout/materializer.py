@@ -34,7 +34,6 @@ from .materialize_comm import (
 )
 from .materialize_flow import _output_axes
 from .materialize_graph import validate_event_graph
-from .value import SUM
 from .materialize_rows import (
     dcp_trio,
     endpoint_rows,
@@ -417,7 +416,6 @@ class _Session:
         post_transform: PostTransform = PostTransform.NONE,
         binding_gap: Optional[LogicalBindingGap] = None,
         route_fanout: Optional[Any] = None,
-        reducer: str = SUM,
         meta: Tuple[Tuple[str, Any], ...] = (),
         source: Any = _DEFAULT_SOURCE,
         source_event: Optional[str] = None,
@@ -542,7 +540,6 @@ class _Session:
             post_transform=post_transform,
             binding_gap=binding_gap,
             route_fanout=route_fanout,
-            reducer=reducer,
             meta=meta,
             dedup_key=dedup_key,
             iterations=iterations,

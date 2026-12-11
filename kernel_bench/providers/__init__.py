@@ -282,7 +282,12 @@ class Library:
     name: str
     pip: Tuple[str, ...] = ()
     #: The DISTRIBUTION that ships one of this library's import gates, when
-    #: its name is not the module's.
+    #: its name is not the module's. `_probe_version` asks the module for
+    #: `__version__`, then the distribution of the same name; `fla_npu` has
+    #: neither — the wheel is `flash-linear-attention-npu-a3` and the package
+    #: sets no version attribute — so the import succeeded and the gate still
+    #: read the kernel as absent. Named per library because it is an
+    #: installation fact, the same class as `pip`.
     dist_name: str = ""
     #: The versions a kernel of this library may run on, when wider than what
     #: a fresh env installs (`pip`). The env installs one release; the gate
@@ -298,7 +303,11 @@ class Library:
     no_build_isolation: bool = False
     #: Which accelerator this library's kernels run on, in the sheet's
     #: vocabulary (`gpu_specs.csv` `device`: `cuda`, `npu`). None: the
-    #: library is not bound to one (torch).
+    #: library is not bound to one (torch). This is the ONE stored device
+    #: fact for a library — `Env.device` is the box's; a CUDA-only library
+    #: on an NPU box is a mismatch even if the import gate passes, which
+    #: is how flashinfer was marked available on Ascend and its pages
+    #: (16/32/64) entered an NPU sweep.
     device: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -952,7 +961,13 @@ class Provider:
     weight_scale: str = "exact"
     # The process-group axis this kernel reduces over, as the cell states
     # it (`n_comm_ranks` for every collective in the catalog). None is a
-    # single process — the harness default.
+    # single process — the harness default. A signature whose shape
+    # projection is `collective` and that is not disabled must name it:
+    # otherwise a kernel that needs N ranks registers as the identity of
+    # one buffer. Declared here, not inferred from the signature, because
+    # the axis is an execution form of THIS kernel (HCCL on N dies) and
+    # a fused collective that is still disabled names the same axis
+    # without running.
     world: Optional[str] = None
     # Why this kernel is registered but serves nothing. A kernel that measures
     # WRONG is disabled here rather than deleted: an empty gate leaves its cells
@@ -1037,6 +1052,10 @@ class Provider:
         if self.disabled_reason:
             yield "disabled"
             return                 # a disabled kernel's scope is not the point
+        if self.world:
+            v = int(inv.dims.get(self.world, 0) or 0)
+            if v < 2:
+                yield f"world:{self.world}={v} needs a group"
         # A launch over a group needs a process per rank, each on its own
         # card, all in one node: the cell states its group (`n_comm_ranks`,
         # and how it sits on the mesh, `n_comm_stride` — declared axes of the
@@ -1079,6 +1098,8 @@ class Provider:
         if self.serves is None:
             return None
         out = self.serves.describe()
+        if self.world:
+            out["world"] = self.world
         if self.disabled_reason:
             out["disabled_reason"] = self.disabled_reason
         if self.unreached_reason:
@@ -1237,7 +1258,11 @@ class Provider:
         """False when this library named an accelerator and the box is not it.
 
         Unbound libraries (torch) allow on every box. An env that has not
-        named a device is unknown, not a mismatch.
+        named a device is unknown, not a mismatch — same as `_version_ok`
+        and `_sm_ok` on an unparseable `sm`: decline what is proven, do
+        not invent a skip. A CUDA-only library on an NPU env used to pass
+        because `_sm_ok` only refuses a stated `min_sm`, and flashinfer
+        states none.
         """
         want = self.lib.device
         if want is None or env.device is None:
@@ -1393,7 +1418,17 @@ def register(p: Provider) -> None:
 
 
 def _check_execution_world(p: Provider) -> None:
-    """A collective kernel names the axis it reduces over."""
+    """A collective kernel names the axis it reduces over.
+
+    `world` is the process-group size as the cell states it. If the
+    kernel names one, it must be a structural axis of the signature —
+    inventing an axis here would be a second statement of the group.
+    A signature whose shape projection is `collective` and that is not
+    disabled must declare it: otherwise a kernel that needs N ranks
+    registers as the identity of one buffer. A disabled kernel may
+    still name it, so the reason it is off is the process model, not a
+    missing form.
+    """
     from backend.inference.op_signatures import get_signature
     sig = get_signature(p.signature)
     if sig is None:

@@ -110,13 +110,6 @@ def test_the_graph_keeps_its_dom_ids(browser_base):  # noqa: F811
     assert "dag-container" in classes
     q = s.requests["/inference/compute-graph"][-1]["query"]
     assert q["phase"] == "decode"
-    # The graph is drawn for the deployment above it, card included: the
-    # kernels a framework claims depend on the device and the capability its
-    # `when:` reads, so a request that did not name the link's card would be
-    # answered with a graph no card runs (a DeepSeek-V3 decode without
-    # `mla_q_concat_kv_insert`).
-    assert q["gpu_sku"] == "B200"
-    assert q["ep_load_factor"] == "1"
     # EP=8, PP=1: every GPU of the plan runs this one graph, so there is
     # no rank to pick and none is asked for.
     assert s.page.query_selector("#infer-graph-stage") is None
@@ -352,11 +345,7 @@ def _deepseek_v3_prefill_with_mtp() -> dict:
               dp_attention=1, dp_replicas=1, sequence_parallel=False,
               cp_scheme="ulysses", phase="prefill", avg_input_tokens=1024,
               avg_output_tokens=0, prefix_cached_tokens=0,
-              speculative_draft_tokens=0, batch_size=1, framework_options=None,
-              # A real graph is a card's graph: a device-gated kernel is not
-              # claimed for a deployment nobody described, so a card-free
-              # fixture would be a payload no deployment produces.
-              gpu_sku="H100-SXM", ep_load_factor=1.0)
+              speculative_draft_tokens=0, batch_size=1, framework_flags="")
     payload = routes._compute_graph(**kw)
     graph = payload["graph"]
     dense = next(n["id"] for n in graph["nodes"] if n.get("op") == "block_stack"
@@ -379,18 +368,7 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
     s = _open_graph(browser, base, payload)
     mtp = next(n for n in graph["nodes"] if n.get("aux_kind") == "mtp")
     formal = {c["formal"]: c["id"] for c in mtp["children"] if "formal" in c}
-    # The final norm is whatever node produces it: a fusion across the last
-    # layer seam absorbs it, and the launch that replaces it is what the
-    # graph names (`norm__seam@…`). Read off `lm_head`, as the backend's
-    # own gate does (`test_compute_graph_api`), rather than spelled out —
-    # the producer's NAME is not what this test is about, and a literal
-    # one is a name no node carries once the fusion matches.
-    top_ids = {n["id"] for n in graph["nodes"]}
-    final_norm = next(n for n in graph["nodes"] if n["id"] == "lm_head")["inputs"][0]
-    assert mtp["inputs"] == [final_norm, "input_ids"]
-    # Each outer input is a node the graph actually published, so the edges
-    # below land on something rather than dangling.
-    assert set(mtp["inputs"]) <= top_ids, (mtp["inputs"], sorted(top_ids))
+    assert mtp["inputs"] == ["norm", "input_ids"]
 
     opened = set()
     reads = []   # (outer producer, member) of each opened component
@@ -423,7 +401,7 @@ def test_an_outer_edge_lands_on_what_reads_it(browser_base):  # noqa: F811
     _expand(s, mtp["id"])
     opened.add(mtp["id"])
     drawn = _drawn(s)
-    assert f"{final_norm}->{formal[0]}" in drawn and f"input_ids->{formal[1]}" in drawn
+    assert f"norm->{formal[0]}" in drawn and f"input_ids->{formal[1]}" in drawn
     onto = sorted(e for e in drawn if e.split("->", 1)[1] in opened)
     assert not onto, onto
     # the MoE dispatch reads the block input beside the router, whose box

@@ -21,10 +21,10 @@ from backend.inference.batch_sweep import _measured_formula_weight, measure_poin
 from backend.inference.capacity import estimate_pending
 from backend.inference.card import Card
 from backend.inference.parallel_config import ParallelConfig
-from backend.inference.parallel_sweep import environment_cards
+from backend.inference.parallel_sweep import class_cards
 from backend.inference.sweep_grid import (
     FRONTIER_BATCH_GRID,
-    SPEC_DRAFT_TOKENS,
+    FRONTIER_DRAFT_TOKENS,
     GALLERY_SEQ_LENS,
 )
 from backend.inference.serving_view import servingLawPointView
@@ -39,7 +39,7 @@ from backend.inference.sol_law import (
     FloorCard,
     LawGraph,
     cardBinding,
-    measureView,
+    draftForwardsLaw,
     servingMeasureMatrix,
     servingMeasurePoint,
     servingLawPoint,
@@ -181,7 +181,7 @@ def oracle(gpu: str):
     return record
 
 
-def test_pool_measured_points_match_a_direct_walk_on_two_card_environments():
+def test_pool_measured_points_match_a_direct_walk_on_two_card_classes():
     for gpu in ("H100-SXM", "B200"):
         record = oracle(gpu)
         assert record["schema"] == gallery.walkRecordSchema
@@ -189,32 +189,28 @@ def test_pool_measured_points_match_a_direct_walk_on_two_card_environments():
 
 
 def _point_request(model: str, gpu: str, parallel: ParallelConfig,
-                    batch: int, *, draft_tokens: int = 0,
-                    count_draft: bool = True) -> InferenceEstimateRequest:
+                    batch: int, *, draft_tokens: int = 0) -> InferenceEstimateRequest:
     return InferenceEstimateRequest(
         model_id=model, gpu_sku=gpu, avg_input_tokens=1024,
         avg_output_tokens=256, parallel=parallel.to_dict(),
         decode_batch_size=batch, framework="vllm",
         speculative_draft_tokens=draft_tokens,
-        speculative_draft=("recursive" if draft_tokens and count_draft
-                           else None),
+        speculative_draft="recursive" if draft_tokens else None,
         selection_mode="theoretical_only")
 
 
 def _direct_measure(model: str, gpu: str, parallel: ParallelConfig,
-                    batch: int, *, draft_tokens: int = 0,
-                    count_draft: bool = True) -> dict[str, Any]:
+                    batch: int, *, draft_tokens: int = 0) -> dict[str, Any]:
     pending = estimate_pending(**resolve_estimate_environment(
         _point_request(model, gpu, parallel, batch,
-                       draft_tokens=draft_tokens, count_draft=count_draft)))
+                       draft_tokens=draft_tokens)))
     result = pending.finish()
     return pending.measures(result)["decode"]
 
 
 def test_a_stored_k1_measure_is_the_direct_speculative_walk():
-    """One public K=1 point, both ways it is counted: the record table and a
-    direct estimate state the same verify + draft `PointMeasure`, and the
-    same verify-alone one, not two key derivations."""
+    """One public K=1 point: the record table and a direct estimate state the
+    same verify + draft `PointMeasure`, not two key derivations."""
     model = "Qwen/Qwen3.5-35B-A3B"
     parallel = ParallelConfig()
     snapshot_config(model)
@@ -225,25 +221,17 @@ def test_a_stored_k1_measure_is_the_direct_speculative_walk():
         anchorContext=1024, outputTokens=256, parallel=parallel,
         capacityCards=("H100-SXM",), capacityContexts=(1024,),
         measureContexts=(1024,), measureBatchGrid=[{"decode_batch_size": 1}])
-    # A speculating walk: plain decode (no dispatch question of Qwen3.5 on
-    # vLLM holds there) and every K both ways — one table per view.
-    tables = record["phases"]["decode"]["measurePoints"]["views"]
-    assert set(tables) == {measureView(0, False)} | {
-        measureView(k, count) for k in SPEC_DRAFT_TOKENS
-        for count in (False, True)}
-    for view, table in tables.items():
-        assert table["schema"] == "measure-points-v9"
-        assert {measureView(point["draftTokens"], point["countDraft"])
-                for point in table["points"]} == {view}
-    for count_draft in (True, False):
-        stored = servingMeasurePoint(
-            record, card=Card.of("H100-SXM"), context=1024, batch=1,
-            draft_tokens=1, count_draft=count_draft)
-        direct = _direct_measure(model, "H100-SXM", parallel, 1,
-                                 draft_tokens=1, count_draft=count_draft)
-        assert (PointMeasure.from_json(stored["measure"])
-                == PointMeasure.from_json(
-                    without_anomaly_numbers(direct)["measure"])), count_draft
+    table = record["phases"]["decode"]["measurePoints"]
+    assert table["schema"] == "measure-points-v8"
+    ks = {int(point["draftTokens"]) for point in table["points"]}
+    assert ks == {0, *FRONTIER_DRAFT_TOKENS}
+    stored = servingMeasurePoint(
+        record, card=Card.of("H100-SXM"), context=1024, batch=1,
+        draft_tokens=1)
+    direct = _direct_measure(model, "H100-SXM", parallel, 1, draft_tokens=1)
+    assert (PointMeasure.from_json(stored["measure"])
+            == PointMeasure.from_json(
+                without_anomaly_numbers(direct)["measure"]))
 
 
 def test_a_stored_measure_point_survives_json_and_the_matrix_fold():
@@ -260,187 +248,160 @@ def test_a_stored_measure_point_survives_json_and_the_matrix_fold():
         capacityCards=(gpu,), capacityContexts=(1024,),
         measureContexts=(1024,), measureBatchGrid=[{"decode_batch_size": 1}])
     throughJson = json.loads(json.dumps(record))
-    tables = throughJson["phases"]["decode"]["measurePoints"]["views"]
-    # A walk's table names no card; a reader stamps its own.
-    assert all("gpu" not in point for table in tables.values()
-               for point in table["points"])
-    assert gpu not in json.dumps(tables)
-    # A plain walk is read at plain decode alone; a drafted one at K both
-    # ways too.
-    views = [(0, False)] + (
-        [(1, False), (1, True)] if record.get("speculative") else [])
-    wanted = [(1024, 1, k, count) for k, count in views]
+    table = throughJson["phases"]["decode"]["measurePoints"]
+    # A walk class's table names no card; a reader stamps its own.
+    assert all("gpu" not in point for point in table["points"])
+    assert gpu not in json.dumps(table)
+    ks = [0, 1] if record.get("speculative") else [0]
+    wanted = [(1024, 1, k) for k in ks]
     assert set(wanted) <= {
         (int(point["context"]), int(point["batch"]),
-         int(point["draftTokens"]), bool(point["countDraft"]))
-        for table in tables.values() for point in table["points"]}
+         int(point.get("draftTokens", 0)))
+        for point in table["points"]}
 
-    rows = []
-    for want in wanted:
-        matrix = servingMeasureMatrix(throughJson, card=Card.of(gpu),
-                                      points=[want])
-        rows += [(key, matrix.fold(_oracle_select)[row])
-                 for key, row in matrix.point_rows.items()]
-    for point_key, got in rows:
+    matrix = servingMeasureMatrix(throughJson, card=Card.of(gpu),
+                                  points=wanted)
+    folds = matrix.fold(_oracle_select)
+    for point_key, row in matrix.point_rows.items():
         measure = PointMeasure.from_json(servingMeasurePoint(
             throughJson, card=Card.of(gpu), context=point_key[0],
-            batch=point_key[1], draft_tokens=point_key[2],
-            count_draft=point_key[3])["measure"])
+            batch=point_key[1], draft_tokens=point_key[2])["measure"])
         reference = _reference_fold(measure, _oracle_select)
+        got = folds[row]
         assert reference.track == got.track, point_key
         assert reference.rows == got.rows, point_key
     assert "error" not in gallery._restamp_layout(throughJson, gpu, parallel)
-    for k, count in views:
+    for k in ks:
         stored = servingMeasurePoint(throughJson, card=Card.of(gpu),
                                      context=1024, batch=1,
-                                     draft_tokens=k, count_draft=count)
-        direct = _direct_measure(model, gpu, parallel, 1, draft_tokens=k,
-                                 count_draft=count)
+                                     draft_tokens=k)
+        direct = _direct_measure(model, gpu, parallel, 1, draft_tokens=k)
         assert (PointMeasure.from_json(stored["measure"])
                 == PointMeasure.from_json(
-                    without_anomaly_numbers(direct)["measure"])), (k, count)
+                    without_anomaly_numbers(direct)["measure"])), k
 
 
 @pytest.mark.regression
 def test_stored_measure_points_are_point_keys_after_json():
     """A v6 record's concrete keys survive JSON and equal the plan road.
 
-    The record is walked for the cards of H100-SXM's environment
-    (`environment_cards`) and names none of them; the checked point is read
-    on one, so this also pins the GPU field of every stored physical key. The direct side is an estimate's own
+    The record is walked on the class representative; the checked point is on
+    another card of the class, so this also pins the GPU field of every
+    stored physical key. The direct side is an estimate's own
     `PendingEstimate.measures`, which asks `point_keys` at that point.
     """
     for model, parallel in LONG_CASES:
         snapshot_config(model)
-        cards = environment_cards("H100-SXM")
-        record = gallery._layout_laws(
+        cards = class_cards("H100-SXM")
+        record = _layout_law(
             (model, cards, 0.9, _GALLERY_PRECISION.canonical(),
              parallel.to_dict()))
         assert record.get("schema") == gallery.walkRecordSchema, (model, record)
         throughJson = json.loads(json.dumps(record))
-        # One law at a speculative width, or plain decode at width 1 with
-        # the speculating walk beside it (`_layout_laws`).
-        speculating = throughJson.get("speculating", throughJson)
-        assert speculating.get("schema") == gallery.walkRecordSchema, (
-            model, speculating)
-        for law in {id(throughJson): throughJson,
-                    id(speculating): speculating}.values():
-            _check_stored_points(model, cards, record, law)
+        table = throughJson["phases"]["decode"]["measurePoints"]
+        assert all("gpu" not in point for point in table["points"])
+        assert not any(card in json.dumps(table) for card in cards)
+        publicPoints = {(int(point["context"]), int(point["batch"]),
+                         int(point.get("draftTokens", 0)))
+                        for point in table["points"]}
+        for fact in record["capacity"]:
+            if int(fact["context"]) not in GALLERY_SEQ_LENS:
+                continue
+            ceiling = int(fact["max_decode_batch"] or 0)
+            if (ceiling <= 0 or fact.get("infeasibility_reason")
+                    or fact.get("beyond_max_context")):
+                continue
+            # The `max` public point is the rung (`max_batch_rung`,
+            # docs/sweep_card_class.md §2.C): the stored table's max point is
+            # the rung the panels draw, the exact ceiling a capacity fact.
+            expected = {
+                (int(fact["context"]), int(item["decode_batch_size"]), 0)
+                for item in FRONTIER_BATCH_GRID
+                if item["decode_batch_size"] is not None
+                and int(item["decode_batch_size"]) <= ceiling
+            } | {(int(fact["context"]), max_batch_rung(ceiling), 0)}
+            if record.get("speculative"):
+                draftFacts = record.get("draft_capacity") or []
+                draftCeiling = next(
+                    (int(item.get("max_decode_batch") or 0)
+                     for item in draftFacts
+                     if item["gpu_sku"] == fact["gpu_sku"]
+                     and int(item["context"]) == int(fact["context"])), 0)
+                if draftCeiling > 0:
+                    expected |= {
+                        (int(fact["context"]), int(item["decode_batch_size"]), k)
+                        for k in FRONTIER_DRAFT_TOKENS
+                        for item in FRONTIER_BATCH_GRID
+                        if item["decode_batch_size"] is not None
+                        and int(item["decode_batch_size"]) <= draftCeiling
+                    } | {(int(fact["context"]), max_batch_rung(draftCeiling), k)
+                         for k in FRONTIER_DRAFT_TOKENS}
+            missing = expected - publicPoints
+            assert not missing, (model, fact["gpu_sku"], fact["context"],
+                                 sorted(missing))
         for sku in cards:
-            priced = gallery._restamp_layout(throughJson, sku, parallel)
+            wanted = sorted(publicPoints)
+            matrix = servingMeasureMatrix(
+                throughJson, card=Card.of(sku), points=wanted)
+            matrixFolds = matrix.fold(_oracle_select)
+            for (context, batch, draft_tokens), row in matrix.point_rows.items():
+                measure = PointMeasure.from_json(servingMeasurePoint(
+                    throughJson, card=Card.of(sku), context=context,
+                    batch=batch, draft_tokens=draft_tokens)["measure"])
+                reference = _reference_fold(measure, _oracle_select)
+                got = matrixFolds[row]
+                where = (model, sku, context, batch, draft_tokens)
+                assert reference.track == got.track, where
+                assert reference.rows == got.rows, where
+                if reference.track.total_s is None:
+                    assert got.total != got.total
+                else:
+                    assert math.isclose(
+                        got.total, reference.track.total_s, rel_tol=1e-12), where
+                structural = _structural_terms(measure)
+                want = reference.subtotal(structural)
+                gotShare = got.subtotal(structural)
+                if want is None or gotShare is None:
+                    assert want is None and gotShare is None
+                else:
+                    assert math.isclose(
+                        gotShare, want, rel_tol=1e-12), (*where, structural)
+            priced = gallery._restamp_layout(
+                throughJson, sku, parallel)
             assert "error" not in priced, (model, sku, priced)
-            assert not priced["draft_errors"], (model, sku, priced)
+        point = next(item for item in throughJson["phases"]["decode"]
+                     ["measurePoints"]["points"]
+                     if item["context"] == 1024
+                     and item["batch"] == 1
+                     and int(item.get("draftTokens", 0)) == 0)
         gpu = cards[0]
         started = time.monotonic()
         stored = servingMeasurePoint(
             throughJson, card=Card.of(gpu), context=1024, batch=1)
         elapsed = time.monotonic() - started
         matrix = servingMeasureMatrix(
-            throughJson, card=Card.of(gpu), points=[(1024, 1, 0, False)])
-        assert matrix.point_rows[(1024, 1, 0, False)] == 0
-        direct = _direct_measure(model, gpu, parallel, 1)
+            throughJson, card=Card.of(gpu), points=[(1024, 1, 0)])
+        assert matrix.point_rows[(1024, 1, 0)] == 0
+        direct = _direct_measure(model, gpu, parallel, point["batch"])
         assert (PointMeasure.from_json(stored["measure"])
                 == PointMeasure.from_json(
                     without_anomaly_numbers(direct)["measure"])), model
         assert stored["terms"] == []
         assert elapsed < 0.05, (model, elapsed)
-        for count in (False, True) if speculating["speculative"] else (False,):
-            stored = servingMeasurePoint(
-                speculating, card=Card.of(gpu), context=1024, batch=1,
-                draft_tokens=1, count_draft=count)
-            direct = _direct_measure(model, gpu, parallel, 1,
-                                     draft_tokens=1, count_draft=count)
-            assert (PointMeasure.from_json(stored["measure"])
-                    == PointMeasure.from_json(
-                        without_anomaly_numbers(direct)["measure"])), (
-                model, count)
 
-
-def _check_stored_points(model, cards, record, law):
-    """One walk's measure tables: every public point it answers is stored
-    (plain decode; at a speculative width every K both ways too, each but
-    where the walk's domain leaves the point out), names no
-    card, and folds on every card it was walked for as its own stored
-    `PointMeasure` does."""
-    from backend.arch.eval.domain import WalkDomain
-    plain = int(law["verifyWidth"]) == 1
-    domain = WalkDomain.from_json(law["phases"]["decode"]["domain"])
-    drafted = domain.meet(
-        WalkDomain.from_json(law["phases"]["decode"]["draftDomain"]))
-    tables = law["phases"]["decode"]["measurePoints"]["views"]
-    assert all("gpu" not in point for table in tables.values()
-               for point in table["points"])
-    assert not any(card in json.dumps(tables) for card in cards)
-    publicPoints = {(int(point["context"]), int(point["batch"]),
-                     int(point["draftTokens"]), bool(point["countDraft"]))
-                    for table in tables.values() for point in table["points"]}
-    views = [(0, False)] + ([] if plain else
-                            [(k, False) for k in SPEC_DRAFT_TOKENS]
-                            + ([(k, True) for k in SPEC_DRAFT_TOKENS]
-                               if law["speculative"] else []))
-    assert {(k, c) for _ctx, _b, k, c in publicPoints} == set(views), model
-    for fact in record["cards"]["capacity"]:
-        if int(fact["context"]) not in GALLERY_SEQ_LENS:
+        if not record.get("speculative"):
             continue
-        expected = set()
-        for k, count in views:
-            facts = ((law["cards"].get("draft_capacity") or []) if count
-                     else [fact])
-            ceiling = next(
-                (int(item.get("max_decode_batch") or 0) for item in facts
-                 if item["gpu_sku"] == fact["gpu_sku"]
-                 and int(item["context"]) == int(fact["context"])
-                 and not item.get("infeasibility_reason")
-                 and not item.get("beyond_max_context")), 0)
-            if ceiling <= 0:
-                continue
-            # The `max` public point is the rung (`max_batch_rung`,
-            # docs/sweep_card_class.md §2.C): the stored table's max point is
-            # the rung the panels draw, the exact ceiling a capacity fact.
-            batches = {int(item["decode_batch_size"])
-                       for item in FRONTIER_BATCH_GRID
-                       if item["decode_batch_size"] is not None
-                       and int(item["decode_batch_size"]) <= ceiling}
-            batches.add(max_batch_rung(ceiling))
-            expected |= {
-                (int(fact["context"]), batch, k, count) for batch in batches
-                if (drafted if count else domain).admits({
-                    "B": batch, "s_input": int(fact["context"]),
-                    "s_output": 256, "s_prefix": 0, "s_verify": k + 1,
-                    "rho": 1})}
-        missing = expected - publicPoints
-        assert not missing, (model, fact["gpu_sku"], fact["context"],
-                             sorted(missing))
-    byView: dict = {}
-    for point in sorted(publicPoints):
-        byView.setdefault(point[2:], []).append(point)
-    for sku, points in ((sku, points) for sku in cards
-                        for points in byView.values()):
-        matrix = servingMeasureMatrix(law, card=Card.of(sku), points=points)
-        matrixFolds = matrix.fold(_oracle_select)
-        for (context, batch, draft_tokens, count_draft), row in (
-                matrix.point_rows.items()):
-            measure = PointMeasure.from_json(servingMeasurePoint(
-                law, card=Card.of(sku), context=context, batch=batch,
-                draft_tokens=draft_tokens, count_draft=count_draft)["measure"])
-            reference = _reference_fold(measure, _oracle_select)
-            got = matrixFolds[row]
-            where = (model, sku, context, batch, draft_tokens, count_draft)
-            assert reference.track == got.track, where
-            assert reference.rows == got.rows, where
-            if reference.track.total_s is None:
-                assert got.total != got.total
-            else:
-                assert math.isclose(
-                    got.total, reference.track.total_s, rel_tol=1e-12), where
-            structural = _structural_terms(measure)
-            want = reference.subtotal(structural)
-            gotShare = got.subtotal(structural)
-            if want is None or gotShare is None:
-                assert want is None and gotShare is None
-            else:
-                assert math.isclose(
-                    gotShare, want, rel_tol=1e-12), (*where, structural)
+        point = next(item for item in table["points"]
+                     if item["context"] == 1024 and item["batch"] == 1
+                     and int(item["draftTokens"]) == 1)
+        stored = servingMeasurePoint(
+            throughJson, card=Card.of(gpu), context=1024, batch=1,
+            draft_tokens=1)
+        direct = _direct_measure(model, gpu, parallel, point["batch"],
+                                 draft_tokens=1)
+        assert (PointMeasure.from_json(stored["measure"])
+                == PointMeasure.from_json(
+                    without_anomaly_numbers(direct)["measure"])), model
 
 
 def test_offline_serving_projection_never_asks_point_keys(monkeypatch):
@@ -472,29 +433,22 @@ def _gemmMissing(key):
     return "missing" if key.signature == "gemm" else "measured"
 
 
-@pytest.mark.parametrize("draftTokens,walk,countDraft", [
-    (3, "draft", True), (3, "draft", False), (3, "verify", False),
-    (0, "plain", False)])
-def test_pool_partial_is_a_direct_walk_s_at_every_k(draftTokens, walk,
-                                                    countDraft):
+@pytest.mark.parametrize("draftTokens,speculative",
+                         [(3, True), (0, True), (0, False)])
+def test_pool_partial_is_a_direct_walk_s_at_every_k(draftTokens, speculative):
     """The partial track by two roads at one point: the pool's (the record's
     stored lookups at K, folded, then the measured terms priced off the
     step's per-term floor form, `FloorForm.terms_at`, and blended,
     `auto_sweep.blend`) and a direct estimate's (its own walk at K, the
     measure's per-term SOL, `MatrixFold.partial`). Only gemm is missing, so
-    the blend is genuinely mixed. The record is walked as the Gallery walks
-    it — plain decode at width 1 (`plain`), or speculating, with the MTP
-    draft (`draft`) or without (`verify`); a K step is read with the draft
-    counted or the verify alone, a draft record's draft terms then weighted
-    0."""
+    the blend is genuinely mixed. At K = 0 the record either carries a draft
+    (the Gallery's plain view of an MTP model: the law's terms run past the
+    plain step's, weighted 0) or does not."""
     gpu, context, batch = "H100-SXM", 1024, 8
     snapshot_config(MTP_MODEL)
-    spec = {
-        "plain": {},
-        "verify": {"speculative_draft_tokens": 1, "acceptance_rate": 0.7},
-        "draft": {"speculative_draft_tokens": 1,
-                  "speculative_draft": "recursive", "acceptance_rate": 0.7},
-    }[walk]
+    spec = {} if not speculative else {
+        "speculative_draft_tokens": 1, "speculative_draft": "recursive",
+        "acceptance_rate": 0.7}
     base = InferenceEstimateRequest(
         model_id=MTP_MODEL, gpu_sku=gpu, avg_input_tokens=context,
         avg_output_tokens=256, parallel=MTP_PARALLEL.to_dict(),
@@ -504,22 +458,23 @@ def test_pool_partial_is_a_direct_walk_s_at_every_k(draftTokens, walk,
         gpu_sku=gpu, anchorContext=context, outputTokens=256,
         parallel=MTP_PARALLEL, capacityCards=(gpu,),
         capacityContexts=(context,), measureContexts=(context,),
-        measureBatchGrid=[{"decode_batch_size": batch}])
+        measureBatchGrid=[{"decode_batch_size": batch}],
+        **({"draft_forwards": draftForwardsLaw} if speculative else {}))
     pool = servingLawPointView(servingLawPoint(
         record, card=Card.of(gpu), context=context, outputTokens=256,
         decodeBatch=batch, prefillBatch=1, verifyWidth=draftTokens + 1,
-        draftTokens=draftTokens, countDraft=countDraft, acceptanceRate=0.7,
+        draftTokens=draftTokens, acceptanceRate=0.7,
         comm_latency_us=COMM_LATENCY_US_DEFAULT,
         launch_floor_us=LAUNCH_FLOOR_US_DEFAULT))
     poolMeasure = servingMeasurePoint(
         record, card=Card.of(gpu), context=context, batch=batch,
-        draft_tokens=draftTokens, count_draft=countDraft)
+        draft_tokens=draftTokens)
     pending = estimate_pending(**resolve_estimate_environment(
         base.model_copy(update={
             "decode_batch_size": batch,
             **({"speculative_draft_tokens": draftTokens,
-                "acceptance_rate": 0.7} if draftTokens else {}),
-            **({"speculative_draft": "recursive"} if countDraft else {})})))
+                "speculative_draft": "recursive",
+                "acceptance_rate": 0.7} if draftTokens else {})})))
     direct = pending.finish()
     poolItem = {"sol": copy.deepcopy(pool), "measures": {"decode": poolMeasure}}
     directItem = {"sol": servingLawPointView(direct),
@@ -542,8 +497,7 @@ def test_pool_partial_is_a_direct_walk_s_at_every_k(draftTokens, walk,
                            comm_latency_us=COMM_LATENCY_US_DEFAULT,
                            launch_floor_us=LAUNCH_FLOOR_US_DEFAULT),
              "B": batch, "s_input": context, "s_output": 256, "s_prefix": 0,
-             "s_verify": draftTokens + 1,
-             "draft_forwards": draftTokens if countDraft else 0, "rho": 1}
+             "s_verify": draftTokens + 1, "rho": 1}
     form = graph.floorForm(point, floorCard)
     assert form.at(*floorCard.floors_s) == pytest.approx(
         directDecode["t_sol_s"], rel=1e-9)
@@ -555,147 +509,3 @@ def test_pool_partial_is_a_direct_walk_s_at_every_k(draftTokens, walk,
     assert blended["t_s"] == pytest.approx(directDecode["t_partial_s"], rel=1e-9)
     assert blended["measured_share"] == pytest.approx(
         directDecode["partial_measured_share"], rel=1e-9)
-
-
-def test_a_law_is_read_only_at_the_points_its_walk_answers():
-    """A walk at verify width 1 took the width as the number: no law of it
-    reads another width. A walk at a speculative width reads plain decode
-    too, where no dispatch question it could not decide holds there (MiMo
-    on vLLM asks none) — the questions are the gate, not the width."""
-    gpu, context = "H100-SXM", 1024
-    snapshot_config(MTP_MODEL)
-    base = InferenceEstimateRequest(
-        model_id=MTP_MODEL, gpu_sku=gpu, avg_input_tokens=context,
-        avg_output_tokens=256, parallel=MTP_PARALLEL.to_dict(),
-        framework="vllm", selection_mode="theoretical_only")
-
-    def law(update):
-        return servingLawRecord(
-            resolve_estimate_environment(base.model_copy(update=update)),
-            gpu_sku=gpu, anchorContext=context, outputTokens=256,
-            parallel=MTP_PARALLEL, capacityCards=(gpu,),
-            capacityContexts=(context,), measureContexts=(context,),
-            measureBatchGrid=[{"decode_batch_size": 1}])
-
-    def at(record, width):
-        return servingLawPoint(
-            record, card=Card.of(gpu), context=context, outputTokens=256,
-            decodeBatch=1, verifyWidth=width, draftTokens=width - 1,
-            comm_latency_us=COMM_LATENCY_US_DEFAULT,
-            launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)
-
-    plain = law({})
-    with pytest.raises(ValueError, match="another walk"):
-        at(plain, 2)
-    speculating = law({"speculative_draft_tokens": 1, "acceptance_rate": 0.7})
-    assert speculating["phases"]["decode"]["domain"] == []
-    assert (at(speculating, 1)["phases"]["decode"]["t_sol_s"]
-            == pytest.approx(at(plain, 1)["phases"]["decode"]["t_sol_s"],
-                             rel=1e-12))
-
-
-def test_a_gallery_layout_is_one_walk_unless_its_questions_ask_another():
-    """A Gallery layout is one walk at a speculative width (the symbol),
-    plain decode and every K read off it, when no dispatch question it left
-    leaves out a plain-decode point — Qwen3-30B-A3B on vLLM asks
-    none, so no second walk."""
-    snapshot_config(MODEL)
-    record = gallery._layout_laws((MODEL, ["H100-SXM"], 0.9,
-                                   _GALLERY_PRECISION.canonical(),
-                                   PARALLEL.to_dict()))
-    assert record["verifyWidth"] == 2
-    assert "speculating" not in record
-    assert record["phases"]["decode"]["domain"] == []
-    assert not record["speculative"]  # no MTP stack
-
-
-KDA_MODEL = "moonshotai/Kimi-K3"
-KDA_PARALLEL = ParallelConfig(tp_attention=8, tp_dense_ffn=8, ep_moe=64,
-                              dp_attention=8)
-
-
-@pytest.mark.regression          # two Kimi-K3 walks and a direct one, ~6 min
-def test_gallery_plain_decode_keeps_the_kernels_bound_at_width_one():
-    """vLLM runs Kimi-K3's whole-mixer decode kernel (`fused_kda_decode`,
-    `dims: {n_verify: [1]}`) only without speculation. Its speculating walk
-    takes `s_verify = 1` as false, so the Gallery walks plain
-    decode at width 1 beside it: that point states the same `PointMeasure`
-    as a direct estimate at width 1 — the kernel included — and the
-    speculating walk does not have it."""
-    gpu = "H100-SXM"
-    snapshot_config(KDA_MODEL)
-    record = json.loads(json.dumps(gallery._layout_laws(
-        (KDA_MODEL, [gpu], 0.9, _GALLERY_PRECISION.canonical(),
-         KDA_PARALLEL.to_dict()))))
-
-    def signatures(law, k):
-        measure = PointMeasure.from_json(servingMeasurePoint(
-            law, card=Card.of(gpu), context=1024, batch=1,
-            draft_tokens=k)["measure"])
-        return measure, {key.signature for key in measure.keys
-                         if key is not None}
-
-    assert record["speculating"]["phases"]["decode"]["domain"] == [
-        ["Eq(s_verify, 1)", False]]
-    plain, plainOps = signatures(record, 0)
-    assert "fused_kda_decode" in plainOps
-    _spec, specOps = signatures(record["speculating"], 1)
-    assert "fused_kda_decode" not in specOps
-    direct = _direct_measure(KDA_MODEL, gpu, KDA_PARALLEL, 1)
-    assert plain == PointMeasure.from_json(
-        without_anomaly_numbers(direct)["measure"])
-
-
-#: Gallery models whose speculating walk answers plain decode itself (its
-#: domain leaves no plain point out). First: a KDA model whose
-#: `n_verify`-gated kernels this deployment does not dispatch — the main
-#: road, where a missed dependency would show.
-_ONE_WALK_CASES = [
-    ("zai-org/GLM-5.3-Flash",
-     ParallelConfig(tp_attention=8, tp_dense_ffn=8, tp_moe_expert=8)),
-    ("meta-llama/Llama-3.2-3B", ParallelConfig()),
-    ("XiaomiMiMo/MiMo-7B-RL", ParallelConfig()),
-    ("Qwen/Qwen3.5-35B-A3B", ParallelConfig()),
-    ("nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", ParallelConfig()),
-    ("Qwen/Qwen3-30B-A3B", ParallelConfig(tp_attention=2, tp_dense_ffn=2,
-                                          ep_moe=2)),
-]
-
-
-@pytest.mark.regression          # two walks per model
-@pytest.mark.parametrize("model,parallel", _ONE_WALK_CASES)
-def test_a_speculating_walk_read_at_width_one_is_the_width_one_walk(
-        model, parallel):
-    """Plain decode read off the Gallery's speculating walk (`_layout_laws`)
-    and a walk at verify width 1 (`_layout_law`) are the same step: the same
-    stored `PointMeasure` — every keyed op in order, its shape and dtype, the
-    Kernel Bench key — and the same SOL time, at every public plain point
-    the speculating walk's domain admits."""
-    gpu = "H100-SXM"
-    snapshot_config(model)
-    item = (model, [gpu], 0.9, _GALLERY_PRECISION.canonical(),
-            parallel.to_dict())
-    speculating = gallery._layout_laws(item)
-    assert "speculating" not in speculating, model   # one walk answers it
-    assert int(speculating["verifyWidth"]) > 1
-    plain = _layout_law(item)
-    assert int(plain["verifyWidth"]) == 1
-    compared = 0
-    for point in plain["phases"]["decode"]["measurePoints"]["views"][
-            measureView(0, False)]["points"]:
-        context, batch = int(point["context"]), int(point["batch"])
-        a = servingMeasurePoint(speculating, card=Card.of(gpu),
-                                context=context, batch=batch)
-        b = servingMeasurePoint(plain, card=Card.of(gpu), context=context,
-                                batch=batch)
-        assert (PointMeasure.from_json(a["measure"])
-                == PointMeasure.from_json(b["measure"])), (model, point)
-        timed = [servingLawPoint(
-            law, card=Card.of(gpu), context=context, outputTokens=256,
-            decodeBatch=batch, prefillBatch=1,
-            comm_latency_us=COMM_LATENCY_US_DEFAULT,
-            launch_floor_us=LAUNCH_FLOOR_US_DEFAULT)["phases"]["decode"][
-                "t_sol_s"] for law in (speculating, plain)]
-        assert timed[0] == pytest.approx(timed[1], rel=1e-9), (model, point)
-        compared += 1
-    assert compared, model

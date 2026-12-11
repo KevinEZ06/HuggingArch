@@ -35,7 +35,7 @@ def test_the_walks_rows_are_refused_where_a_loader_would(
         tp_attention=tp, tp_dense_ffn=tp, tp_moe_expert=tp),
         framework_binding=get_binding("vllm"), batch_size=1,
         avg_input_tokens=256, avg_output_tokens=16, phase="decode",
-        breakdown=False, precision=PRESETS[precision], gpu=None)
+        breakdown=False, precision=PRESETS[precision])
     rows = [r for r in walk.per_op_timing
             if r["op"] == leaf or r["aggregation_id"].endswith(leaf)]
     assert rows, leaf
@@ -58,7 +58,7 @@ def test_the_walk_publishes_each_packed_partition_and_borrowed_matrix():
             tp_attention=tp, tp_dense_ffn=tp, tp_moe_expert=tp),
             framework_binding=get_binding("vllm"), batch_size=1,
             avg_input_tokens=256, avg_output_tokens=16, phase="decode",
-            breakdown=False, gpu=None)
+            breakdown=False)
         return {r["aggregation_id"].split("|")[-1]: r["weight_shards"]
                 for r in walk.per_op_timing}
 

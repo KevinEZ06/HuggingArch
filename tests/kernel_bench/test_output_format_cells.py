@@ -42,7 +42,7 @@ def _cells(model, framework, phase, op, where, precision=None):
     from backend.arch.precision_profile import PrecisionProfile
     resolved = resolve_snapshot(model, shared_loader())
     binding = get_binding(framework).deployed(ServingDeployment.at(
-        activation_dtype=ResolvedPrecision(
+        gpu_sku="B200", activation_dtype=ResolvedPrecision(
             AS_SHIPPED, Program.of(resolved)).model_dtype))
     result = analyze(resolved, parallel=ParallelConfig(),
                      avg_input_tokens=1024,

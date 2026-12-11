@@ -245,16 +245,16 @@ def resolved(spec_loader):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_kept_overlays():
-    """The kept overlay cache (`capacity._KEPT_OVERLAYS`) shares walks
-    across the SKUs each walk is right on within a process; a test that walks a model
+def _fresh_class_overlays():
+    """The class overlay cache (`capacity._CLASS_OVERLAYS`) shares walks
+    across same-class SKUs within a process; a test that walks a model
     would leave the next test reading that walk. Each test starts with
     no shared overlay — the cache is a warm-time and serving-time
     optimisation, not a test premise."""
     import backend.inference.capacity as _capacity
-    _capacity._KEPT_OVERLAYS.clear()
+    _capacity._CLASS_OVERLAYS.clear()
     yield
-    _capacity._KEPT_OVERLAYS.clear()
+    _capacity._CLASS_OVERLAYS.clear()
 
 
 @pytest.fixture(autouse=True)

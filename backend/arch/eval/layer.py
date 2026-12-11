@@ -47,8 +47,6 @@ from typing import (
     Sequence, Tuple, TypeVar,
 )
 
-from .domain import EVERYWHERE, WalkDomain
-
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .node import Identified
     from .program import Program
@@ -119,14 +117,6 @@ class Rewrite:
     #: Each new node's home: the old node whose iterations its own index
     #: (`FusedNode.home`). An old node is its own.
     homes: Mapping[int, int] = field(default_factory=dict)
-    #: Where the walk this rewrite serves is right (`WalkDomain`): the
-    #: dispatch decisions the rewrite took that the walk's environment could
-    #: take otherwise — a condition over an extent the walk left a law,
-    #: taken as not holding — and, once the serving layers are built, the
-    #: counts the walk pinned (`serving.build_serving_layers`). Every
-    #: further decision a walk depends on (a card's, stage 2) is written
-    #: here too.
-    domain: WalkDomain = EVERYWHERE
 
     @property
     def added(self) -> frozenset:
@@ -303,8 +293,7 @@ class Rewrite:
             taken[new] = {old: {it: at[it] for it in at if it in kept}
                           for old, at in olds.items()}
         return Rewrite(origins=origins, dropped=self.dropped | other.dropped,
-                       inputs=inputs, taken=taken, homes=homes,
-                       domain=self.domain.meet(other.domain))
+                       inputs=inputs, taken=taken, homes=homes)
 
 
 @dataclass(frozen=True)

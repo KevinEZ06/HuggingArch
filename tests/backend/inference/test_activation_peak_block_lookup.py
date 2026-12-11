@@ -50,8 +50,7 @@ def _resolved():
 
 
 def test_a_block_level_lookup_of_the_token_ids_has_a_peak():
-    from backend.inference.framework_bindings import UNKNOWN_CARD
     from backend.inference.step_eval import estimate_peak_activation
     out = estimate_peak_activation(
-        _resolved(), batch=1, seq_len=16, card=UNKNOWN_CARD)
+        _resolved(), batch=1, seq_len=16)
     assert out["peak_activation_bytes_per_rank"] > 0

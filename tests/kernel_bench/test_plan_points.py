@@ -12,8 +12,7 @@ import pytest
 from backend.inference.framework_bindings import (ServingDeployment,
                                                   get_binding)
 from backend.inference.parallel_config import ParallelConfig
-from kernel_bench.plan import (PlanPoint, build_jobs, build_jobs_over_points,
-                               write_plan)
+from kernel_bench.plan import PlanPoint, build_jobs, build_jobs_over_points
 from tests.snapshots import resolve_snapshot
 
 MODEL = "Qwen/Qwen3-8B"
@@ -79,14 +78,13 @@ def test_routing_skew_is_a_plan_point_coordinate(monkeypatch):
     assert seen == [1.5]
 
 
-def test_a_cardless_plan_says_it_is_not_a_box_plan(tmp_path):
+def test_a_cardless_plan_says_it_is_not_a_box_plan():
     """`gpu=None` remains a shape-inspection mode, but only visibly.
 
     Its mixed-precision dtype key has no framework launch answer and must
-    never be mistaken for a queue plan: a plan becomes a box's queue only
-    through `write_plan(box=)`, which refuses a card-free job — whatever
-    binding planned it (a deployed one included: the binding carries no
-    card, so only `gpu=` makes a plan a box's).
+    never be mistaken for a queue plan. A deployment-answered binding is the
+    production side of that boundary: refusing it without the card prevents
+    the old pre-fallback key from leaking through a real caller.
     """
     resolved = resolve_snapshot(MODEL)
     jobs, _dropped = build_jobs(
@@ -96,14 +94,11 @@ def test_a_cardless_plan_says_it_is_not_a_box_plan(tmp_path):
     assert {job.get("plan_scope") for job in jobs} == {"cardless-shapes"}
 
     binding = get_binding("vllm").deployed(ServingDeployment.at(
-        activation_dtype="BF16"))
-    deployed, _dropped = build_jobs(
-        model_id=MODEL, batch_size=1, seq_len=128, phase="prefill",
-        avg_output_tokens=0, resolved=resolved, binding=binding)
-    assert {job.get("plan_scope") for job in deployed} == {"cardless-shapes"}
-    with pytest.raises(ValueError, match="names its card"):
-        write_plan(deployed, str(tmp_path / "plan.jsonl"), box=object())
-    assert not (tmp_path / "plan.jsonl").exists()
+        gpu_sku="H100-SXM", activation_dtype="BF16"))
+    with pytest.raises(ValueError, match="names that card"):
+        build_jobs(
+            model_id=MODEL, batch_size=1, seq_len=128, phase="prefill",
+            avg_output_tokens=0, resolved=resolved, binding=binding)
 
 
 def test_a_refused_chunk_point_is_dropped_without_replacing_the_walk():
